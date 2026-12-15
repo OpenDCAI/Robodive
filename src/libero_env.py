@@ -24,6 +24,7 @@ import os
 import pathlib
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -74,12 +75,12 @@ Z_TABLE_SAFE = 0.015
 EMPTY_GRASP_WIDTH = 0.0030
 FRANKA_MAX_GRIPPER_WIDTH_M = 0.0795
 
-WORKSPACE_X_BOUNDS = (0.10, 0.96)
-WORKSPACE_Y_BOUNDS = (-0.58, 0.58)
-WORKSPACE_Z_MAX = 0.68
 SHOULDER_POS_BASE = np.array([0.0, 0.0, 0.333], dtype=np.float64)
 MAX_ARM_REACH_M = 0.96
 MIN_BASE_RADIUS_M = 0.14
+WORKSPACE_X_BOUNDS = (-MAX_ARM_REACH_M, MAX_ARM_REACH_M)
+WORKSPACE_Y_BOUNDS = (-MAX_ARM_REACH_M, MAX_ARM_REACH_M)
+WORKSPACE_Z_MAX = float(SHOULDER_POS_BASE[2] + MAX_ARM_REACH_M)
 
 _RZ_P90 = np.array(
     [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
@@ -88,7 +89,7 @@ _RZ_P90 = np.array(
 
 @dataclass
 class ControllerStepState:
-    """Hardware-like proprioceptive state returned by `step_controller` on every control tick."""
+    """Pure hardware-equivalent proprioceptive state returned by `step_controller` on every tick."""
 
     pos_error: float
     rot_error: float
@@ -96,7 +97,6 @@ class ControllerStepState:
     gripper_width_m: float
     tcp_pose: List[float]
     holding_object_hint: bool
-    task_success: bool
     max_contact_force_n: float = 0.0
 
 
@@ -121,6 +121,8 @@ class LiberoHarnessEnv:
         settle_steps: int = 10,
         z_table_safe: float = Z_TABLE_SAFE,
         empty_grasp_width: float = EMPTY_GRASP_WIDTH,
+        calibrated_table_z_world: Optional[float] = None,
+        workspace_bounds: Optional[Dict[str, Any]] = None,
         allow_sim_oracle: bool = False,
         enable_fast_controller: bool = True,
         optimize_render: bool = True,
@@ -133,8 +135,28 @@ class LiberoHarnessEnv:
         self.wrist_w, self.wrist_h = int(wrist_size[0]), int(wrist_size[1])
         self.settle_steps = int(settle_steps)
         self.allow_sim_oracle: bool = bool(allow_sim_oracle)
+        self._calibrated_table_z_world: Optional[float] = (
+            float(calibrated_table_z_world) if calibrated_table_z_world is not None else None
+        )
+        self._user_workspace_bounds: Dict[str, Any] = dict(workspace_bounds or {})
+        self.workspace_x_bounds: Tuple[float, float] = (
+            tuple(float(v) for v in self._user_workspace_bounds["x"])  # type: ignore[assignment]
+            if "x" in self._user_workspace_bounds
+            else (-MAX_ARM_REACH_M, MAX_ARM_REACH_M)
+        )
+        self.workspace_y_bounds: Tuple[float, float] = (
+            tuple(float(v) for v in self._user_workspace_bounds["y"])  # type: ignore[assignment]
+            if "y" in self._user_workspace_bounds
+            else (-MAX_ARM_REACH_M, MAX_ARM_REACH_M)
+        )
+        self.workspace_z_max: float = (
+            float(self._user_workspace_bounds["z_max"])
+            if "z_max" in self._user_workspace_bounds
+            else float(SHOULDER_POS_BASE[2] + MAX_ARM_REACH_M)
+        )
 
         # Exposed calibrated thresholds read by harness_loop.py
+        self._z_table_safe_nominal = float(z_table_safe)
         self.z_table_safe = float(z_table_safe)
         self.empty_grasp_width = float(empty_grasp_width)
         self.coordinate_frame = COORDINATE_FRAME_NAME
@@ -180,22 +202,32 @@ class LiberoHarnessEnv:
         )
         self.fast_ctrl = self._fast_ctrl
 
-        # Robot base mounting calibration (known fixed robot-to-tabletop calibration on real hardware)
-        self.frame_origin = np.array([-0.66, 0.0, 0.900], dtype=np.float64)
+        # Robot base mounting & RGB-D calibrated support plane origin (calibrated on reset)
+        self.frame_origin = np.zeros(3, dtype=np.float64)
         self.frame_rot = np.eye(3, dtype=np.float64)
-        self.table_z_world: float = 0.900
+        self.shoulder_pos_frame = SHOULDER_POS_BASE.copy()
+        self.table_z_world: float = 0.0
+        self.support_plane_confidence: float = 0.0
+        self.support_plane_residual_std: float = 0.0
+        self.support_plane_uncertainty_m: float = 1.0
+        self.support_plane_xy_extent_m: Tuple[float, float] = (0.0, 0.0)
+        self.support_plane_valid: bool = False
+        self._support_plane_valid: bool = False
 
-        # Franka Panda URDF kinematics & proprioceptive references
+        # Franka Panda URDF kinematics & proprioceptive references (robot-only, zero scene state)
         self._eef_site_id: int = -1
         self._arm_joint_qpos_idx: np.ndarray = np.arange(7, dtype=np.int32)
         self._arm_joint_dof_idx: np.ndarray = np.arange(7, dtype=np.int32)
+        self._finger_qpos_idx: np.ndarray = np.array([], dtype=np.int32)
+        self._finger_dof_idx: np.ndarray = np.array([], dtype=np.int32)
         self._arm_qmin: np.ndarray = np.full(7, -2.8, dtype=np.float64)
         self._arm_qmax: np.ndarray = np.full(7, 2.8, dtype=np.float64)
-        self._home_qpos: Optional[np.ndarray] = None
-        self._finger_geom_ids: set = set()
-        self._hand_arm_geom_ids: set = set()
-        self._robot_all_geom_ids: set = set()
+        self._home_arm_qpos: Optional[np.ndarray] = None
+        self._prev_arm_qvel: Optional[np.ndarray] = None
+        self._prev_arm_time: float = -1.0
+        self._robot_link_body_ids: List[int] = []
         self._ik_data: Optional[mujoco.MjData] = None
+        self._ik_lock = threading.Lock()
 
         # Cached camera calibration for agentview
         self._K_av: Optional[np.ndarray] = None
@@ -250,24 +282,162 @@ class LiberoHarnessEnv:
             return self.frame_rot @ arr + self.frame_origin
         return arr @ self.frame_rot.T + self.frame_origin[None, :]
 
+    def _estimate_support_plane_z_from_rgbd(
+        self, base_pos_w: np.ndarray, base_rot_w: np.ndarray, K_av: np.ndarray, T_w_c_av: np.ndarray
+    ) -> Tuple[float, float, float, float, Tuple[float, float], bool]:
+        """Estimate horizontal support plane Z from live calibrated RGB-D across the full reach sphere.
+
+        Validates spatial XY extent (>=0.25m x 0.25m), inlier ratio (>=0.12), residual std (<=6mm),
+        and height uncertainty (<=4mm). Returns
+        `(z_plane, inlier_ratio, residual_std, height_uncertainty_m, xy_extent_m, plane_valid)`.
+        """
+        _, depth_up = self._render_camera_rgbd(
+            "agentview", self.agentview_w, self.agentview_h, render_depth=True
+        )
+        if depth_up is None:
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False
+
+        step = 4
+        ds = depth_up[::step, ::step].astype(np.float64)
+        h_s, w_s = ds.shape
+        us = (np.arange(w_s, dtype=np.float64) * step)[None, :]
+        vs = (np.arange(h_s, dtype=np.float64) * step)[:, None]
+        valid = np.isfinite(ds) & (ds > 0.15) & (ds < 5.0)
+        if int(np.count_nonzero(valid)) < 40:
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False
+
+        fx, fy = float(K_av[0, 0]), float(K_av[1, 1])
+        cx, cy = float(K_av[0, 2]), float(K_av[1, 2])
+        z_c = ds[valid]
+        x_c = (us.repeat(h_s, axis=0)[valid] - cx) * z_c / fx
+        y_c = (vs.repeat(w_s, axis=1)[valid] - cy) * z_c / fy
+        pts_c = np.stack([x_c, y_c, z_c], axis=-1)
+        pts_w = pts_c @ T_w_c_av[:3, :3].T + T_w_c_av[:3, 3][None, :]
+        pts_b = (pts_w - base_pos_w[None, :]) @ base_rot_w
+
+        # Full symmetric robot reach sphere (no frontal-X or Z-window prior; works on any side/pedestal)
+        sh_dist = np.linalg.norm(pts_b - SHOULDER_POS_BASE[None, :], axis=1)
+        xy_rad = np.hypot(pts_b[:, 0], pts_b[:, 1])
+        ws_mask = (xy_rad >= MIN_BASE_RADIUS_M) & (sh_dist <= 1.25)
+        if "x" in self._user_workspace_bounds:
+            ws_mask &= (pts_b[:, 0] >= self.workspace_x_bounds[0]) & (
+                pts_b[:, 0] <= self.workspace_x_bounds[1]
+            )
+        if "y" in self._user_workspace_bounds:
+            ws_mask &= (pts_b[:, 1] >= self.workspace_y_bounds[0]) & (
+                pts_b[:, 1] <= self.workspace_y_bounds[1]
+            )
+        pts_b_ws = pts_b[ws_mask]
+        z_ws = pts_w[ws_mask, 2]
+        if z_ws.size < 40:
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False
+
+        quantiles = np.linspace(5.0, 90.0, 35)
+        cand_zs = np.percentile(z_ws, quantiles)
+        z_low_ref = float(np.percentile(z_ws, 10))
+        tol = 0.0045
+        best_z = float(np.median(z_ws))
+        best_score = -1.0
+        n_tot = float(z_ws.size)
+        for z0 in cand_zs:
+            inliers = np.abs(z_ws - z0) <= tol
+            frac = float(np.count_nonzero(inliers)) / n_tot
+            if frac >= 0.08:
+                z_ref = float(np.median(z_ws[inliers]))
+                score = frac - 0.08 * max(0.0, z_ref - z_low_ref)
+                if score > best_score:
+                    best_score = score
+                    best_z = z_ref
+
+        if best_score < 0.0:
+            return float(base_pos_w[2]), 0.0, float(np.std(z_ws)), 1.0, (0.0, 0.0), False
+
+        inlier_mask = np.abs(z_ws - best_z) <= tol
+        n_in = int(np.count_nonzero(inlier_mask))
+        if n_in < 20:
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False
+
+        inlier_ratio = float(n_in) / n_tot
+        resid_std = float(np.std(z_ws[inlier_mask]))
+        height_unc = float(1.96 * resid_std / math.sqrt(float(n_in)) + 0.5 * resid_std)
+        in_xy = pts_b_ws[inlier_mask, :2]
+        xy_span_x = float(np.percentile(in_xy[:, 0], 95) - np.percentile(in_xy[:, 0], 5))
+        xy_span_y = float(np.percentile(in_xy[:, 1], 95) - np.percentile(in_xy[:, 1], 5))
+        plane_valid = bool(
+            inlier_ratio >= 0.12
+            and resid_std <= 0.006
+            and height_unc <= 0.004
+            and xy_span_x >= 0.25
+            and xy_span_y >= 0.25
+        )
+        return (
+            best_z,
+            round(inlier_ratio, 3),
+            round(resid_std, 5),
+            round(height_unc, 5),
+            (round(xy_span_x, 3), round(xy_span_y, 3)),
+            plane_valid,
+        )
+
     def _calibrate_frame_and_kinematics(self) -> None:
-        """Calibrate robot URDF mounting, joint limits, and camera extrinsics (zero object/fixture reads)."""
+        """Calibrate robot URDF kinematics, cameras, and RGB-D support plane (zero object/fixture reads)."""
         sim = self.sim
         model = sim.model
         data = sim.data
 
-        # 1. Fixed robot base mounting & known tabletop plane height (1.2cm below Panda mount flange)
+        # 1. Calibrated robot base mounting & camera extrinsics
         base_bid = model.body_name2id("robot0_base")
         base_pos = data.body_xpos[base_bid].copy()
         self.frame_rot = data.body_xmat[base_bid].reshape(3, 3).copy()
-        self.table_z_world = float(base_pos[2] - 0.012)
-        self.frame_origin = np.array([base_pos[0], base_pos[1], self.table_z_world], dtype=np.float64)
+        self._K_av = get_camera_intrinsic_matrix(sim, "agentview", self.agentview_h, self.agentview_w).astype(np.float64)
+        self._T_w_c_av = get_camera_extrinsic_matrix(sim, "agentview").astype(np.float64)
 
-        # 2. Franka Panda URDF arm joint indices, limits, and home configuration for IK preview
+        # 2. Calibrate horizontal support plane Z (explicit calibration OR live RGB-D plane validation)
+        if self._calibrated_table_z_world is not None:
+            self.table_z_world = float(self._calibrated_table_z_world)
+            self.support_plane_confidence = 1.0
+            self.support_plane_residual_std = 0.0
+            self.support_plane_uncertainty_m = 0.0
+            self.support_plane_xy_extent_m = (0.8, 0.8)
+            self.support_plane_valid = True
+        else:
+            table_z, inlier_ratio, resid_std, height_unc, xy_ext, plane_valid = (
+                self._estimate_support_plane_z_from_rgbd(
+                    base_pos, self.frame_rot, self._K_av, self._T_w_c_av
+                )
+            )
+            self.table_z_world = table_z
+            self.support_plane_confidence = inlier_ratio
+            self.support_plane_residual_std = resid_std
+            self.support_plane_uncertainty_m = height_unc
+            self.support_plane_xy_extent_m = xy_ext
+            self.support_plane_valid = plane_valid
+        self._support_plane_valid = bool(self.support_plane_valid)
+        self.z_table_safe = self._z_table_safe_nominal
+        self.frame_origin = np.array([base_pos[0], base_pos[1], self.table_z_world], dtype=np.float64)
+        # Exact robot shoulder position in `robot_base` frame (invariant to pedestal/table offset!)
+        self.shoulder_pos_frame = self.world_to_frame(base_pos) + SHOULDER_POS_BASE
+        # Derive default Z ceiling directly from calibrated shoulder height + URDF arm reach (no fixed tabletop ceiling)
+        if "z_max" not in self._user_workspace_bounds:
+            self.workspace_z_max = float(self.shoulder_pos_frame[2] + MAX_ARM_REACH_M)
+        self._T_f_c_av = self._world_cam_to_frame_cam(self._T_w_c_av)
+        self._T_c_f_av = np.linalg.inv(self._T_f_c_av)
+
+        # 3. Franka Panda URDF arm & gripper joint indices, limits, and robot-only home seed (ZERO scene qpos!)
         self._eef_site_id = int(model.site_name2id("gripper0_grip_site"))
         robot = self.raw_env.robots[0]
         self._arm_joint_qpos_idx = np.asarray(robot._ref_joint_pos_indexes, dtype=np.int32)
         self._arm_joint_dof_idx = np.asarray(robot._ref_joint_vel_indexes, dtype=np.int32)
+        finger_q_idx = []
+        finger_v_idx = []
+        for fn in ("gripper0_finger_joint1", "gripper0_finger_joint2"):
+            try:
+                finger_q_idx.append(int(model.get_joint_qpos_addr(fn)))
+                finger_v_idx.append(int(model.get_joint_qvel_addr(fn)))
+            except Exception:
+                pass
+        self._finger_qpos_idx = np.asarray(finger_q_idx, dtype=np.int32)
+        self._finger_dof_idx = np.asarray(finger_v_idx, dtype=np.int32)
 
         qmin_list, qmax_list = [], []
         for jname in robot.robot_joints:
@@ -277,29 +447,28 @@ class LiberoHarnessEnv:
             qmax_list.append(float(hi))
         self._arm_qmin = np.asarray(qmin_list, dtype=np.float64)
         self._arm_qmax = np.asarray(qmax_list, dtype=np.float64)
-        self._home_qpos = data.qpos.copy()
+        self._home_arm_qpos = np.asarray(
+            [float(data.qpos[i]) for i in self._arm_joint_qpos_idx], dtype=np.float64
+        )
 
-        # Scratch MjData for zero-side-effect arm-only Jacobian IK reachability check
+        # 4. Known Franka Panda URDF link body IDs ONLY (for pure-FK robot self-masking; zero scene enumeration)
+        self._robot_link_body_ids = []
+        for bname in (
+            "robot0_base", "robot0_link0", "robot0_link1", "robot0_link2", "robot0_link3",
+            "robot0_link4", "robot0_link5", "robot0_link6", "robot0_link7",
+            "gripper0_hand", "gripper0_eef", "gripper0_leftfinger", "gripper0_rightfinger",
+        ):
+            try:
+                self._robot_link_body_ids.append(int(model.body_name2id(bname)))
+            except Exception:
+                pass
+
+        # Scratch MjData for zero-side-effect arm-only Jacobian IK & inverse dynamics observer
         self._ik_data = mujoco.MjData(model._model)
-
-        # 3. Classify ONLY robot's own geoms (for external arm collision torque/force sensing)
-        self._finger_geom_ids = set()
-        self._hand_arm_geom_ids = set()
-        self._robot_all_geom_ids = set()
-        for gi in range(model.ngeom):
-            gname = (model.geom_id2name(gi) or "").lower()
-            if gname.startswith("robot0_") or gname.startswith("gripper0_"):
-                self._robot_all_geom_ids.add(gi)
-                if "finger" in gname or "pad" in gname:
-                    self._finger_geom_ids.add(gi)
-                else:
-                    self._hand_arm_geom_ids.add(gi)
-
-        # 4. Cache static calibrated third-person camera intrinsics & extrinsics
-        self._K_av = get_camera_intrinsic_matrix(sim, "agentview", self.agentview_h, self.agentview_w).astype(np.float64)
-        self._T_w_c_av = get_camera_extrinsic_matrix(sim, "agentview").astype(np.float64)
-        self._T_f_c_av = self._world_cam_to_frame_cam(self._T_w_c_av)
-        self._T_c_f_av = np.linalg.inv(self._T_f_c_av)
+        self._prev_arm_qvel = np.asarray(
+            [float(data.qvel[i]) for i in self._arm_joint_dof_idx], dtype=np.float64
+        )
+        self._prev_arm_time = float(getattr(self.raw_env, "cur_time", 0.0))
         self._geom_aabb_cache.clear()
         self._body_subtree_cache.clear()
 
@@ -384,7 +553,28 @@ class LiberoHarnessEnv:
         j2 = float(data.get_joint_qpos("gripper0_finger_joint2"))
         return max(0.0, j1 - j2)
 
+    def get_robot_link_positions(self) -> List[List[float]]:
+        """Return 3D positions of robot URDF links in `robot_base` frame via pure arm FK (zero scene reads)."""
+        if self._ik_data is None or not self._robot_link_body_ids:
+            return [self.get_tcp_pose()[:3]]
+        mj_model = self.sim.model._model
+        arm_qpos = np.asarray(self.get_robot_qpos(), dtype=np.float64)
+        gw = self.get_gripper_width()
+        with self._ik_lock:
+            d = self._ik_data
+            d.qpos[:] = 0.0
+            d.qvel[:] = 0.0
+            d.qpos[self._arm_joint_qpos_idx] = arm_qpos
+            if self._finger_qpos_idx.size == 2:
+                d.qpos[self._finger_qpos_idx[0]] = 0.5 * gw
+                d.qpos[self._finger_qpos_idx[1]] = -0.5 * gw
+            mujoco.mj_kinematics(mj_model, d)
+            pts = [self.world_to_frame(d.xpos[bid]).tolist() for bid in self._robot_link_body_ids]
+            pts.append(self.world_to_frame(d.site_xpos[self._eef_site_id]).tolist())
+        return pts
+
     def check_success(self) -> bool:
+        """Evaluator-only benchmark success predicate (NEVER called by policy/controller/perception)."""
         try:
             return bool(self._env.check_success())
         except Exception:
@@ -472,6 +662,7 @@ class LiberoHarnessEnv:
             "robot0_eye_in_hand_depth": wr_depth,
             "robot_tcp": tcp,
             "robot_qpos": self.get_robot_qpos(),
+            "robot_link_positions": self.get_robot_link_positions(),
             "gripper_width_m": gw,
             "cameras": {
                 "third_person": cam_av,
@@ -479,9 +670,24 @@ class LiberoHarnessEnv:
                 "wrist": cam_wr,
                 "robot0_eye_in_hand": cam_wr,
             },
+            "coordinate_frame": self.coordinate_frame,
             "frame_origin": self.frame_origin.tolist(),
-            "table_z": 0.0,
-            "task_success": self.check_success(),
+            "shoulder_pos_frame": self.shoulder_pos_frame.tolist(),
+            "z_table_safe": self.z_table_safe,
+            "support_plane_z": 0.0,
+            "support_plane_confidence": self.support_plane_confidence,
+            "support_plane_residual_std": self.support_plane_residual_std,
+            "support_plane_uncertainty_m": self.support_plane_uncertainty_m,
+            "support_plane_xy_extent_m": list(self.support_plane_xy_extent_m),
+            "support_plane_valid": self.support_plane_valid,
+            "workspace_bounds": {
+                "x": list(self.workspace_x_bounds),
+                "y": list(self.workspace_y_bounds),
+                "z_min": self.z_table_safe,
+                "z_max": self.workspace_z_max,
+                "max_arm_reach_m": MAX_ARM_REACH_M,
+                "min_base_radius_m": MIN_BASE_RADIUS_M,
+            },
         }
 
     def project_3d_to_agentview(
@@ -517,46 +723,52 @@ class LiberoHarnessEnv:
         self,
         target_pos_w: np.ndarray,
         R_des_site_w: np.ndarray,
-        init_qpos: np.ndarray,
+        init_arm_qpos: np.ndarray,
         max_iters: int = 16,
         rot_weight: float = 0.45,
     ) -> Tuple[bool, float, np.ndarray]:
         mj_model = self.sim.model._model
-        d = self._ik_data
-        d.qpos[:] = init_qpos
-        d.qvel[:] = 0.0
-
+        arm_q = self._arm_joint_qpos_idx
+        arm_v = self._arm_joint_dof_idx
         nv = int(mj_model.nv)
         jacp = np.zeros((3, nv), dtype=np.float64)
         jacr = np.zeros((3, nv), dtype=np.float64)
-        arm_q = self._arm_joint_qpos_idx
-        arm_v = self._arm_joint_dof_idx
         lam = 0.04
         eye6 = np.eye(6, dtype=np.float64)
 
-        pos_err = 999.0
-        for _ in range(max_iters):
+        with self._ik_lock:
+            d = self._ik_data
+            # Strictly zero ALL scene qpos — populate ONLY the 7 robot arm joint angles (zero scene state!)
+            d.qpos[:] = 0.0
+            d.qvel[:] = 0.0
+            d.qpos[arm_q] = np.asarray(init_arm_qpos, dtype=np.float64)[:7]
+            if self._finger_qpos_idx.size == 2:
+                d.qpos[self._finger_qpos_idx[0]] = 0.04
+                d.qpos[self._finger_qpos_idx[1]] = -0.04
+
+            pos_err = 999.0
+            for _ in range(max_iters):
+                mujoco.mj_kinematics(mj_model, d)
+                mujoco.mj_comPos(mj_model, d)
+                cur_p = d.site_xpos[self._eef_site_id]
+                cur_R = d.site_xmat[self._eef_site_id].reshape(3, 3)
+                dp = target_pos_w - cur_p
+                pos_err = float(np.linalg.norm(dp))
+                drot = R.from_matrix(R_des_site_w @ cur_R.T).as_rotvec()
+                if pos_err < 0.012 and float(np.linalg.norm(drot)) < 0.14:
+                    return True, pos_err, d.qpos[arm_q].copy()
+
+                mujoco.mj_jacSite(mj_model, d, jacp, jacr, self._eef_site_id)
+                J = np.vstack([jacp[:, arm_v], jacr[:, arm_v]])
+                err = np.concatenate([dp, rot_weight * drot])
+                A = J @ J.T + (lam * lam) * eye6
+                dq = J.T @ np.linalg.solve(A, err)
+                dq = np.clip(dq, -0.5, 0.5)
+                d.qpos[arm_q] = np.clip(d.qpos[arm_q] + dq, self._arm_qmin, self._arm_qmax)
+
             mujoco.mj_kinematics(mj_model, d)
-            mujoco.mj_comPos(mj_model, d)
-            cur_p = d.site_xpos[self._eef_site_id]
-            cur_R = d.site_xmat[self._eef_site_id].reshape(3, 3)
-            dp = target_pos_w - cur_p
-            pos_err = float(np.linalg.norm(dp))
-            drot = R.from_matrix(R_des_site_w @ cur_R.T).as_rotvec()
-            if pos_err < 0.012 and float(np.linalg.norm(drot)) < 0.14:
-                return True, pos_err, d.qpos.copy()
-
-            mujoco.mj_jacSite(mj_model, d, jacp, jacr, self._eef_site_id)
-            J = np.vstack([jacp[:, arm_v], jacr[:, arm_v]])
-            err = np.concatenate([dp, rot_weight * drot])
-            A = J @ J.T + (lam * lam) * eye6
-            dq = J.T @ np.linalg.solve(A, err)
-            dq = np.clip(dq, -0.5, 0.5)
-            d.qpos[arm_q] = np.clip(d.qpos[arm_q] + dq, self._arm_qmin, self._arm_qmax)
-
-        mujoco.mj_kinematics(mj_model, d)
-        pos_err = float(np.linalg.norm(target_pos_w - d.site_xpos[self._eef_site_id]))
-        return pos_err < 0.032, pos_err, d.qpos.copy()
+            pos_err = float(np.linalg.norm(target_pos_w - d.site_xpos[self._eef_site_id]))
+            return pos_err < 0.032, pos_err, d.qpos[arm_q].copy()
 
     def _check_ik_reachable(
         self,
@@ -571,16 +783,20 @@ class LiberoHarnessEnv:
         R_des_f = R.from_euler("xyz", target_rpy).as_matrix()
         R_des_site_w = self.frame_rot @ R_des_f @ _RZ_P90.T
 
-        first_seed = self.sim.data.qpos if seed_qpos is None else seed_qpos
+        first_seed = (
+            np.asarray(self.get_robot_qpos(), dtype=np.float64)
+            if seed_qpos is None
+            else np.asarray(seed_qpos, dtype=np.float64)
+        )
         ok, err, q_out = self._run_dls_ik_once(
             target_pos_w, R_des_site_w, first_seed, max_iters=14, rot_weight=0.45
         )
         if ok:
             return True, err, q_out
 
-        if self._home_qpos is not None:
+        if self._home_arm_qpos is not None:
             ok2, err2, q_out2 = self._run_dls_ik_once(
-                target_pos_w, R_des_site_w, self._home_qpos, max_iters=18, rot_weight=0.35
+                target_pos_w, R_des_site_w, self._home_arm_qpos, max_iters=18, rot_weight=0.35
             )
             if ok2 or err2 < err:
                 return ok2, err2, q_out2
@@ -590,16 +806,20 @@ class LiberoHarnessEnv:
     def check_ik_reachable(
         self, target_pos_f: Sequence[float], target_rpy: Sequence[float] = DEFAULT_TOP_DOWN_RPY
     ) -> Tuple[bool, float]:
-        """Fast single-seed Franka URDF IK reachability probe (~0.3ms)."""
+        """Fast single-seed robot-only Franka URDF IK reachability probe (~0.3ms)."""
         p = np.asarray(target_pos_f, dtype=np.float64)[:3]
         rpy = np.asarray(target_rpy, dtype=np.float64)[:3]
-        if float(np.linalg.norm(p - SHOULDER_POS_BASE)) > MAX_ARM_REACH_M:
+        if float(np.linalg.norm(p - self.shoulder_pos_frame)) > MAX_ARM_REACH_M:
             return False, 0.5
         if self._ik_data is None:
             return True, 0.0
         target_pos_w = self.frame_to_world(p)
         R_des_site_w = self.frame_rot @ R.from_euler("xyz", rpy).as_matrix() @ _RZ_P90.T
-        seed = self._home_qpos if self._home_qpos is not None else self.sim.data.qpos
+        seed = (
+            self._home_arm_qpos
+            if self._home_arm_qpos is not None
+            else np.asarray(self.get_robot_qpos(), dtype=np.float64)
+        )
         ok, err, _ = self._run_dls_ik_once(target_pos_w, R_des_site_w, seed, max_iters=10, rot_weight=0.35)
         return ok, err
 
@@ -610,6 +830,13 @@ class LiberoHarnessEnv:
         max_phases: int = 16,
     ) -> Optional[str]:
         """Validate 1..16 planned phases in <= 15ms using pure Franka URDF kinematics & workspace safety."""
+        # Strictly fail closed whenever support-plane calibration is invalid (even if a caller passes z_min),
+        # unless an explicit calibrated work-surface height was provided at environment initialization.
+        if not self._support_plane_valid:
+            return (
+                "support_plane_uncalibrated: RGB-D support plane validation failed "
+                "(insufficient inliers/extent or excessive residual); refusing table-relative motion."
+            )
         z_floor = float(self.z_table_safe if z_min is None else z_min)
         if not isinstance(phases, (list, tuple)) or len(phases) == 0:
             return "Empty phases list: expected 1 to 16 trajectory phases."
@@ -641,20 +868,23 @@ class LiberoHarnessEnv:
                     f"Phase {idx} ({pname}): z={z:.4f}m violates tabletop safety floor "
                     f"z_min={z_floor:.4f}m."
                 )
-            if not (WORKSPACE_X_BOUNDS[0] <= x <= WORKSPACE_X_BOUNDS[1]):
+            if not (self.workspace_x_bounds[0] <= x <= self.workspace_x_bounds[1]):
                 return (
-                    f"Phase {idx} ({pname}): x={x:.3f}m outside workspace "
-                    f"[{WORKSPACE_X_BOUNDS[0]}, {WORKSPACE_X_BOUNDS[1]}]m."
+                    f"Phase {idx} ({pname}): x={x:.3f}m outside workcell bounds "
+                    f"[{self.workspace_x_bounds[0]:.2f}, {self.workspace_x_bounds[1]:.2f}]m."
                 )
-            if not (WORKSPACE_Y_BOUNDS[0] <= y <= WORKSPACE_Y_BOUNDS[1]):
+            if not (self.workspace_y_bounds[0] <= y <= self.workspace_y_bounds[1]):
                 return (
-                    f"Phase {idx} ({pname}): y={y:.3f}m outside workspace "
-                    f"[{WORKSPACE_Y_BOUNDS[0]}, {WORKSPACE_Y_BOUNDS[1]}]m."
+                    f"Phase {idx} ({pname}): y={y:.3f}m outside workcell bounds "
+                    f"[{self.workspace_y_bounds[0]:.2f}, {self.workspace_y_bounds[1]:.2f}]m."
                 )
-            if z > WORKSPACE_Z_MAX:
-                return f"Phase {idx} ({pname}): z={z:.3f}m exceeds max height {WORKSPACE_Z_MAX:.2f}m."
+            if z > self.workspace_z_max:
+                return (
+                    f"Phase {idx} ({pname}): z={z:.3f}m exceeds shoulder-derived max height "
+                    f"{self.workspace_z_max:.2f}m."
+                )
 
-            shoulder_dist = float(np.linalg.norm(arr[:3] - SHOULDER_POS_BASE))
+            shoulder_dist = float(np.linalg.norm(arr[:3] - self.shoulder_pos_frame))
             if shoulder_dist > MAX_ARM_REACH_M:
                 return (
                     f"Phase {idx} ({pname}): target {np.round(arr[:3], 3).tolist()} exceeds "
@@ -664,13 +894,7 @@ class LiberoHarnessEnv:
             if xy_rad < MIN_BASE_RADIUS_M:
                 return f"Phase {idx} ({pname}): xy radius {xy_rad:.3f}m too close to robot base."
 
-            R_des = R.from_euler("xyz", arr[3:6]).as_matrix()
-            if float(R_des[2, 2]) > 0.25:
-                return (
-                    f"Phase {idx} ({pname}): orientation rpy={np.round(arr[3:6], 3).tolist()} "
-                    f"points gripper upward (use top-down nominal [3.1416, 0.0, yaw])."
-                )
-
+            # Orientation feasibility is admitted purely via full 6-DoF Franka URDF IK (no fixed upward-axis veto)
             reachable, ik_err, ik_seed = self._check_ik_reachable(arr[:3], arr[3:6], seed_qpos=ik_seed)
             if not reachable:
                 return (
@@ -683,13 +907,26 @@ class LiberoHarnessEnv:
     # ------------------------------------------------------------------
     # Fast Real-Robot Reflex Controller (v3: Bit-Exact FastOSCStepper + L_inf Waypoints)
     # ------------------------------------------------------------------
-    def _wrap_topdown_yaw_symmetry(self, target_pose: Sequence[float]) -> np.ndarray:
-        """Exploit 180-deg parallel-jaw symmetry for top-down poses when |delta_yaw| > 2.0 rad.
+    def _wrap_topdown_yaw_symmetry(
+        self,
+        target_pose: Sequence[float],
+        gripper: Optional[float] = None,
+        allow_jaw_symmetry: Optional[bool] = None,
+    ) -> np.ndarray:
+        """Apply exact pi-symmetry of an unloaded, open parallel-jaw gripper to avoid unnecessary wrist wrap.
 
-        Prevents Franka joint-7 wrist-stop stalls on unnecessary >115-deg twists while leaving
-        intentional 80-deg stove-knob turns and 90-deg object realignments completely untouched.
+        Strictly disabled whenever the gripper is closed/closing or holding a load so intentional
+        in-hand reorientations and mechanism rotations are always executed faithfully.
         """
         tgt = np.asarray(target_pose, dtype=np.float64).copy()
+        if allow_jaw_symmetry is False:
+            return tgt
+        if allow_jaw_symmetry is None:
+            # Apply 180-deg parallel-jaw symmetry ONLY when commanding open AND currently open/unloaded
+            if gripper is None or float(gripper) < 0.5:
+                return tgt
+            if self._last_gripper_cmd > 0.0 or self.get_gripper_width() < 0.055:
+                return tgt
         if abs(tgt[3]) < 2.75 or abs(tgt[4]) > 0.25:
             return tgt
         cur_pose = self.get_tcp_pose()
@@ -697,8 +934,7 @@ class LiberoHarnessEnv:
             return tgt
         cur_yaw = float(cur_pose[5])
         dy = (float(tgt[5]) - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
-        if abs(dy) > 2.0:
-            # Flip by pi (equivalent parallel-jaw finger alignment) to take short wrist path
+        if abs(dy) > (0.5 * math.pi):
             alt_yaw = float(tgt[5]) - math.pi if dy > 0.0 else float(tgt[5]) + math.pi
             alt_yaw = (alt_yaw + math.pi) % (2.0 * math.pi) - math.pi
             tgt[5] = alt_yaw
@@ -709,53 +945,58 @@ class LiberoHarnessEnv:
         target_pose: Sequence[float],
         speed: str = "normal",
         gripper: Optional[float] = None,
+        allow_jaw_symmetry: Optional[bool] = None,
     ) -> List[np.ndarray]:
-        """Generate smooth intermediate TCP waypoints from current pose to `target_pose`.
+        """Generate time-parameterized TCP waypoints from SI-unit physical speeds & control `dt`.
 
-        Delegates to `FastReflexController.interpolate_40hz` when enabled (axis-aware `L_inf`
-        step sizing matching Franka OSC_POSE bounds), with pure-Python fallback.
+        Delegates to `FastReflexController.interpolate_40hz` when enabled; pure-Python fallback
+        uses the identical SI-unit `RobotMotionConfig` (m/s, rad/s, seconds) derived dynamically
+        from `control_timestep` with zero hardcoded tick counts.
         """
-        tgt = self._wrap_topdown_yaw_symmetry(target_pose)
+        tgt = self._wrap_topdown_yaw_symmetry(
+            target_pose, gripper=gripper, allow_jaw_symmetry=allow_jaw_symmetry
+        )
         if self._fast_ctrl is not None:
-            wps = self._fast_ctrl.interpolate_40hz(tgt, speed=speed, gripper=gripper)
-            # Guarantee full gripper close/open dwell even if preceding phase left 6-22mm lag
-            cur_pos, R_cur = self._get_tcp_pos_and_mat()
-            pos_dist = float(np.linalg.norm(tgt[:3] - cur_pos))
-            rot_dist = float(np.linalg.norm(R.from_matrix(R.from_euler("xyz", tgt[3:6]).as_matrix() @ R_cur.T).as_rotvec()))
-            if pos_dist < 0.025 and rot_dist < 0.15:
-                min_dwell = 7 if (gripper is not None and float(gripper) >= 0.5) else 14
-                if len(wps) < min_dwell:
-                    wps.extend([tgt.copy() for _ in range(min_dwell - len(wps))])
-            return wps
+            return self._fast_ctrl.interpolate_40hz(tgt, speed=speed, gripper=gripper)
+
+        from fast_controller import DEFAULT_MOTION_CONFIG
 
         cur_pos, R_cur = self._get_tcp_pos_and_mat()
         tgt_pos = tgt[:3]
         R_tgt = R.from_euler("xyz", tgt[3:6]).as_matrix()
+        dt = max(1e-4, float(getattr(self.raw_env, "control_timestep", DEFAULT_MOTION_CONFIG.control_dt_s)))
 
-        pos_dist = float(np.linalg.norm(tgt_pos - cur_pos))
+        dp = tgt_pos - cur_pos
+        pos_dist = float(np.linalg.norm(dp))
         rel_rotvec = R.from_matrix(R_tgt @ R_cur.T).as_rotvec()
         rot_dist = float(np.linalg.norm(rel_rotvec))
 
-        # In-place gripper dwell (e.g., `grasp` or `release` phase)
-        if pos_dist < 0.006 and rot_dist < 0.05:
-            return [tgt.copy() for _ in range(11)]
+        # Keep in-place gripper actuation dwell distinct from TCP transit, derived purely from SI durations
+        if pos_dist < 0.025 and rot_dist < 0.15:
+            dwell_s = (
+                DEFAULT_MOTION_CONFIG.release_max_s
+                if (gripper is not None and float(gripper) >= 0.5)
+                else DEFAULT_MOTION_CONFIG.grasp_max_s
+            )
+            n_dwell = max(1, int(math.ceil(dwell_s / dt)))
+            return [tgt.copy() for _ in range(n_dwell)]
 
-        # Speed profiles: (step_m, step_rad, min_move, settle_n)
-        # Tuned so transit lag stays < 45mm (safely under 60mm watchdog) & contact settle < 3mm
-        speed_cfg = {
-            "fast": (0.018, 0.22, 4, 2),
-            "normal": (0.014, 0.16, 5, 3),
-            "precise": (0.0085, 0.11, 6, 4),
-        }
-        step_m, step_rad, min_move, settle_n = speed_cfg.get(speed, speed_cfg["normal"])
-        n_pos = int(math.ceil(pos_dist / step_m))
-        n_rot = int(math.ceil(rot_dist / step_rad))
-        n_move = min(60, max(min_move, n_pos, n_rot))
+        prof = DEFAULT_MOTION_CONFIG.get_profile(speed)
+        linf_dist = float(np.max(np.abs(dp)))
+        dur_s = max(
+            prof.min_move_s,
+            linf_dist / max(prof.axis_speed_mps, 1e-6),
+            pos_dist / max(prof.l2_speed_mps, 1e-6),
+            rot_dist / max(prof.rot_speed_radps, 1e-6),
+        )
+        n_move = max(1, int(math.ceil(dur_s / dt)))
+        settle_n = max(0, int(round(prof.settle_s / dt)))
 
         waypoints: List[np.ndarray] = []
+        inv_n = 1.0 / float(n_move)
         for i in range(1, n_move + 1):
-            alpha = i / float(n_move)
-            p_i = (1.0 - alpha) * cur_pos + alpha * tgt_pos
+            alpha = i * inv_n
+            p_i = cur_pos + alpha * dp
             R_i = R.from_rotvec(alpha * rel_rotvec).as_matrix() @ R_cur
             euler_i = R.from_matrix(R_i).as_euler("xyz")
             if euler_i[0] < -2.8:
@@ -768,26 +1009,85 @@ class LiberoHarnessEnv:
         return waypoints
 
     def _compute_arm_external_force(self) -> float:
-        """Estimate external contact force (N) on arm/hand body (equivalent to Panda joint-torque wrench)."""
-        data = self.sim.data
-        max_f = 0.0
-        wrench = np.zeros(6, dtype=np.float64)
-        for ci in range(int(data.ncon)):
-            con = data.contact[ci]
-            g1, g2 = int(con.geom1), int(con.geom2)
-            # Exclude finger pad grasping contacts and robot self-contacts
-            if g1 in self._finger_geom_ids or g2 in self._finger_geom_ids:
-                continue
-            is_arm_ext = (
-                (g1 in self._hand_arm_geom_ids and g2 not in self._robot_all_geom_ids)
-                or (g2 in self._hand_arm_geom_ids and g1 not in self._robot_all_geom_ids)
-            )
-            if is_arm_ext:
-                mujoco.mj_contactForce(self.sim.model._model, data._data, ci, wrench)
-                fn = float(np.linalg.norm(wrench[:3]))
-                if fn > max_f:
-                    max_f = fn
-        return max_f
+        """Estimate external EEF force (N) via a pure robot-only inverse-dynamics torque residual observer.
+
+        Computes `tau_ext = tau_id_robot(q, dq, ddq) - tau_actuator` on an isolated robot-only
+        scratch `MjData` populated strictly from robot joint encoders (`q`, `dq`, consecutive
+        encoder finite-difference `ddq`, and measured motor effort `qfrc_actuator[arm_v]`),
+        excluding internal mechanical joint stops within 0.08 rad of `[qmin, qmax]` and mapping
+        `tau_ext` through the damped robot-only arm Jacobian pseudoinverse (`lam = 0.18`).
+        Matches real `libfranka` `O_F_ext_hat_K` with zero solver contact/constraint oracle reads.
+        """
+        mj_model = self.sim.model._model
+        mj_data = self.sim.data._data
+        arm_q = self._arm_joint_qpos_idx
+        arm_v = self._arm_joint_dof_idx
+        q_arm = np.asarray(mj_data.qpos[arm_q], dtype=np.float64)
+        dq_arm = np.asarray(mj_data.qvel[arm_v], dtype=np.float64)
+        tau_act = np.asarray(mj_data.qfrc_actuator[arm_v], dtype=np.float64)
+
+        cur_time = float(getattr(self.raw_env, "cur_time", 0.0))
+        cur_step = int(getattr(self.raw_env, "timestep", -1))
+        stepper = getattr(self._fast_ctrl, "stepper", None) if self._fast_ctrl is not None else None
+        if (
+            stepper is not None
+            and getattr(stepper, "last_arm_ddq_enc", None) is not None
+            and int(getattr(stepper, "last_arm_step_id", -2)) == cur_step
+        ):
+            ddq_arm = np.asarray(stepper.last_arm_ddq_enc, dtype=np.float64)
+        elif self._prev_arm_qvel is not None and (cur_time - self._prev_arm_time) > 1e-6:
+            ddq_arm = (dq_arm - self._prev_arm_qvel) / (cur_time - self._prev_arm_time)
+        else:
+            ddq_arm = np.zeros(7, dtype=np.float64)
+
+        self._prev_arm_qvel = dq_arm.copy()
+        self._prev_arm_time = cur_time
+
+        if self._ik_data is None:
+            return 0.0
+
+        nv = int(mj_model.nv)
+        tau_rne = np.zeros(nv, dtype=np.float64)
+        jacp = np.zeros((3, nv), dtype=np.float64)
+        jacr = np.zeros((3, nv), dtype=np.float64)
+        with self._ik_lock:
+            d = self._ik_data
+            d.qpos[:] = 0.0
+            d.qvel[:] = 0.0
+            d.qacc[:] = 0.0
+            d.qpos[arm_q] = q_arm
+            d.qvel[arm_v] = dq_arm
+            d.qacc[arm_v] = ddq_arm
+            if self._finger_qpos_idx.size == 2:
+                d.qpos[self._finger_qpos_idx] = mj_data.qpos[self._finger_qpos_idx]
+            if self._finger_dof_idx.size == 2:
+                d.qvel[self._finger_dof_idx] = mj_data.qvel[self._finger_dof_idx]
+            mujoco.mj_kinematics(mj_model, d)
+            mujoco.mj_comPos(mj_model, d)
+            mujoco.mj_crb(mj_model, d)
+            mujoco.mj_comVel(mj_model, d)
+            mujoco.mj_rne(mj_model, d, 1, tau_rne)
+            mujoco.mj_jacSite(mj_model, d, jacp, jacr, self._eef_site_id)
+
+        tau_id = (
+            tau_rne[arm_v]
+            + np.asarray(mj_model.dof_armature[arm_v], dtype=np.float64) * ddq_arm
+            + np.asarray(mj_model.dof_damping[arm_v], dtype=np.float64) * dq_arm
+        )
+        tau_ext = tau_id - tau_act
+
+        # Exclude internal mechanical joint-limit stops (not external Cartesian contact)
+        near_limit = (q_arm <= self._arm_qmin + 0.08) | (q_arm >= self._arm_qmax - 0.08)
+        tau_ext[near_limit] = 0.0
+
+        if float(np.linalg.norm(tau_ext)) < 1e-4:
+            return 0.0
+
+        J_arm = np.vstack([jacp[:, arm_v], jacr[:, arm_v]])
+        lam = 0.18
+        A = J_arm @ J_arm.T + (lam * lam) * np.eye(6, dtype=np.float64)
+        wrench = np.linalg.solve(A, J_arm @ tau_ext)
+        return float(np.linalg.norm(wrench[:3]))
 
     def step_controller(
         self, target_pose: Sequence[float], gripper: float
@@ -846,7 +1146,6 @@ class LiberoHarnessEnv:
             gripper_width_m=gw,
             tcp_pose=tcp_list,
             holding_object_hint=holding_hint,
-            task_success=self.check_success(),
             max_contact_force_n=max_f,
         )
 
@@ -999,76 +1298,13 @@ class LiberoHarnessEnv:
 
         return entities
 
-    # ------------------------------------------------------------------
-    # External Test/Demo Utility: Physical Disturbance Injection
-    # ------------------------------------------------------------------
-    def inject_disturbance(
-        self,
-        object_name: Union[str, int],
-        delta_xyz: Sequence[float],
-    ) -> Dict[str, Any]:
-        """External test harness helper simulating a human nudging an object during a grasp demo.
 
-        Never called by policy or perception; exists strictly for anti-disturbance demo harnesses.
-        """
-        raw = self.raw_env
-        objects_dict = getattr(raw, "objects_dict", {})
-        if not objects_dict:
-            raise ValueError("No movable objects available in environment.")
-
-        matched_name: Optional[str] = None
-        if isinstance(object_name, str):
-            if object_name in objects_dict:
-                matched_name = object_name
-            else:
-                query = object_name.strip().lower()
-                cands = [
-                    k
-                    for k in objects_dict
-                    if _clean_object_label(k) == query or query in k.lower()
-                ]
-                if len(cands) == 1:
-                    matched_name = cands[0]
-                elif len(cands) > 1:
-                    tcp_xy = np.asarray(self.get_tcp_pose()[:2], dtype=np.float64)
-                    best_d = 1e9
-                    for k in cands:
-                        bid = self.sim.model.body_name2id(objects_dict[k].root_body)
-                        pos_f = self.world_to_frame(self.sim.data.body_xpos[bid])
-                        d = float(np.linalg.norm(pos_f[:2] - tcp_xy))
-                        if d < best_d:
-                            best_d = d
-                            matched_name = k
-        if matched_name is None:
-            raise KeyError(
-                f"Could not match movable object {object_name!r}; available: {list(objects_dict.keys())}"
-            )
-
-        obj = objects_dict[matched_name]
-        jname = obj.joints[0]
-        qpos = self.sim.data.get_joint_qpos(jname).copy()
-        pre_world = qpos[:3].copy()
-        pre_frame = self.world_to_frame(pre_world)
-
-        delta_f = np.asarray(delta_xyz, dtype=np.float64)[:3]
-        delta_w = self.frame_rot @ delta_f
-        new_world = pre_world + delta_w
-        new_world[2] = max(new_world[2], pre_world[2])
-        qpos[:3] = new_world
-
-        self.sim.data.set_joint_qpos(jname, qpos)
-        self.sim.data.set_joint_qvel(jname, np.zeros(6, dtype=np.float64))
-        self.sim.forward()
-
-        for _ in range(2):
-            self._env.step([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, self._last_gripper_cmd])
-
-        post_world = self.sim.data.get_joint_qpos(jname)[:3].copy()
-        post_frame = self.world_to_frame(post_world)
-        return {
-            "object_name": matched_name,
-            "clean_label": _clean_object_label(matched_name),
-            "pre_center": [round(float(x), 4) for x in pre_frame],
-            "post_center": [round(float(x), 4) for x in post_frame],
-            "delta_applied": [round(float(x), 4) for x in (post_frame - pre_frame)],
-        }
+def __getattr__(name: str) -> Any:
+    """Lazy re-export of standalone evaluator-only `EvaluatorDisturbanceHandle` from `eval_disturbance`."""
+    if name == "EvaluatorDisturbanceHandle":
+        try:
+            from eval_disturbance import EvaluatorDisturbanceHandle
+        except ImportError:
+            from src.eval_disturbance import EvaluatorDisturbanceHandle
+        return EvaluatorDisturbanceHandle
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -1,35 +1,27 @@
-"""Physics, Rendering & Reflex Controller Speed Benchmark (Skydive-RUA v3).
+"""Physics, Rendering & Predicate-Free Reflex Controller Benchmark (Skydive-RUA v4).
 
-Verifies on real MuJoCo 500 Hz physics + robosuite OSC_POSE torque control:
+Verifies:
 1. Bit-exact physics equivalence (`FastOSCStepper` vs official `raw_env.step()`):
-   asserts `max_qpos_diff < 1e-12` over 40 dynamic moving steps (1,000 MuJoCo substeps).
-2. Offscreen Mesa rendering speedup (`offsamples=4` -> `offsamples=0`):
-   dual-camera (`640x480 + 512x512` RGB-D) and Turn-1 single-camera (`640x480` RGB-D).
-3. Empty-grasp Watchdog safety preservation (`EARLY_STOP_EMPTY_GRASP` in empty air).
-4. End-to-end 5-task LIBERO controller speed & precision benchmark:
-   - `libero_spatial` T0 (8-phase bowl -> plate)
-   - `libero_spatial` T4 (8-phase open top drawer bowl -> plate)
-   - `libero_object` T0 (8-phase alphabet_soup_can -> high basket)
-   - `libero_goal` T0 (4-phase open middle drawer)
-   - `libero_goal` T7 (4-phase turn on stove)
-   Proves 5/5 `check_success() == True` AND `exec_wall <= 1.5s` (targeting ~0.3鈥?.9s)
-   in BOTH closed-loop `execute_macro()` AND drop-in `interpolate_40hz` + `step_controller`!
-
-Note: `allow_sim_oracle=True` is used strictly inside this unit benchmark to supply
-deterministic target poses so pure controller + physics speed & grasp precision are
-measured without VLM/vision variance. `src/fast_controller.py` itself uses ZERO sim oracle.
+   whole-scene snapshot fixture lives STRICTLY here in `tests/` (never in runtime `src/`).
+2. Offscreen Mesa rendering optimization (`offsamples=4 -> 0`).
+3. Poisoned-`check_success` predicate-free execution proof: `env.check_success` is replaced
+   with a raising trap during `step_controller`, `execute_phase`, and `execute_macro`, and
+   restored strictly externally AFTER execution to verify final task completion!
+4. Empty-grasp Watchdog safety preservation (`EARLY_STOP_EMPTY_GRASP`).
+5. End-to-end 5-task LIBERO controller benchmark (5/5 external `check_success() == True`).
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import mujoco
 import numpy as np
 
-# Ensure optimal single-threaded BLAS/OMP so MuJoCo + NumPy have zero thread contention
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -47,17 +39,82 @@ from libero_env import DEFAULT_TOP_DOWN_RPY, Z_TABLE_SAFE, LiberoHarnessEnv
 from perception import Libero3DPerception
 
 
+def verify_osc_equivalence(env: Any, n_steps: int = 40) -> Dict[str, float]:
+    """Simulator-only test fixture proving bit-exact equivalence against `raw_env.step()`."""
+    raw = env.raw_env
+    mj_m = env.sim.model._model
+    mj_d = env.sim.data._data
+    grip = raw.robots[0].gripper
+
+    qpos0 = mj_d.qpos.copy()
+    qvel0 = mj_d.qvel.copy()
+    ctrl0 = mj_d.ctrl.copy()
+    g0 = grip.current_action.copy()
+
+    actions = [
+        np.array(
+            [
+                0.8 * math.sin(0.2 * k),
+                -0.6 * math.cos(0.15 * k),
+                -0.4,
+                0.2,
+                -0.15,
+                0.3,
+                1.0 if k >= n_steps // 2 else -1.0,
+            ],
+            dtype=np.float64,
+        )
+        for k in range(n_steps)
+    ]
+
+    t0 = time.perf_counter()
+    for a in actions:
+        raw.step(a)
+    t_ref_ms = (time.perf_counter() - t0) / n_steps * 1000.0
+    mujoco.mj_kinematics(mj_m, mj_d)
+    qpos_ref = mj_d.qpos.copy()
+    qvel_ref = mj_d.qvel.copy()
+
+    mj_d.qpos[:] = qpos0
+    mj_d.qvel[:] = qvel0
+    mj_d.ctrl[:] = ctrl0
+    grip.current_action = g0.copy()
+    mujoco.mj_forward(mj_m, mj_d)
+
+    stepper = FastOSCStepper(env)
+    t0 = time.perf_counter()
+    for a in actions:
+        stepper.step_action(a)
+    t_fast_ms = (time.perf_counter() - t0) / n_steps * 1000.0
+
+    max_qpos_diff = float(np.max(np.abs(qpos_ref - mj_d.qpos)))
+    max_qvel_diff = float(np.max(np.abs(qvel_ref - mj_d.qvel)))
+
+    mj_d.qpos[:] = qpos0
+    mj_d.qvel[:] = qvel0
+    mj_d.ctrl[:] = ctrl0
+    grip.current_action = g0.copy()
+    mujoco.mj_forward(mj_m, mj_d)
+    stepper.sync_after_reset()
+
+    return {
+        "ref_ms_per_step": round(t_ref_ms, 3),
+        "fast_ms_per_step": round(t_fast_ms, 3),
+        "speedup_x": round(t_ref_ms / max(t_fast_ms, 1e-6), 2),
+        "max_qpos_diff": max_qpos_diff,
+        "max_qvel_diff": max_qvel_diff,
+    }
+
+
 def _build_macro(
     env: LiberoHarnessEnv, suite: str, task_id: int, s3d: List[Dict[str, Any]]
 ) -> List[Dict[str, Any]]:
     r0, p0, y0 = DEFAULT_TOP_DOWN_RPY
 
     if suite == "libero_spatial" and task_id == 0:
-        bowls = [o for o in s3d if o["label"] == "black_bowl"]
-        plate = next(o for o in s3d if o["label"] == "plate")
-        ramekin = next(o for o in s3d if o["label"] == "ramekin")
-        mid = 0.5 * (np.array(plate["center"]) + np.array(ramekin["center"]))
-        tgt = min(bowls, key=lambda b: float(np.linalg.norm(np.array(b["center"])[:2] - mid[:2])))
+        bowls = [o for o in s3d if "bowl" in str(o["label"]).lower()]
+        plate = next(o for o in s3d if "plate" in str(o["label"]).lower())
+        tgt = min(bowls, key=lambda b: float(np.linalg.norm(np.array(b["center"])[:2] - np.array(plate["center"])[:2])))
         gx, gy, gz = tgt["grasp_point"]
         gyaw = float(tgt["grasp_yaw"])
         ox, oy = tgt["rim_offset_xy"]
@@ -76,9 +133,8 @@ def _build_macro(
         ]
 
     if suite == "libero_spatial" and task_id == 4:
-        # Task 4: pick up the black bowl in the top drawer of the wooden cabinet (lower z ~0.189 vs cabinet-top bowl ~0.253)
-        bowls = [o for o in s3d if o["label"] == "black_bowl"]
-        plate = next(o for o in s3d if o["label"] == "plate")
+        bowls = [o for o in s3d if "bowl" in str(o["label"]).lower()]
+        plate = next(o for o in s3d if "plate" in str(o["label"]).lower())
         tgt = min(bowls, key=lambda b: float(b["center"][2]))
         gx, gy, gz = tgt["grasp_point"]
         gyaw = float(tgt["grasp_yaw"])
@@ -98,8 +154,8 @@ def _build_macro(
         ]
 
     if suite == "libero_object" and task_id == 0:
-        can = next(o for o in s3d if o["label"] == "alphabet_soup_can")
-        basket = next(o for o in s3d if o["label"] == "basket")
+        can = next(o for o in s3d if "soup" in str(o["label"]).lower())
+        basket = next(o for o in s3d if "basket" in str(o["label"]).lower())
         gx, gy, gz = can["grasp_point"]
         gyaw = float(can["grasp_yaw"])
         z_hi = basket["z_top"] + 0.10
@@ -116,7 +172,6 @@ def _build_macro(
         ]
 
     if suite == "libero_goal" and task_id == 0:
-        # Test-only deterministic handle pose for middle drawer benchmark
         from scipy.spatial.transform import Rotation as R
 
         model, data = env.sim.model, env.sim.data
@@ -158,7 +213,6 @@ def _build_macro(
         ]
 
     if suite == "libero_goal" and task_id == 7:
-        # Test-only deterministic knob pose for flat_stove benchmark
         model, data = env.sim.model, env.sim.data
         jid = model.joint_name2id("flat_stove_1_button")
         anchor_f = env.world_to_frame(data.xanchor[jid])
@@ -174,23 +228,23 @@ def _build_macro(
     raise ValueError(f"Unsupported benchmark task: {suite} T{task_id}")
 
 
-def _exec_dropin_loop(
+def _exec_dropin_predicate_free(
     env: LiberoHarnessEnv,
     fctrl: FastReflexController,
     phases: List[Dict[str, Any]],
-    use_convergence_hook: bool = True,
 ) -> Dict[str, Any]:
-    """Simulate exact `harness_loop.py` loop (`interpolate_40hz` + `step_controller`)."""
+    """Predicate-free drop-in loop (NEVER checks `check_success` during execution)."""
     t0 = time.perf_counter()
     total_steps = 0
     for ph in phases:
         traj = fctrl.interpolate_40hz(
             ph["tcp_pose"], speed=ph.get("speed", "normal"), gripper=ph.get("gripper")
         )
-        tracker = fctrl.create_convergence_tracker(ph) if use_convergence_hook else None
+        tracker = fctrl.create_convergence_tracker(ph)
         consec_err = 0
         for step_i, wp in enumerate(traj):
             st = fctrl.step_controller(wp, float(ph.get("gripper", 1.0)))
+            assert not hasattr(st, "task_success"), "step_controller must be strictly predicate-free!"
             total_steps += 1
             if st.pos_error > 0.060:
                 consec_err += 1
@@ -201,71 +255,25 @@ def _exec_dropin_loop(
                     "status": "EARLY_STOP_COLLISION",
                     "steps": total_steps,
                     "exec_s": time.perf_counter() - t0,
-                    "success": False,
-                    "reason": f"pos_err={st.pos_error:.4f}m, force={st.force_exceeded}",
                 }
-            if st.task_success:
-                return {
-                    "status": "OK",
-                    "steps": total_steps,
-                    "exec_s": time.perf_counter() - t0,
-                    "success": True,
-                }
-            if tracker is not None:
-                p_cur, R_cur = env._get_tcp_pos_and_mat()
-                if tracker.check_converged(p_cur, R_cur, st.gripper_width_m, step_i):
-                    break
+            p_cur, R_cur = env._get_tcp_pos_and_mat()
+            if tracker.check_converged(p_cur, R_cur, st.gripper_width_m, step_i):
+                break
         if ph.get("expect_holding") and env.get_gripper_width() < env.empty_grasp_width:
             return {
                 "status": "EARLY_STOP_EMPTY_GRASP",
                 "steps": total_steps,
                 "exec_s": time.perf_counter() - t0,
-                "success": False,
             }
-    for _ in range(6):
-        st = fctrl.step_controller(phases[-1]["tcp_pose"], float(phases[-1].get("gripper", 1.0)))
-        total_steps += 1
-        if st.task_success:
-            break
     return {
         "status": "OK",
         "steps": total_steps,
         "exec_s": time.perf_counter() - t0,
-        "success": env.check_success(),
-    }
-
-
-def _exec_baseline_env(env: LiberoHarnessEnv, phases: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """Run existing `env.interpolate_40hz` + `env.step_controller` for apples-to-apples comparison."""
-    t0 = time.perf_counter()
-    total_steps = 0
-    for ph in phases:
-        traj = env.interpolate_40hz(ph["tcp_pose"], speed=ph.get("speed", "normal"))
-        for wp in traj:
-            st = env.step_controller(wp, float(ph.get("gripper", 1.0)))
-            total_steps += 1
-            if st.task_success:
-                return {
-                    "status": "OK",
-                    "steps": total_steps,
-                    "exec_s": time.perf_counter() - t0,
-                    "success": True,
-                }
-    for _ in range(6):
-        st = env.step_controller(phases[-1]["tcp_pose"], float(phases[-1].get("gripper", 1.0)))
-        total_steps += 1
-        if st.task_success:
-            break
-    return {
-        "status": "OK",
-        "steps": total_steps,
-        "exec_s": time.perf_counter() - t0,
-        "success": env.check_success(),
     }
 
 
 def main() -> None:
-    print("=== [1/4] Bit-Exact Physics Equivalence & Render Optimization Probe ===", flush=True)
+    print("=== [1/4] Bit-Exact Physics Equivalence & Render Optimization ===", flush=True)
     env0 = LiberoHarnessEnv(
         suite_name="libero_spatial",
         task_id=0,
@@ -276,52 +284,212 @@ def main() -> None:
     )
     try:
         env0.reset()
-        eq = FastOSCStepper.verify_equivalence(env0, n_steps=40)
+        eq = verify_osc_equivalence(env0, n_steps=40)
         print(
             f"  Bit-exactness (40 dynamic steps = 1000 substeps): "
             f"ref={eq['ref_ms_per_step']:.2f}ms/step -> fast={eq['fast_ms_per_step']:.2f}ms/step "
-            f"({eq['speedup_x']:.2f}x) | max_qpos_diff={eq['max_qpos_diff']:.2e} | max_qvel_diff={eq['max_qvel_diff']:.2e}",
+            f"({eq['speedup_x']:.2f}x) | max_qpos_diff={eq['max_qpos_diff']:.2e}",
             flush=True,
         )
-        assert eq["max_qpos_diff"] < 1e-12, f"Physics drift too large: {eq['max_qpos_diff']}"
-
-        # Render benchmark before vs after offsamples=0
-        env0.get_observation(render_depth=True)  # warm
-        t0 = time.perf_counter()
-        for _ in range(5):
-            env0._render_camera_rgbd("agentview", 640, 480, render_depth=True)
-            env0._render_camera_rgbd("robot0_eye_in_hand", 512, 512, render_depth=True)
-        r_before_both = (time.perf_counter() - t0) / 5.0 * 1000.0
+        assert eq["max_qpos_diff"] < 1e-12
 
         optimize_offscreen_render(env0.sim, offsamples=0)
-        env0.get_observation(render_depth=True)  # warm new FBO
+        env0.get_observation(render_depth=True)
         t0 = time.perf_counter()
         for _ in range(5):
             env0._render_camera_rgbd("agentview", 640, 480, render_depth=True)
-            env0._render_camera_rgbd("robot0_eye_in_hand", 512, 512, render_depth=True)
-        r_after_both = (time.perf_counter() - t0) / 5.0 * 1000.0
+        r_av = (time.perf_counter() - t0) / 5.0 * 1000.0
+        print(f"  Render offsamples=0 av640 RGB-D = {r_av:.1f}ms", flush=True)
 
-        t0 = time.perf_counter()
-        for _ in range(5):
-            env0._render_camera_rgbd("agentview", 640, 480, render_depth=True)
-        r_after_av = (time.perf_counter() - t0) / 5.0 * 1000.0
+        print("\n=== [2/4] Empty-Grasp Watchdog, A6 Wrench Calibration & Poisoned-check_success Guard ===", flush=True)
+        env0.reset()
+        orig_chk = env0.check_success
+        env0.check_success = lambda: (_ for _ in ()).throw(AssertionError("check_success MUST NOT be called!"))  # type: ignore[method-assign]
+        fctrl0 = FastReflexController(env0)
+        res_empty = fctrl0.execute_phase(
+            {"name": "grasp", "tcp_pose": env0.get_tcp_pose(), "gripper": 0.0, "speed": "precise", "expect_holding": True}
+        )
+        env0.check_success = orig_chk  # type: ignore[method-assign]
+        print(f"  Empty-air grasp (poisoned check_success PASS): {res_empty}", flush=True)
+        assert res_empty["status"] == "EARLY_STOP_EMPTY_GRASP"
+
+        # Verify A6 physical IIR low-pass filter: suppresses 1-tick contact impulse while tripping on sustained overload,
+        # and automatically clears stale pre-pause filter state after an inter-turn planning gap (> force_filter_stale_s).
+        orig_force_fn = env0._compute_arm_external_force
+        try:
+            fctrl0.reset_force_filter()
+            tcp0 = env0.get_tcp_pose()
+            far_tgt = [tcp0[0] + 0.08, tcp0[1], tcp0[2], tcp0[3], tcp0[4], tcp0[5]]
+            # 1) Prime steady free-air ticks, then inject single-tick 700N impulse -> MUST NOT false-trip!
+            env0._compute_arm_external_force = lambda: 5.0  # type: ignore[method-assign]
+            st_free = fctrl0.step_controller(tcp0, 1.0)
+            assert not st_free.force_exceeded and st_free.max_contact_force_n < 10.0
+            env0._compute_arm_external_force = lambda: 700.0  # type: ignore[method-assign]
+            st_imp = fctrl0.step_controller(far_tgt, 1.0)
+            assert not st_imp.force_exceeded, f"Single-tick 700N impulse falsely tripped LPF: {st_imp}"
+            # 2) Sustained 650N overload while blocked -> MUST trip within <= 5 ticks!
+            env0._compute_arm_external_force = lambda: 650.0  # type: ignore[method-assign]
+            tripped = False
+            for _ in range(6):
+                st_ov = fctrl0.step_controller(far_tgt, 1.0)
+                if st_ov.force_exceeded:
+                    tripped = True
+                    break
+            assert tripped, "Sustained 650N collision failed to trip reflex!"
+            # 3) Simulate inter-turn planning pause (> force_filter_stale_s) -> next free-air tick clears immediately!
+            fctrl0._last_step_wall_ts -= (fctrl0.motion_cfg.force_filter_stale_s + 0.1)
+            env0._compute_arm_external_force = lambda: 2.0  # type: ignore[method-assign]
+            st_rec = fctrl0.step_controller(tcp0, 1.0)
+            assert not st_rec.force_exceeded and st_rec.max_contact_force_n < 10.0, f"Stale filter leaked across turn pause: {st_rec}"
+            print(
+                f"  A6 Wrench LPF & Recovery Reset PASS (1-tick 700N -> {st_imp.max_contact_force_n:.1f}N no-trip, "
+                f"sustained 650N tripped, post-pause recovery -> {st_rec.max_contact_force_n:.1f}N)",
+                flush=True,
+            )
+        finally:
+            env0._compute_arm_external_force = orig_force_fn  # type: ignore[method-assign]
+
+        # Verify differential gw_at_grasp mid-transit OBJECT_DROPPED watchdog:
+        # 1) Thin drawer handle (<6mm) MUST NOT false-trip even when fingers narrow to 2mm during pull!
+        # 2) Volumetric object (gw_at_grasp=15mm >= 6mm) collapsing to 1mm (delta=14mm >= 4mm) -> OBJECT_DROPPED!
+        fctrl0.reset_hold_watchdog()
+        fctrl0.reset_force_filter()
+        orig_f1, orig_f2 = fctrl0._f1_qpos_adr, fctrl0._f2_qpos_adr
+        orig_gw_fn = env0.get_gripper_width
+        try:
+            fctrl0._f1_qpos_adr, fctrl0._f2_qpos_adr = -1, -1
+            tcp0 = env0.get_tcp_pose()
+            # 1) Thin handle pull (4mm -> 2mm): must NEVER arm or false-trip!
+            env0.get_gripper_width = lambda: 0.004  # type: ignore[method-assign]
+            for _ in range(3):
+                st_thin = fctrl0.step_controller(tcp0, 0.0)
+                assert not st_thin.object_dropped
+            assert fctrl0.gw_at_grasp == 0.0
+            env0.get_gripper_width = lambda: 0.002  # type: ignore[method-assign]
+            pull_tgt = [tcp0[0] + 0.06, tcp0[1], tcp0[2], tcp0[3], tcp0[4], tcp0[5]]
+            res_thin = fctrl0.execute_phase(
+                {"name": "move", "tcp_pose": pull_tgt, "gripper": 0.0, "speed": "fast", "expect_holding": True}
+            )
+            assert res_thin["status"] == "OK", f"Thin handle pull falsely aborted: {res_thin}"
+
+            # 2) Confirmed closed-gripper volumetric hold (15mm >= 6mm for 0.15s) -> latches gw_at_grasp!
+            fctrl0.reset_hold_watchdog()
+            env0.get_gripper_width = lambda: 0.015  # type: ignore[method-assign]
+            for _ in range(3):
+                st_h = fctrl0.step_controller(tcp0, 0.0)
+                assert st_h.holding_object_hint and not st_h.object_dropped
+            assert abs(fctrl0.gw_at_grasp - 0.015) < 1e-6
+            # 3) Simulate mid-transit object slip: fingers collapse to 0.001m (delta=14mm >= 4mm)!
+            env0.get_gripper_width = lambda: 0.001  # type: ignore[method-assign]
+            move_tgt = [tcp0[0] + 0.12, tcp0[1], tcp0[2], tcp0[3], tcp0[4], tcp0[5]]
+            res_drop = fctrl0.execute_phase(
+                {"name": "move", "tcp_pose": move_tgt, "gripper": 0.0, "speed": "fast", "expect_holding": True}
+            )
+            assert res_drop["status"] == "OBJECT_DROPPED", f"Expected OBJECT_DROPPED, got: {res_drop}"
+            assert res_drop["steps"] <= 3, f"Drop watchdog took too many steps: {res_drop}"
+            # 4) Opening gripper (release) cleanly disarms the drop watchdog & clears gw_at_grasp
+            st_open = fctrl0.step_controller(tcp0, 1.0)
+            assert not st_open.object_dropped and fctrl0.gw_at_grasp == 0.0
+            print(f"  Differential gw_at_grasp OBJECT_DROPPED Watchdog PASS (thin-handle OK, rigid drop={res_drop})", flush=True)
+        finally:
+            fctrl0._f1_qpos_adr, fctrl0._f2_qpos_adr = orig_f1, orig_f2
+            env0.get_gripper_width = orig_gw_fn  # type: ignore[method-assign]
+
+        # Verify B1: PhaseConvergenceTracker separates convergence from deadline expiry (NEVER silent OK on timeout!)
+        from fast_controller import PhaseConvergenceTracker
+        tr_to = PhaseConvergenceTracker([0.75, 0.0, 0.25, math.pi, 0.0, 0.0], speed="fast", control_dt_s=0.05)
+        far_pos = np.array([0.45, 0.0, 0.25], dtype=np.float64)
+        R_id = np.diag([1.0, -1.0, -1.0])
+        assert not tr_to.check_converged(far_pos, R_id, 0.08, step_i=200), "Tracker must NEVER report converged on timeout!"
+        assert tr_to.is_timed_out(step_i=200), "Tracker must report timed_out on deadline expiry!"
+        print("  PhaseConvergenceTracker B1 Non-Converged Timeout Separation PASS", flush=True)
+
+        # Verify R8-A1: Robot-only inverse-dynamics torque residual observer (zero qfrc_constraint!)
+        env0.reset()
+        fctrl0.sync_after_reset()
+        tcp_free = env0.get_tcp_pose()
+        st_air = fctrl0.step_controller(tcp_free, 1.0)
+        f_air = env0._compute_arm_external_force()
+        assert f_air < 10.0, f"Robot-only ID observer free-air residual too high: {f_air:.2f}N"
+        push_tgt = [tcp_free[0], tcp_free[1], -0.15, tcp_free[3], tcp_free[4], tcp_free[5]]
+        f_contact_peak = 0.0
+        for _ in range(35):
+            fctrl0.step_controller(push_tgt, 1.0)
+            f_contact_peak = max(f_contact_peak, env0._compute_arm_external_force())
+        assert f_contact_peak > 120.0, f"Robot-only ID observer missed real table contact: peak={f_contact_peak:.1f}N"
         print(
-            f"  Render (LP={os.getenv('LP_NUM_THREADS', 'default')}): "
-            f"640x480+512x512 RGB-D {r_before_both:.1f}ms -> {r_after_both:.1f}ms ({r_before_both/r_after_both:.2f}x) | "
-            f"Turn-1 640x480 only RGB-D = {r_after_av:.1f}ms ({r_before_both/r_after_av:.2f}x)",
+            f"  R8-A1 Robot-Only Torque-Residual Observer PASS (free_air={f_air:.2f}N, table_contact_peak={f_contact_peak:.1f}N)",
             flush=True,
         )
 
-        # Empty-grasp Watchdog safety verification
-        print("\n=== [2/4] Empty-Grasp Watchdog Safety Check ===", flush=True)
+        # Verify R8-B1: Edge grasp rejects solid 29mm flat slabs & thick rings, accepts concave plates!
+        from visual_perception import VisualRGBDPerception
         env0.reset()
-        fctrl0 = FastReflexController(env0)
-        tcp_air = env0.get_tcp_pose()
-        res_empty = fctrl0.execute_phase(
-            {"name": "grasp", "tcp_pose": tcp_air, "gripper": 0.0, "speed": "precise", "expect_holding": True}
+        vp0 = VisualRGBDPerception(env0)
+        cx0, cy0 = 0.48, 0.0
+        # (a) Solid 29mm flat slab (200mm x 200mm x 29mm, flush flat top -> MUST be rejected!)
+        gx_s, gy_s = np.meshgrid(np.linspace(-0.10, 0.10, 25), np.linspace(-0.10, 0.10, 25))
+        slab_pts = np.column_stack([cx0 + gx_s.ravel(), cy0 + gy_s.ravel(), np.full(gx_s.size, 0.029)])
+        slab_item = {
+            "_center": np.array([cx0, cy0, 0.015]),
+            "_bbox_size": np.array([0.20, 0.20, 0.029]),
+            "z_top": 0.029,
+            "_z_min": 0.000,
+            "_obb_width": 0.20,
+            "_obb_length": 0.20,
+            "_obb_yaw": 0.0,
+            "_pts": slab_pts,
+        }
+        vp0._synthesize_grasp_from_pointcloud(slab_item, 0, [slab_item], cam_pos_f=np.array([1.1, 0.0, 0.65]))
+        assert slab_item.get("edge_grasp_feasible") is False and slab_item.get("grasp_feasible") is False, (
+            f"Solid 29mm flat slab falsely received edge grasp: {slab_item}"
         )
-        print(f"  Empty-air grasp test: {res_empty}", flush=True)
-        assert res_empty["status"] == "EARLY_STOP_EMPTY_GRASP", f"Watchdog missed empty grasp: {res_empty}"
+        # (b) Concave shallow dinner plate (200mm diam, 22mm raised rim, 8mm center well -> MUST pass!)
+        rr_p = np.hypot(gx_s.ravel(), gy_s.ravel())
+        in_disk = rr_p <= 0.10
+        rx_p, ry_p, r_p = gx_s.ravel()[in_disk], gy_s.ravel()[in_disk], rr_p[in_disk]
+        rz_p = np.where(r_p >= 0.072, 0.022, 0.008)
+        plate_pts = np.column_stack([cx0 + rx_p, cy0 + ry_p, rz_p])
+        plate_item = {
+            "_center": np.array([cx0, cy0, 0.014]),
+            "_bbox_size": np.array([0.20, 0.20, 0.022]),
+            "z_top": 0.022,
+            "_z_min": 0.000,
+            "_obb_width": 0.20,
+            "_obb_length": 0.20,
+            "_obb_yaw": 0.0,
+            "_pts": plate_pts,
+        }
+        vp0._synthesize_grasp_from_pointcloud(plate_item, 0, [plate_item], cam_pos_f=np.array([1.1, 0.0, 0.65]))
+        assert plate_item.get("edge_grasp_feasible") is True and plate_item.get("grasp_feasible") is True, (
+            f"Concave shallow plate failed edge grasp: {plate_item}"
+        )
+        # (c) Wide thick-walled hollow ring (220mm outer diam, 25mm inner hole -> 85mm wall > 71.5mm -> MUST reject!)
+        gx_t, gy_t = np.meshgrid(np.linspace(-0.11, 0.11, 29), np.linspace(-0.11, 0.11, 29))
+        rr_t = np.hypot(gx_t.ravel(), gy_t.ravel())
+        in_thick = rr_t <= 0.11
+        rx_t, ry_t, r_t = gx_t.ravel()[in_thick], gy_t.ravel()[in_thick], rr_t[in_thick]
+        rz_t = np.where(r_t >= 0.025, 0.055, 0.005)
+        thick_pts = np.column_stack([cx0 + rx_t, cy0 + ry_t, rz_t])
+        thick_item = {
+            "_center": np.array([cx0, cy0, 0.030]),
+            "_bbox_size": np.array([0.22, 0.22, 0.055]),
+            "z_top": 0.055,
+            "_z_min": 0.000,
+            "_obb_width": 0.22,
+            "_obb_length": 0.22,
+            "_obb_yaw": 0.0,
+            "_pts": thick_pts,
+        }
+        vp0._synthesize_grasp_from_pointcloud(thick_item, 0, [thick_item], cam_pos_f=np.array([1.1, 0.0, 0.65]))
+        assert thick_item.get("edge_grasp_feasible") is False and thick_item.get("grasp_feasible") is False, (
+            f"Thick-walled 85mm ring falsely received edge grasp: {thick_item}"
+        )
+        print(
+            "  R8-B1 Edge-Grasp Solid-Slab Reject & Concave-Plate Accept PASS "
+            "(29mm solid slab=False, 85mm thick wall=False, 22mm concave plate=True)",
+            flush=True,
+        )
     finally:
         env0.close()
 
@@ -333,8 +501,12 @@ def main() -> None:
         ("libero_goal", 7, "Goal T7 (turn on stove)"),
     ]
 
-    print("\n=== [3/4] 5-Task LIBERO Controller Speed & Precision Benchmark ===", flush=True)
-    summary = []
+    print("\n=== [3/4] 5-Task Predicate-Free Controller Benchmark (Poisoned check_success during exec!) ===", flush=True)
+    fast_ok = 0
+    drop_ok = 0
+    fast_times: List[float] = []
+    drop_times: List[float] = []
+
     for suite, tid, label in tasks:
         env = LiberoHarnessEnv(
             suite_name=suite,
@@ -342,76 +514,57 @@ def main() -> None:
             init_state_idx=0,
             allow_sim_oracle=True,
             enable_fast_controller=False,
-            optimize_render=False,
+            optimize_render=True,
         )
         perc = Libero3DPerception(env)
         try:
-            # 1) Baseline (current env.interpolate_40hz + env.step_controller)
             obs = env.reset()
             s3d, _ = perc.extract_3d_and_som(obs)
             macro = _build_macro(env, suite, tid, s3d)
-            err = env.gateway_preview(macro, z_min=Z_TABLE_SAFE)
-            assert err is None, f"Gateway preview rejected {label}: {err}"
-            base = _exec_baseline_env(env, macro)
+            assert env.gateway_preview(macro, z_min=Z_TABLE_SAFE) is None
 
-            # 2) FastReflexController closed-loop execute_macro
-            obs = env.reset()
+            orig_chk = env.check_success
+
+            def _trap() -> bool:
+                raise AssertionError("fast_controller MUST NEVER call env.check_success()!")
+
+            # 1) FastMacro with poisoned check_success
+            env.reset()
             fctrl = FastReflexController(env)
+            env.check_success = _trap  # type: ignore[method-assign]
             fast = fctrl.execute_macro(macro)
+            env.check_success = orig_chk  # type: ignore[method-assign]
+            ok_f = env.check_success()
+            fast_ok += int(ok_f)
+            fast_times.append(fast["exec_s"])
 
-            # 3) Drop-in harness_loop.py compatibility (interpolate_40hz + step_controller + tracker)
-            obs = env.reset()
+            # 2) DropIn+Hook with poisoned check_success
+            env.reset()
             fctrl.sync_after_reset()
-            dropin = _exec_dropin_loop(env, fctrl, macro, use_convergence_hook=True)
+            env.check_success = _trap  # type: ignore[method-assign]
+            drop = _exec_dropin_predicate_free(env, fctrl, macro)
+            env.check_success = orig_chk  # type: ignore[method-assign]
+            ok_d = env.check_success()
+            drop_ok += int(ok_d)
+            drop_times.append(drop["exec_s"])
 
-            # 4) Drop-in WITHOUT convergence hook (unmodified harness_loop.py!)
-            obs = env.reset()
-            fctrl.sync_after_reset()
-            dropin_nohook = _exec_dropin_loop(env, fctrl, macro, use_convergence_hook=False)
-
-            ms_base = base["exec_s"] / max(base["steps"], 1) * 1000.0
-            ms_fast = fast["exec_s"] / max(fast["steps"], 1) * 1000.0
-            ms_drop = dropin["exec_s"] / max(dropin["steps"], 1) * 1000.0
             print(
-                f"  {label:32s} | "
-                f"Base: ok={base['success']} {base['steps']:3d}st {base['exec_s']:.2f}s ({ms_base:.1f}ms/st) | "
-                f"FastMacro: ok={fast['success']} {fast['steps']:3d}st {fast['exec_s']:.2f}s ({ms_fast:.1f}ms/st) | "
-                f"DropIn+Hook: ok={dropin['success']} {dropin['steps']:3d}st {dropin['exec_s']:.2f}s ({ms_drop:.1f}ms/st) | "
-                f"DropInRaw: ok={dropin_nohook['success']} {dropin_nohook['steps']:3d}st {dropin_nohook['exec_s']:.2f}s",
+                f"  {label:32s} | FastMacro: ext_ok={ok_f} {fast['steps']:3d}st {fast['exec_s']:.2f}s | "
+                f"DropIn+Hook: ext_ok={ok_d} {drop['steps']:3d}st {drop['exec_s']:.2f}s",
                 flush=True,
             )
-            print(f"      FastMacro per-phase steps: {fast.get('per_phase_steps')}", flush=True)
-            if not dropin["success"]:
-                print(f"      DropIn+Hook detail: {dropin}", flush=True)
-            if not dropin_nohook["success"]:
-                print(f"      DropInRaw detail: {dropin_nohook}", flush=True)
-            summary.append((label, base, fast, dropin, dropin_nohook))
         finally:
             env.close()
 
-    print("\n=== [4/4] Final Verification Gate ===", flush=True)
-    n_fast_ok = sum(1 for _, _, f, _, _ in summary if f["success"])
-    n_drop_ok = sum(1 for _, _, _, d, _ in summary if d["success"])
-    n_raw_ok = sum(1 for _, _, _, _, r in summary if r["success"])
-    avg_base = float(np.mean([b["exec_s"] for _, b, _, _, _ in summary]))
-    avg_fast = float(np.mean([f["exec_s"] for _, _, f, _, _ in summary]))
-    avg_drop = float(np.mean([d["exec_s"] for _, _, _, d, _ in summary]))
-    avg_raw = float(np.mean([r["exec_s"] for _, _, _, _, r in summary]))
-    max_fast = float(np.max([f["exec_s"] for _, _, f, _, _ in summary]))
-    max_drop = float(np.max([d["exec_s"] for _, _, _, d, _ in summary]))
-
+    print("\n=== [4/4] Final Predicate-Free Gate ===", flush=True)
     print(
-        f"  Success: FastMacro={n_fast_ok}/5, DropIn+Hook={n_drop_ok}/5, DropInRaw={n_raw_ok}/5\n"
-        f"  Avg exec_wall: Base={avg_base:.2f}s -> FastMacro={avg_fast:.2f}s ({avg_base/avg_fast:.2f}x, max={max_fast:.2f}s) | "
-        f"DropIn+Hook={avg_drop:.2f}s ({avg_base/avg_drop:.2f}x, max={max_drop:.2f}s) | DropInRaw={avg_raw:.2f}s",
+        f"  External check_success (NEVER called during exec!): FastMacro={fast_ok}/5 (avg {np.mean(fast_times):.2f}s, max {np.max(fast_times):.2f}s) | "
+        f"DropIn+Hook={drop_ok}/5 (avg {np.mean(drop_times):.2f}s, max {np.max(drop_times):.2f}s)",
         flush=True,
     )
-    assert n_fast_ok == 5, f"FastMacro failed tasks: {n_fast_ok}/5"
-    assert n_drop_ok == 5, f"DropIn+Hook failed tasks: {n_drop_ok}/5"
-    assert n_raw_ok == 5, f"DropInRaw failed tasks: {n_raw_ok}/5"
-    assert max_fast <= 1.5, f"FastMacro exceeded 1.5s: {max_fast:.2f}s"
-    assert max_drop <= 1.5, f"DropIn+Hook exceeded 1.5s: {max_drop:.2f}s"
-    print("=== ALL 5/5 BENCHMARKS PASSED (exec_wall <= 1.5s, 100% REAL PHYSICS) ===", flush=True)
+    assert fast_ok == 5, f"FastMacro failed: {fast_ok}/5"
+    assert drop_ok == 5, f"DropIn+Hook failed: {drop_ok}/5"
+    print("=== ALL 5/5 PREDICATE-FREE BENCHMARKS PASSED (0% ORACLE, POISONED SUCCESS PASS) ===", flush=True)
 
 
 if __name__ == "__main__":

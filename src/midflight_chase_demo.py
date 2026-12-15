@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -106,6 +107,7 @@ async def run_midflight_chase_demo(
     delta_xyz: Optional[List[float]] = None,
     export_gif: bool = True,
 ) -> Dict[str, Any]:
+    from eval_disturbance import EvaluatorDisturbanceHandle
     from libero_env import LiberoHarnessEnv
     import prompts
     from visual_perception import VisualRGBDPerception
@@ -121,13 +123,14 @@ async def run_midflight_chase_demo(
         init_state_idx=init_idx,
         allow_sim_oracle=False,
     )
+    disturb_handle = EvaluatorDisturbanceHandle(env)
     vlm_client = AstraVLMClient()
     hud_overhead_s = 0.0
 
     try:
         env.reset()
         task_instruction = getattr(env, "task_instruction", f"{suite} task {task_id}")
-        perception = VisualRGBDPerception(env, vision_url=vision_url, task_instruction=task_instruction)
+        perception = VisualRGBDPerception(env, vision_server_url=vision_url, task_instruction=task_instruction)
         hud = HUDRecorder(output_mp4=mp4_path, fps=fps, snapshot_dir=snap_dir)
         project_fn = env.project_3d_to_agentview
 
@@ -246,9 +249,9 @@ async def run_midflight_chase_demo(
         max_pos_err = 0.0
 
         for tick in range(85):
-            # Trigger mid-flight 13cm bowl displacement while arm is gliding!
+            # Trigger mid-flight 13cm bowl displacement via standalone evaluator-only disturbance handle
             if not hotswap_done and tick == displace_tick:
-                inj_res = env.inject_disturbance(target_label, chosen_delta)
+                inj_res = disturb_handle.inject_disturbance(target_label, chosen_delta)
                 t_track0 = time.perf_counter()
                 obs_mid = env.get_observation(render_depth=True, render_wrist=False)
                 track = perception.track_target_midflight(obs_mid, concept=target_label, prev_center=old_center)
@@ -317,7 +320,7 @@ async def run_midflight_chase_demo(
                 hud_state.hotswap_new_pt_3d = new_center
                 hud_state.hotswap_label = f"HOT-SWAP +{shift_cm:.1f}cm ({track_ms:.0f}ms)"
                 hud_state.otg_arc_3d = [
-                    p[:3].tolist()
+                    [float(x) for x in p[:3]]
                     for p in otg.preview_arc(ctrl_state.target_tcp, n_points=14, dt=0.05, speed_scale=ctrl_state.speed_scale)
                 ]
                 hud_state.gateway_status = f"C2 OTG MID-FLIGHT HOT-SWAP (+{shift_cm:.1f}cm)"
@@ -348,7 +351,7 @@ async def run_midflight_chase_demo(
             if tick % 2 == 0 or (hotswap_done and len(turn_speeds) <= 10):
                 if hotswap_done:
                     hud_state.otg_arc_3d = [
-                        p[:3].tolist()
+                        [float(x) for x in p[:3]]
                         for p in otg.preview_arc(ctrl_state.target_tcp, n_points=12, dt=0.05, speed_scale=ctrl_state.speed_scale)
                     ]
                 hud_state.active_phase_progress = min(0.99, tick / 35.0)
@@ -385,13 +388,11 @@ async def run_midflight_chase_demo(
                     hud_state.active_phase_progress = (si + 1) / max(n_st, 1)
                     snap = "03_curved_regrasp" if (pname == "grasp" and si == n_st - 1) else None
                     _push_hud(repeat=1, snap_name=snap)
-                if env.check_success():
-                    break
-            if env.check_success():
-                hud_state.active_phase_idx = pi + 1
-                break
+            hud_state.completed_phases = list(hud_state.completed_phases) + [pname]
+            hud_state.active_phase_idx = pi + 1
 
         policy_wall_s = max(0.0, time.perf_counter() - ep_t0 - hud_overhead_s)
+        # External evaluator check strictly AFTER all planned phases complete (0% sim oracle during control!)
         solved = bool(env.check_success())
         hud_state.env_success = solved
         hud_state.episode_status = "SUCCESS" if solved else "FAILED"

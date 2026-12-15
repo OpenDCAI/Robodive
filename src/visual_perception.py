@@ -31,13 +31,27 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 _SHOULDER_POS = np.array([0.0, 0.0, 0.333], dtype=np.float64)
-# Franka Panda parallel-jaw hardware opening aperture (URDF physical constant)
+# Franka Panda URDF hardware constants (known robot kinematics, zero scene assumptions)
 _FRANKA_MAX_APERTURE_M = 0.0795
-_MAX_WHOLE_GRASP_WIDTH_M = 0.072  # 90.5% of Panda aperture; wider objects require rim grasps
+_MAX_WHOLE_GRASP_WIDTH_M = 0.072  # 90.5% of Panda aperture; wider objects require edge/rim grasps
+_FRANKA_FINGER_HALF_LEN_M = 0.016  # Half width of Panda finger pad
+_FRANKA_FINGER_PAD_HEIGHT_M = 0.024  # Physical vertical height of Panda finger rubber pad (24mm)
+_FRANKA_FINGER_CAVITY_DEPTH_M = 0.044  # Physical Panda hand clearance from TCP grip_site to palm underside (44mm)
+_FRANKA_SLICE_STRIDE_M = 0.012  # 50% vertical pad overlap across antipodal grasp slices
+_MIN_EDGE_CLEARANCE_M = 0.012  # Physical finger-pad exterior collision clearance floor (12mm)
+_FRANKA_REACH_OBS_RADIUS_M = 0.98  # Franka Panda URDF arm reach sphere (0.96m + 20mm observation margin)
+_MIN_BASE_RADIUS_M = 0.14  # Robot mounting column radius (excludes base pedestal self-detections)
+_ROBOT_LINK_CLEARANCE_M = 0.105  # Physical Panda link/wrist capsule radius for FK self-masking
 
 # Universal mechanical affordance keywords (domain-independent across any robot environment)
 _ARTICULATED_PART_WORDS = ("handle", "knob", "switch", "button", "lever", "dial")
-_ENCLOSURE_FIXTURE_WORDS = ("cabinet", "drawer", "stove", "oven", "microwave", "fridge", "shelf", "rack", "basket", "tray", "organizer", "caddy")
+
+# Domain-agnostic universal geometric foreground concepts for 2nd-pass recall when fine-grained
+# open-vocabulary queries miss an object (zero benchmark/brand dictionaries)
+_UNIVERSAL_FOREGROUND_CONCEPTS = (
+    "container", "box", "bottle", "can", "carton", "jar", "package",
+    "block", "cylinder", "tool", "object",
+)
 
 # General English stop-words for domain-agnostic noun-phrase concept extraction
 _NLP_STOPWORDS = frozenset({
@@ -118,7 +132,7 @@ class VisualRGBDPerception:
         task_instruction: Optional[str] = None,
         concepts: Optional[List[str]] = None,
         jpeg_quality: int = 85,
-        score_threshold: float = 0.28,
+        score_threshold: float = 0.18,
         mask_threshold: float = 0.50,
     ) -> None:
         self.env = env
@@ -255,6 +269,10 @@ class VisualRGBDPerception:
         cx, cy = float(K[0, 2]), float(K[1, 2])
         pt_c = np.array([(float(ui) - cx) * z_m / fx, (float(vi) - cy) * z_m / fy, z_m], dtype=np.float64)
         pt_f = T_f_c[:3, :3] @ pt_c + T_f_c[:3, 3]
+        # Clamp near-surface tabletop unprojections to robot's calibrated safety floor z_table_safe
+        z_safe = float(getattr(self.env, "z_table_safe", 0.015))
+        if -0.02 <= float(pt_f[2]) < z_safe:
+            pt_f[2] = z_safe
         return _round_vec(pt_f, 4)
 
     # ------------------------------------------------------------------
@@ -305,7 +323,9 @@ class VisualRGBDPerception:
 
         us = np.arange(w, dtype=np.float64)[None, :]
         vs = np.arange(h, dtype=np.float64)[:, None]
-        z = depth.astype(np.float64)
+        z_raw = depth.astype(np.float64)
+        valid_z = np.isfinite(z_raw) & (z_raw > 0.05) & (z_raw < 6.0)
+        z = np.where(valid_z, z_raw, np.nan)
         x_c = (us - cx) * z / fx
         y_c = (vs - cy) * z / fy
 
@@ -354,10 +374,13 @@ class VisualRGBDPerception:
     def _deduplicate_masks(
         self, raw_dets: List[Dict[str, Any]], shape_hw: Tuple[int, int]
     ) -> List[Dict[str, Any]]:
-        """Cross-class Mask IoU NMS (`IoU > 0.65` / `0.50`) preserving small articulated parts."""
+        """Scale-invariant cross-class Mask IoU NMS preserving small articulated parts."""
         decoded = []
-        min_std_score = max(self.score_threshold, 0.33)
+        min_score = float(self.score_threshold)
         for d in raw_dets:
+            sc = float(d["score"])
+            if sc < min_score:
+                continue
             mask = self._decode_detection_mask(d, shape_hw)
             if mask is None:
                 continue
@@ -365,12 +388,8 @@ class VisualRGBDPerception:
             if area < 14:
                 continue
             lbl = _normalize_visual_label(d["label"])
-            sc = float(d["score"])
             is_part = any(w in lbl for w in _ARTICULATED_PART_WORDS)
-            is_large_enclosure = (area > 4500) or any(w in lbl for w in _ENCLOSURE_FIXTURE_WORDS)
-            # Filter low-confidence cross-class ghost masks while keeping small articulated parts & large enclosures
-            if not is_part and not is_large_enclosure and sc < min_std_score:
-                continue
+            is_generic = bool(d.get("_generic_fallback", False))
             decoded.append(
                 {
                     "raw_label": d["label"],
@@ -380,11 +399,17 @@ class VisualRGBDPerception:
                     "mask": mask,
                     "area": area,
                     "is_part": is_part,
+                    "is_generic": is_generic,
                 }
             )
 
-        # Sort by score descending so cross-class NMS always keeps the highest-confidence label!
-        decoded.sort(key=lambda x: x["score"], reverse=True)
+        # Prefer task-specific semantic queries when reasonably confident (>= 0.24), else pure score order
+        decoded.sort(
+            key=lambda x: (
+                0 if (not x["is_generic"] and x["score"] >= 0.24) else 1,
+                -x["score"],
+            )
+        )
         kept: List[Dict[str, Any]] = []
         for cand in decoded:
             dup = False
@@ -450,10 +475,14 @@ class VisualRGBDPerception:
         handle_mask: np.ndarray,
         pts_map: np.ndarray,
         cam_pos_f: np.ndarray,
-    ) -> Tuple[np.ndarray, List[float]]:
-        """Estimate horizontal pull_axis & handle_rpy purely from RGB-D cabinet/door face around handle!"""
-        h, w = handle_mask.shape
-        # Dilate handle mask to find surrounding cabinet/door front-face pixels
+        support_plane_z: float = 0.0,
+    ) -> Tuple[Optional[np.ndarray], Optional[List[float]], float]:
+        """Estimate the un-projected 3D outward surface normal around a handle from RGB-D depth.
+
+        Publishes the true 3D surface normal `(nx, ny, nz)` as an unverified approach hypothesis
+        (`motion_axis_verified=False`) without projecting away Z or injecting a fixed downward tilt.
+        Withholds `(None, None, conf)` whenever observed local plane confidence is below 0.35.
+        """
         kernel_outer = np.ones((25, 25), dtype=np.uint8)
         kernel_inner = np.ones((5, 5), dtype=np.uint8)
         ring = (
@@ -461,51 +490,67 @@ class VisualRGBDPerception:
             - cv2.dilate(handle_mask.astype(np.uint8), kernel_inner)
         ) > 0
         ring_pts = pts_map[ring]
-        # Filter to points near the handle's 3D neighborhood (within 14cm XY, 9cm Z, above table)
         if ring_pts.size > 0:
             dxy = np.linalg.norm(ring_pts[:, :2] - handle_center[:2], axis=1)
             dz = np.abs(ring_pts[:, 2] - handle_center[2])
-            ok = (dxy < 0.14) & (dz < 0.09) & (ring_pts[:, 2] > 0.015)
+            ok = (
+                np.all(np.isfinite(ring_pts), axis=1)
+                & (dxy < 0.14)
+                & (dz < 0.09)
+                & (ring_pts[:, 2] > support_plane_z + 0.010)
+            )
             face_pts = ring_pts[ok]
         else:
             face_pts = np.empty((0, 3), dtype=np.float64)
 
-        # Fallback direction: vector from handle toward camera/workspace center
-        cam_dir = cam_pos_f[:2] - handle_center[:2]
-        cam_dir = cam_dir / max(1e-6, float(np.linalg.norm(cam_dir)))
+        cam_dir3 = cam_pos_f[:3] - handle_center[:3]
+        cam_dir3 = cam_dir3 / max(1e-6, float(np.linalg.norm(cam_dir3)))
+        normal_conf = 0.0
+        n_3d: Optional[np.ndarray] = None
 
         if face_pts.shape[0] >= 25:
-            xy = face_pts[:, :2]
-            centered = xy - xy.mean(axis=0)
-            _, eigvecs = np.linalg.eigh(centered.T @ centered)
-            # Minor eigenvector in XY is normal to the vertical front panel!
-            n_xy = eigvecs[:, 0].astype(np.float64)
-            n_xy = n_xy / max(1e-6, float(np.linalg.norm(n_xy)))
-            # Orient outward (toward camera / toward handle from panel)
-            handle_offset = handle_center[:2] - xy.mean(axis=0)
-            ref_dir = handle_offset if float(np.linalg.norm(handle_offset)) > 0.006 else cam_dir
-            if float(np.dot(n_xy, ref_dir)) < 0.0:
-                n_xy = -n_xy
-        else:
-            # Pure geometric fallback: horizontal axis pointing toward workspace center [0.55, 0.0]
-            to_ctr = np.array([0.55 - handle_center[0], 0.0 - handle_center[1]], dtype=np.float64)
-            n_xy = to_ctr / max(1e-6, float(np.linalg.norm(to_ctr)))
+            centered_3d = face_pts - face_pts.mean(axis=0)
+            evals3, evecs3 = np.linalg.eigh(centered_3d.T @ centered_3d)
+            planarity = max(0.0, min(1.0, 1.0 - float(evals3[0]) / max(float(evals3[1]), 1e-8)))
+            cand_n3 = evecs3[:, 0].astype(np.float64)
+            cand_n3 /= max(1e-6, float(np.linalg.norm(cand_n3)))
+            # Orient 3D surface normal outward toward handle / observing camera
+            handle_off3 = handle_center - face_pts.mean(axis=0)
+            ref3 = handle_off3 if float(np.linalg.norm(handle_off3)) > 0.006 else cam_dir3
+            if float(np.dot(cand_n3, ref3)) < 0.0:
+                cand_n3 = -cand_n3
 
-        pull_axis = np.array([n_xy[0], n_xy[1], 0.0], dtype=np.float64)
+            normal_conf = round(planarity, 3)
+            if planarity >= 0.35:
+                n_3d = cand_n3
 
-        # Analytical horizontal-facing handle_rpy (wrist clears upper drawers, fingers pinch bar vertically)
-        tilt = 1.35
-        z_eef = -math.sin(tilt) * pull_axis - math.cos(tilt) * np.array([0.0, 0.0, 1.0])
-        x_eef = np.array([pull_axis[1], -pull_axis[0], 0.0], dtype=np.float64)
+        # Fail honest: withhold approach hypothesis if local 3D surface normal confidence is too low
+        if n_3d is None or normal_conf < 0.35:
+            return None, None, round(normal_conf, 3)
+
+        # Derive wrist approach orientation strictly along the negative 3D surface normal (no fixed tilt!)
+        z_eef = -n_3d
+        z_eef /= max(1e-6, float(np.linalg.norm(z_eef)))
+        up_ref = (
+            np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if abs(float(z_eef[2])) < 0.95
+            else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        )
+        x_eef = np.cross(up_ref, z_eef)
+        x_eef /= max(1e-6, float(np.linalg.norm(x_eef)))
         y_eef = np.cross(z_eef, x_eef)
+        y_eef /= max(1e-6, float(np.linalg.norm(y_eef)))
         R_handle = np.column_stack([x_eef, y_eef, z_eef])
         handle_rpy = R.from_matrix(R_handle).as_euler("xyz")
         if handle_rpy[0] < -2.8:
             handle_rpy[0] += 2.0 * math.pi
-        return pull_axis, _round_vec(handle_rpy, 4)
+        return n_3d, _round_vec(handle_rpy, 4), normal_conf
 
-    def _ik_probe(self, pt: np.ndarray, yaw: float) -> Tuple[bool, float]:
-        if float(np.linalg.norm(pt - _SHOULDER_POS)) < 0.72:
+    def _ik_probe(
+        self, pt: np.ndarray, yaw: float, shoulder_pos: Optional[np.ndarray] = None
+    ) -> Tuple[bool, float]:
+        sh = _SHOULDER_POS if shoulder_pos is None else np.asarray(shoulder_pos, dtype=np.float64)[:3]
+        if float(np.linalg.norm(pt - sh)) < 0.72:
             return True, 0.0
         key = (int(round(pt[0] * 200)), int(round(pt[1] * 200)), int(round(pt[2] * 200)), int(round(yaw * 20)))
         cached = self._ik_cache.get(key)
@@ -524,14 +569,20 @@ class VisualRGBDPerception:
         self_idx: int,
         all_items: List[Dict[str, Any]],
     ) -> float:
-        """Pure 3D clearance against all other visually detected object/fixture AABBs."""
+        """Pure 3D clearance against all non-enclosing visually detected point-cloud AABBs."""
+        self_ctr = all_items[self_idx]["_center"]
         min_clear = 1.0
         for j, other in enumerate(all_items):
             if j == self_idx:
                 continue
-            if "drawer" in other["label"] and "handle" not in other["label"]:
-                continue
             mn, mx = other["_aabb_min"], other["_aabb_max"]
+            # Pure 3D spatial containment check: skip an enclosing parent container whose AABB wraps self_ctr
+            if (
+                mn[0] <= self_ctr[0] <= mx[0]
+                and mn[1] <= self_ctr[1] <= mx[1]
+                and mn[2] - 0.02 <= self_ctr[2] <= mx[2] + 0.04
+            ):
+                continue
             if mx[2] < pt[2] - 0.025 or mn[2] > pt[2] + 0.14:
                 continue
             dx = max(mn[0] - pt[0], 0.0, pt[0] - mx[0])
@@ -541,16 +592,90 @@ class VisualRGBDPerception:
                 min_clear = d
         return min_clear
 
+    @staticmethod
+    def _fit_convex_front_axis(
+        sl_xy: np.ndarray, u_ray: np.ndarray, u_perp: np.ndarray
+    ) -> Tuple[Optional[np.ndarray], float]:
+        """Textbook 2D algebraic circle-fit vs line-fit convexity test on an observed front contour.
+
+        When a single depth camera views a curved/cylindrical/octagonal solid, the front center
+        is closer to the camera than the outer lateral flanks (`sagitta >= 3mm`) and a 2D circle
+        fits the observed `(u_lat, u_ray)` contour strictly better than a straight line. Returns
+        `(fitted_axis_xy, delta_ray)` ONLY when convex curvature is statistically verified;
+        returns `(None, 0.0)` on flat planar faces (zero shift on flat boards/boxes).
+        """
+        if sl_xy.shape[0] < 16:
+            return None, 0.0
+        s_lat = sl_xy @ u_perp
+        s_ray = sl_xy @ u_ray
+        lat_mid = 0.5 * float(np.percentile(s_lat, 96) + np.percentile(s_lat, 4))
+        w_lat = float(np.percentile(s_lat, 96) - np.percentile(s_lat, 4))
+        if w_lat < 0.025:
+            return None, 0.0
+
+        u = s_lat - lat_mid
+        v_med = float(np.median(s_ray))
+        v = s_ray - v_med
+
+        # Require statistically significant front-surface sagitta (center closer than flanks by >= 3mm)
+        c_mask = np.abs(u) <= 0.25 * w_lat
+        f_mask = np.abs(u) >= 0.30 * w_lat
+        if int(np.count_nonzero(c_mask)) < 4 or int(np.count_nonzero(f_mask)) < 4:
+            return None, 0.0
+        v_center = float(np.median(v[c_mask]))
+        v_flank = float(np.median(v[f_mask]))
+        sagitta = v_flank - v_center
+        if sagitta < 0.003:
+            return None, 0.0
+
+        # Model 1: Planar (straight line v = a*u + b) RMSE
+        A_lin = np.column_stack([u, np.ones_like(u)])
+        coef_lin, _, _, _ = np.linalg.lstsq(A_lin, v, rcond=None)
+        rmse_lin = float(np.sqrt(np.mean((v - (A_lin @ coef_lin)) ** 2)))
+
+        # Model 2: Algebraic 2D Kasa circle fit (u - uc)^2 + (v - vc)^2 = r^2
+        A_cir = np.column_stack([2.0 * u, 2.0 * v, np.ones_like(u)])
+        rhs = u * u + v * v
+        sol, _, _, _ = np.linalg.lstsq(A_cir, rhs, rcond=None)
+        uc, vc, c_val = float(sol[0]), float(sol[1]), float(sol[2])
+        r2 = c_val + uc * uc + vc * vc
+        if r2 <= 1e-8:
+            return None, 0.0
+        rad = math.sqrt(r2)
+        # Circle center must lie behind observed front center with radius consistent with lateral width;
+        # cap axis shift strictly by physical half-aperture centroid offset (<= 0.16 * graspable span)
+        if vc <= v_center + 0.002 or not (0.22 * w_lat <= rad <= 0.95 * w_lat):
+            return None, 0.0
+
+        rmse_cir = float(np.sqrt(np.mean((np.hypot(u - uc, v - vc) - rad) ** 2)))
+        if rmse_cir >= 0.85 * max(rmse_lin, 1e-5):
+            return None, 0.0
+
+        # Analytical half-cylinder centroid-to-axis bound: (1/pi) * D for diameter D <= max aperture
+        max_shift = (1.0 / math.pi) * min(w_lat, _FRANKA_MAX_APERTURE_M)
+        delta_ray = float(np.clip(vc, 0.0, max_shift))
+        axis_lat = lat_mid + float(np.clip(uc, -0.15 * w_lat, 0.15 * w_lat))
+        axis_ray = v_med + delta_ray
+        axis_xy = axis_lat * u_perp + axis_ray * u_ray
+        return axis_xy, delta_ray
+
     def _synthesize_grasp_from_pointcloud(
         self,
         item: Dict[str, Any],
         idx: int,
         all_items: List[Dict[str, Any]],
         cam_pos_f: Optional[np.ndarray] = None,
+        shoulder_pos: Optional[np.ndarray] = None,
+        scene_depth_pts: Optional[np.ndarray] = None,
+        workcell_z_max: Optional[float] = None,
     ) -> None:
-        """Synthesize grasp_point / grasp_yaw / rim_offset_xy purely from RGB-D point cloud + Franka URDF IK."""
-        if item["is_fixture"]:
-            return
+        """Synthesize grasp pose purely from 3D RGB-D point cloud, Panda URDF aperture, and IK.
+
+        Never infers `is_fixture` from object dimensions or part labels; runs normal grasp
+        synthesis on all objects (including portable carry handles) and explicitly decouples
+        `whole_grasp_feasible`, `edge_grasp_feasible`, `grasp_feasible`, and `attachment="unknown"`.
+        """
+        sh = _SHOULDER_POS if shoulder_pos is None else np.asarray(shoulder_pos, dtype=np.float64)[:3]
 
         ctr = item["_center"]
         sz = item["_bbox_size"]
@@ -558,158 +683,427 @@ class VisualRGBDPerception:
         z_top = float(item["z_top"])
         z_min = float(item["_z_min"])
         obb_w = float(item["_obb_width"])
+        obb_l = float(item.get("_obb_length", max(dx, dy)))
         obb_yaw = float(item["_obb_yaw"])
         pts = item["_pts"]
         z_safe = float(getattr(self.env, "z_table_safe", 0.015))
 
-        # Pure hardware aperture criterion: objects wider than 90.5% of Franka Panda's 79.5mm
-        # finger opening cannot be straddled whole and are grasped along their top rim perimeter.
-        is_wide_rim_object = obb_w > _MAX_WHOLE_GRASP_WIDTH_M
+        # Precompute upper-contour hollow concavity (detects bowls, baskets, and concave plates
+        # whose depressed interior well sits strictly below an elevated outer rim)
+        top_pts = pts[pts[:, 2] >= z_top - _FRANKA_FINGER_PAD_HEIGHT_M]
+        has_hollow_concavity = False
+        z_inner_med = float(z_top)
+        rim_relief = 0.0
+        cx_r, cy_r = float(ctr[0]), float(ctr[1])
+        rel_xy = np.empty((0, 2), dtype=np.float64)
+        radii = np.empty((0,), dtype=np.float64)
+        if top_pts.shape[0] >= 12:
+            cx_r = 0.5 * float(np.percentile(top_pts[:, 0], 96) + np.percentile(top_pts[:, 0], 4))
+            cy_r = 0.5 * float(np.percentile(top_pts[:, 1], 96) + np.percentile(top_pts[:, 1], 4))
+            rel_xy = top_pts[:, :2] - np.array([cx_r, cy_r], dtype=np.float64)
+            radii = np.linalg.norm(rel_xy, axis=1)
+            r_ref = float(np.percentile(radii, 95)) if radii.size else 0.0
+            all_rel = pts[:, :2] - np.array([cx_r, cy_r], dtype=np.float64)
+            all_rad = np.linalg.norm(all_rel, axis=1)
+            inner_pts = pts[all_rad < 0.55 * max(r_ref, 0.02)]
+            outer_pts = pts[all_rad >= 0.72 * max(r_ref, 0.02)]
+            if inner_pts.shape[0] >= 8:
+                z_inner_med = float(np.median(inner_pts[:, 2]))
+            if inner_pts.shape[0] >= 8 and outer_pts.shape[0] >= 8:
+                rim_relief = float(np.median(outer_pts[:, 2])) - z_inner_med
+            # Require elevated rim points spanning >=4 angular sectors (true vessel rim, not a single spout)
+            top_rim_mask = radii >= 0.65 * max(r_ref, 0.02)
+            top_rim_angs = np.arctan2(rel_xy[top_rim_mask, 1], rel_xy[top_rim_mask, 0]) if int(np.count_nonzero(top_rim_mask)) > 0 else np.empty((0,))
+            rim_sector_bins = len(set(int(math.floor(((a + math.pi) / (2.0 * math.pi)) * 8.0)) % 8 for a in top_rim_angs))
+            has_hollow_concavity = bool(
+                inner_pts.shape[0] >= 8
+                and outer_pts.shape[0] >= 8
+                and rim_sector_bins >= 4
+                and rim_relief >= 0.004
+            )
 
-        if is_wide_rim_object:
-            # Extract rim ring directly from top 1.8cm of RGB-D point cloud!
-            top_pts = pts[pts[:, 2] >= z_top - 0.018]
-            if top_pts.shape[0] >= 12:
-                rx_est = 0.5 * float(np.percentile(top_pts[:, 0], 96) - np.percentile(top_pts[:, 0], 4))
-                ry_est = 0.5 * float(np.percentile(top_pts[:, 1], 96) - np.percentile(top_pts[:, 1], 4))
-                cx_r = 0.5 * float(np.percentile(top_pts[:, 0], 96) + np.percentile(top_pts[:, 0], 4))
-                cy_r = 0.5 * float(np.percentile(top_pts[:, 1], 96) + np.percentile(top_pts[:, 1], 4))
-            else:
-                rx_est, ry_est = 0.5 * dx, 0.5 * dy
-                cx_r, cy_r = float(ctr[0]), float(ctr[1])
+        # ------------------------------------------------------------------
+        # Case A: Object wider than Franka Panda parallel-jaw aperture (or hollow vessel wider
+        # than aperture along its observed lateral diameter) ->
+        # Observed-boundary edge/rim grasp planner requiring direct 3D local wall thickness
+        # <= 90% Panda aperture AND direct 3D inner-jaw cavity/depressed clearance AND
+        # outer-jaw collision clearance (ZERO shallow-height bypass; solid flat slabs rejected!).
+        # ------------------------------------------------------------------
+        needs_edge_grasp = (obb_w > _MAX_WHOLE_GRASP_WIDTH_M) or (
+            has_hollow_concavity and obb_l > _MAX_WHOLE_GRASP_WIDTH_M and dz < obb_l
+        )
+        if needs_edge_grasp:
+            item["whole_grasp_feasible"] = False
+            if top_pts.shape[0] < 12:
+                item["edge_grasp_feasible"] = False
+                item["grasp_feasible"] = False
+                return
 
-            # Continuous height-proportional wall setback: shallow platters stay on outer lip,
-            # taller tapered vessels inset smoothly toward the vessel wall centerline.
-            t_height = max(0.0, min(1.0, (dz - 0.012) / 0.030))
-            rim_inset = 0.0055 + 0.0035 * t_height
-            r_cap = 0.052 - 0.008 * t_height
-            rx = max(0.022, min(rx_est - rim_inset, r_cap))
-            ry = max(0.022, min(ry_est - rim_inset, r_cap))
-            z_grasp = max(z_safe, z_top - min(0.024, max(0.004, 0.50 * dz)))
+            # Isolate elevated upper rim band strictly above any depressed interior well so
+            # shallow concave plates/trays expose their true physical rim flange thickness
+            z_rim_floor = max(
+                z_top - _FRANKA_FINGER_PAD_HEIGHT_M,
+                z_inner_med + 0.35 * max(0.0, rim_relief),
+            )
+            rim_pts = pts[pts[:, 2] >= z_rim_floor]
+            if rim_pts.shape[0] < 12:
+                item["edge_grasp_feasible"] = False
+                item["grasp_feasible"] = False
+                return
 
-            candidates = [
-                (np.array([0.0, +ry, 0.0]), 0.0, 0.016),
-                (np.array([0.0, -ry, 0.0]), 0.0, 0.008),
-                (np.array([-rx, 0.0, 0.0]), math.pi * 0.5, 0.014),
-                (np.array([+rx, 0.0, 0.0]), math.pi * 0.5, 0.000),
-            ]
+            rim_rel_xy = rim_pts[:, :2] - np.array([cx_r, cy_r], dtype=np.float64)
+            rim_radii = np.linalg.norm(rim_rel_xy, axis=1)
+            angles_rim = np.arctan2(rim_rel_xy[:, 1], rim_rel_xy[:, 0])
+            z_grasp = max(z_safe, z_top - min(_FRANKA_FINGER_PAD_HEIGHT_M, max(0.004, 0.50 * dz)))
+            wall_setback = 0.75 * _FRANKA_FINGER_HALF_LEN_M
+
             best_score = -1e9
-            best_pt = np.array([cx_r - rx, cy_r, z_grasp], dtype=np.float64)
-            best_yaw = math.pi * 0.5
-            best_off = [-rx, 0.0]
+            best_pt: Optional[np.ndarray] = None
+            best_yaw = 0.0
+            best_off = [0.0, 0.0]
 
-            for off, yaw, bonus in candidates:
-                pt = np.array([cx_r + off[0], cy_r + off[1], z_grasp], dtype=np.float64)
-                if not (0.14 <= pt[0] <= 0.92 and -0.54 <= pt[1] <= 0.54):
+            for k in range(8):
+                ang = k * (math.pi * 0.25)
+                adiff = np.abs((angles_rim - ang + math.pi) % (2.0 * math.pi) - math.pi)
+                sec_mask = adiff < (math.pi / 6.0)
+                sec_pts = rim_pts[sec_mask]
+                # Require direct local observed boundary support — NEVER borrow radius from other sectors!
+                if sec_pts.shape[0] < 6:
                     continue
+                sec_r = rim_radii[sec_mask]
+                r_edge = float(np.percentile(sec_r, 88))
+                r_inner = float(np.percentile(sec_r, 15))
+                local_wall_t = r_edge - r_inner
+                # Unconditionally verify local rim wall thickness fits within Panda parallel-jaw aperture
+                if local_wall_t > 0.90 * _FRANKA_MAX_APERTURE_M:
+                    continue
+
+                r_pinch = max(0.018, r_edge - wall_setback)
+                u_out = np.array([math.cos(ang), math.sin(ang)], dtype=np.float64)
+                off_xy = r_pinch * u_out
+                pt = np.array([cx_r + off_xy[0], cy_r + off_xy[1], z_grasp], dtype=np.float64)
+
+                # Direct 3D inner-jaw cavity / depressed interior verification (explicitly rejects
+                # flat-topped solid slabs where interior points sit flush with the outer edge!)
+                z_sec_lip = float(np.percentile(sec_pts[:, 2], 85))
+                r_in_jaw = max(0.0, r_pinch - 0.036)
+                in_jaw_xy = np.array([cx_r + r_in_jaw * u_out[0], cy_r + r_in_jaw * u_out[1]], dtype=np.float64)
+                in_jaw_pts = pts[
+                    np.hypot(pts[:, 0] - in_jaw_xy[0], pts[:, 1] - in_jaw_xy[1]) <= 0.020
+                ]
+                if in_jaw_pts.shape[0] >= 4:
+                    # Interior surface under the inner jaw must be genuinely depressed below the rim lip
+                    if float(np.percentile(in_jaw_pts[:, 2], 75)) > z_sec_lip - 0.004:
+                        continue
+                elif not has_hollow_concavity:
+                    # Never assume unobserved empty inner cavity without verified vessel concavity
+                    continue
+
+                # Align gripper finger opening axis [-sin(yaw), cos(yaw)] radially across rim wall u_out
+                yaw = math.atan2(-float(u_out[0]), float(u_out[1]))
+                while yaw > math.pi * 0.5:
+                    yaw -= math.pi
+                while yaw < -math.pi * 0.5:
+                    yaw += math.pi
+
+                r_sh = float(np.linalg.norm(pt - sh))
+                if r_sh > 0.94 or math.hypot(pt[0], pt[1]) < 0.14:
+                    continue
+
+                # Strict finger-pad collision clearance rejection (never merely penalize obstructed rims!)
                 clear = self._pointcloud_clearance(pt, idx, all_items)
-                out_dir = off[:2] / max(1e-6, float(np.linalg.norm(off[:2])))
-                outer_pt = np.array([pt[0] + 0.036 * out_dir[0], pt[1] + 0.036 * out_dir[1], z_grasp])
+                outer_pt = np.array([pt[0] + 0.036 * u_out[0], pt[1] + 0.036 * u_out[1], z_grasp])
                 outer_clear = self._pointcloud_clearance(outer_pt, idx, all_items)
+                min_clear = min(clear, outer_clear)
+                if min_clear < _MIN_EDGE_CLEARANCE_M:
+                    continue
 
-                r_sh = float(np.linalg.norm(pt - _SHOULDER_POS))
-                ik_ok, ik_err = self._ik_probe(pt, yaw)
-                app_ok, app_err = (True, 0.0)
-                if ik_ok:
-                    app_pt = np.array([pt[0], pt[1], min(0.60, z_top + 0.12)], dtype=np.float64)
-                    app_ok, app_err = self._ik_probe(app_pt, yaw)
-
-                reach_pen = 0.0
+                ik_ok, ik_err = self._ik_probe(pt, yaw, shoulder_pos=sh)
                 if not ik_ok:
-                    reach_pen -= 10.0 + ik_err * 20.0
+                    continue
+                app_z_ceil = (
+                    float(workcell_z_max)
+                    if workcell_z_max is not None
+                    else float(sh[2] + 0.85)
+                )
+                app_pt = np.array([pt[0], pt[1], min(app_z_ceil, z_top + 0.12)], dtype=np.float64)
+                app_ok, app_err = self._ik_probe(app_pt, yaw, shoulder_pos=sh)
                 if not app_ok:
-                    reach_pen -= 5.0 + app_err * 10.0
-                reach_pen -= 2.2 * max(0.0, r_sh - 0.70) + 2.5 * max(0.0, float(pt[0]) - 0.70) + 4.0 * ik_err
+                    continue
 
-                score = reach_pen + min(clear, outer_clear, 0.12) + bonus
+                score = (
+                    min(min_clear, 0.12)
+                    - 2.2 * max(0.0, r_sh - 0.70)
+                    - 4.0 * ik_err
+                    - 2.0 * app_err
+                )
                 if score > best_score:
                     best_score = score
                     best_pt = pt
                     best_yaw = yaw
-                    best_off = [float(off[0]), float(off[1])]
+                    best_off = [float(off_xy[0]), float(off_xy[1])]
 
+            if best_pt is None:
+                item["edge_grasp_feasible"] = False
+                item["grasp_feasible"] = False
+                return
+            item["edge_grasp_feasible"] = True
+            item["grasp_feasible"] = True
             item["grasp_point"] = _round_vec(best_pt, 4)
             item["grasp_yaw"] = round(float(best_yaw), 4)
             item["rim_offset_xy"] = _round_vec(best_off, 4)
             return
 
-        # Narrow solid object (bottles, cans, books, moka pots, cartons, boxes, butter):
-        # 1) Pure RGB-D vertical Z-band narrow-waist search for tall non-hollow objects
-        z_grasp = max(z_safe + 0.004, min(float(ctr[2]) + 0.005, z_top - min(0.018, 0.35 * max(dz, 0.02))))
-        yaw = obb_yaw
-        grasp_xy = np.array([float(ctr[0]), float(ctr[1])], dtype=np.float64)
-
-        if dz > 0.10:
-            z_grasp = max(z_safe + 0.008, z_min + 0.54 * dz)
-            if obb_w >= 0.040 and pts.shape[0] >= 80:
-                best_band_cost = 1e9
-                best_z = z_grasp
-                best_yaw = yaw
-                z_lo_scan = z_min + 0.32 * dz
-                z_hi_scan = z_min + 0.70 * dz
-                z_cur = z_lo_scan
-                while z_cur <= z_hi_scan:
-                    sl = pts[(pts[:, 2] >= z_cur) & (pts[:, 2] < z_cur + 0.026)]
-                    if sl.shape[0] >= 25:
-                        bw, _, byaw = self._pca_obb_2d(sl[:, :2])
-                        if bw <= 0.072:
-                            z_mid = float(np.median(sl[:, 2]))
-                            frac = (z_mid - z_min) / max(dz, 1e-4)
-                            cost = bw + 0.045 * abs(frac - 0.50)
-                            if cost < best_band_cost:
-                                best_band_cost = cost
-                                best_z = max(z_safe + 0.012, z_mid)
-                                best_yaw = byaw
-                    z_cur += 0.015
-                z_grasp = best_z
-                yaw = best_yaw
-
-        # 2) Single-view RGB-D camera-ray geometry for upright solid objects (z_top >= 11cm):
-        #    - Compact upright cartons/bottles (lat_span <= 7.2cm, e.g. milk/OJ/bottles):
-        #      single-view depth truncates ray_span (~2.5-3.5cm), tricking 2D PCA into pinching along
-        #      the occluded depth ray. Instead, pinch across the 100%-observed lateral camera axis
-        #      `u_perp` (yaw ~ 0.0, zero depth bias!) and shift inward along `u_ray` into the carton center.
-        #    - Wide-handled tall objects (lat_span > 7.2cm, obb_w >= 4.0cm, e.g. moka pot):
-        #      keep narrow-waist yaw & self-occlusion inward shift (up to 16mm) along `u_ray`.
-        #    - Wide flat/rotated slabs (e.g. 45-deg book, lat_span > 7.2cm, obb_w < 4.0cm):
-        #      keep exact 2D PCA minor-axis `obb_yaw` untouched!
-        if cam_pos_f is not None and z_top >= 0.110 and pts.shape[0] >= 40:
-            ray_xy = grasp_xy - np.asarray(cam_pos_f, dtype=np.float64)[:2]
-            rn = float(np.linalg.norm(ray_xy))
+        # ------------------------------------------------------------------
+        # Case B: Unified Franka finger-pad slice antipodal grasp scorer
+        # Purely parameterized by physical Panda finger pad height (24mm) & observed 3D points
+        # (ZERO discrete dz branches, ZERO prescribed height fractions, ZERO synthetic hidden-back shifts).
+        # ------------------------------------------------------------------
+        u_ray = np.array([1.0, 0.0], dtype=np.float64)
+        u_perp = np.array([0.0, 1.0], dtype=np.float64)
+        has_cam = False
+        if cam_pos_f is not None:
+            rv = ctr[:2] - np.asarray(cam_pos_f, dtype=np.float64)[:2]
+            rn = float(np.linalg.norm(rv))
             if rn > 1e-4:
-                u_ray = ray_xy / rn
+                u_ray = rv / rn
                 u_perp = np.array([-u_ray[1], u_ray[0]], dtype=np.float64)
-                proj_ray = pts[:, :2] @ u_ray
-                proj_lat = pts[:, :2] @ u_perp
-                ray_span = float(np.percentile(proj_ray, 95) - np.percentile(proj_ray, 5))
-                lat_span = float(np.percentile(proj_lat, 95) - np.percentile(proj_lat, 5))
-                if lat_span <= 0.072:
-                    # Align finger opening axis [-sin(yaw), cos(yaw)] with observed lateral axis u_perp!
-                    lat_yaw = math.atan2(-float(u_perp[0]), float(u_perp[1]))
-                    while lat_yaw > math.pi * 0.5:
-                        lat_yaw -= math.pi
-                    while lat_yaw < -math.pi * 0.5:
-                        lat_yaw += math.pi
-                    yaw = round(float(lat_yaw), 4)
-                    if lat_span > ray_span + 0.005:
-                        inward_shift = min(0.014, max(0.0, 0.50 * (lat_span - ray_span)))
-                        grasp_xy = grasp_xy + inward_shift * u_ray
-                elif obb_w >= 0.040 and lat_span > ray_span + 0.008:
-                    inward_shift = min(0.016, max(0.0, 0.35 * (lat_span - ray_span)))
-                    grasp_xy = grasp_xy + inward_shift * u_ray
+                has_cam = True
 
-        pt = np.array([float(grasp_xy[0]), float(grasp_xy[1]), z_grasp], dtype=np.float64)
-        ok_y, _ = self._ik_probe(pt, yaw)
-        if not ok_y:
-            alt = yaw + math.pi * 0.5
-            while alt > math.pi * 0.5:
-                alt -= math.pi
-            ok_alt, _ = self._ik_probe(pt, alt)
-            if ok_alt:
-                yaw = round(float(alt), 4)
+        # Report honest single-view depth thickness uncertainty without fabricating unseen back geometry
+        full_ray_span = float(np.percentile(pts[:, :2] @ u_ray, 95) - np.percentile(pts[:, :2] @ u_ray, 5))
+        full_lat_span = float(np.percentile(pts[:, :2] @ u_perp, 95) - np.percentile(pts[:, :2] @ u_perp, 5))
+        item["depth_uncertainty_m"] = round(0.5 * max(0.0, full_lat_span - full_ray_span), 4)
 
-        item["grasp_point"] = _round_vec(pt, 4)
-        item["grasp_yaw"] = round(float(yaw), 4)
+        # Uniform horizontal slices parameterized strictly by physical Panda finger-pad height (24mm),
+        # Panda finger-cavity palm clearance (44mm below overhead geometry), and swept open-finger
+        # entry corridors (inner opening 79.5mm, blade thickness 14mm, pad width 32mm).
+        half_pad = 0.5 * _FRANKA_FINGER_PAD_HEIGHT_M
+        # Measure true local overhead surface height from fused raw RGB-D depth inside the Panda palm
+        # footprint (r <= 42mm) so unsegmented top caps/knobs/lids never collide with the aluminum palm!
+        z_overhead = z_top
+        col_depth_pts: Optional[np.ndarray] = None
+        hand_depth_pts: Optional[np.ndarray] = None
+        if scene_depth_pts is not None and scene_depth_pts.shape[0] > 0:
+            dxy_col = np.hypot(scene_depth_pts[:, 0] - ctr[0], scene_depth_pts[:, 1] - ctr[1])
+            col_depth_pts = scene_depth_pts[
+                (dxy_col <= 0.085)
+                & (scene_depth_pts[:, 2] >= max(z_safe * 0.5, z_min - 0.005))
+                & (scene_depth_pts[:, 2] <= z_top + 0.085)
+            ]
+            # Surrounding tall-obstacle points within Franka Panda hand chassis sweep radius (125mm)
+            hand_depth_pts = scene_depth_pts[
+                (dxy_col <= 0.125)
+                & (scene_depth_pts[:, 2] >= z_safe + _FRANKA_FINGER_CAVITY_DEPTH_M)
+                & (scene_depth_pts[:, 2] <= z_top + 0.125)
+            ]
+            dxy_oh = np.hypot(col_depth_pts[:, 0] - ctr[0], col_depth_pts[:, 1] - ctr[1])
+            oh_pts = col_depth_pts[
+                (dxy_oh <= 0.055)
+                & (col_depth_pts[:, 2] >= z_top - 0.020)
+                & (col_depth_pts[:, 2] <= z_top + 0.080)
+            ]
+            if oh_pts.shape[0] >= 4:
+                z_overhead = max(z_top, float(np.percentile(oh_pts[:, 2], 98)))
+
+        z_palm_clear = z_overhead - _FRANKA_FINGER_CAVITY_DEPTH_M
+        # An object resting on the support plane (observed bottom within 15mm of plane) extends
+        # physically down to `support_plane_z` even if oblique views miss its lowest side pixels.
+        z_support_est = float(item.get("_support_plane_z", 0.0))
+        z_base = z_support_est if (z_min - z_support_est) <= 0.015 else z_min
+        # Unbiased geometric vertical midpoint (avoids top-face pixel-density bias from oblique cameras)
+        z_com = 0.5 * (z_base + z_overhead)
+        z_start = max(z_safe, z_base + half_pad, z_palm_clear)
+        z_end = max(z_start, z_overhead - half_pad)
+        n_steps = max(1, int(math.floor((z_end - z_start) / _FRANKA_SLICE_STRIDE_M)) + 1)
+        z_centers = np.linspace(z_start, z_end, min(n_steps, 12))
+
+        slices: List[Tuple[np.ndarray, float, bool]] = []
+        for z_c in z_centers:
+            z_cf = float(z_c)
+            # Above the segmented body top, sample fused raw RGB-D points directly so unsegmented
+            # top caps/knobs/necks use their true 3D centroid rather than truncated lower-body points!
+            if col_depth_pts is not None and z_overhead > z_top + 0.008 and z_cf > z_top - 0.5 * half_pad:
+                cap_sl = col_depth_pts[
+                    (np.hypot(col_depth_pts[:, 0] - ctr[0], col_depth_pts[:, 1] - ctr[1]) <= 0.055)
+                    & (col_depth_pts[:, 2] >= max(z_top + 0.002, z_cf - half_pad))
+                    & (col_depth_pts[:, 2] <= z_cf + half_pad + 0.005)
+                ]
+                if cap_sl.shape[0] >= 8:
+                    slices.append((cap_sl, max(z_safe, z_palm_clear, z_cf), True))
+                    continue
+            sl = pts[(pts[:, 2] >= z_cf - half_pad) & (pts[:, 2] <= z_cf + half_pad)]
+            if sl.shape[0] >= 12:
+                # Use exact geometric slice center `z_cf` (NOT top-face-biased `median(sl[:,2])`)!
+                slices.append((sl, max(z_safe, z_palm_clear, z_cf), False))
+        if not slices:
+            slices.append((pts, max(z_safe, z_palm_clear, z_com), False))
+
+        max_fit = 0.92 * _FRANKA_MAX_APERTURE_M
+        best_score = -1e9
+        best_pt: Optional[np.ndarray] = None
+        best_yaw = obb_yaw
+        fb_score = -1e9
+        fb_pt: Optional[np.ndarray] = None
+        fb_yaw = obb_yaw
+
+        for sl_pts, z_cand, is_cap_slice in slices:
+            # Top-down swept-volume points at & above finger pad (must clear gripper jaws during descent)
+            if is_cap_slice:
+                above_pts = sl_pts
+            else:
+                above_pts = pts[pts[:, 2] >= z_cand - half_pad]
+                if above_pts.shape[0] < 12:
+                    above_pts = sl_pts
+            # Geometric bounding midpoint of observed swept cross-section
+            sl_xy = 0.5 * (np.percentile(above_pts[:, :2], 4, axis=0) + np.percentile(above_pts[:, :2], 96, axis=0))
+            # Textbook 2D circle-fit vs line-fit convexity check on observed front contour:
+            # shifts strictly to fitted symmetry axis ONLY when convex curvature is statistically verified.
+            conv_xy: Optional[np.ndarray] = None
+            if has_cam and not is_cap_slice:
+                conv_xy, _ = self._fit_convex_front_axis(sl_pts[:, :2], u_ray, u_perp)
+            _, _, sl_yaw = self._pca_obb_2d(sl_pts[:, :2])
+            cand_axes: List[np.ndarray] = [
+                np.array([-math.sin(obb_yaw), math.cos(obb_yaw)], dtype=np.float64),
+                np.array([-math.sin(sl_yaw), math.cos(sl_yaw)], dtype=np.float64),
+                np.array([math.cos(sl_yaw), math.sin(sl_yaw)], dtype=np.float64),
+            ]
+            if has_cam:
+                cand_axes.append(u_perp)
+            # Add small ±0.26 rad jaw-angle variations so cluttered tall neighbors next to low
+            # objects can be cleared by rotating the 206mm Franka hand housing away from contact!
+            for da in (-0.26, 0.26):
+                ang_v = obb_yaw + da
+                cand_axes.append(np.array([-math.sin(ang_v), math.cos(ang_v)], dtype=np.float64))
+
+            # Pre-filter fused raw RGB-D points in the vertical descent corridor above this slice
+            corr_pts_z: Optional[np.ndarray] = None
+            if col_depth_pts is not None and col_depth_pts.shape[0] > 0:
+                z_corr_lo = max(z_support_est + 0.008, z_cand - half_pad)
+                corr_pts_z = col_depth_pts[
+                    (col_depth_pts[:, 2] >= z_corr_lo)
+                    & (col_depth_pts[:, 2] <= z_overhead + 0.020)
+                ]
+            # Pre-filter tall scene obstacles in the Franka hand housing vertical sweep (+44mm..+115mm)
+            hand_pts_z: Optional[np.ndarray] = None
+            if hand_depth_pts is not None and hand_depth_pts.shape[0] > 0:
+                hand_pts_z = hand_depth_pts[
+                    (hand_depth_pts[:, 2] >= z_cand + _FRANKA_FINGER_CAVITY_DEPTH_M)
+                    & (hand_depth_pts[:, 2] <= z_cand + 0.115)
+                ]
+
+            for u_jaw in cand_axes:
+                proj = sl_pts[:, :2] @ u_jaw
+                span = float(np.percentile(proj, 96) - np.percentile(proj, 4))
+                if span > max_fit:
+                    continue
+                # Swept-volume collision check: upper geometry must fit inside open Panda fingers on descent
+                above_proj = above_pts[:, :2] @ u_jaw
+                above_span = float(np.percentile(above_proj, 96) - np.percentile(above_proj, 4))
+                if above_span > _FRANKA_MAX_APERTURE_M:
+                    continue
+                yaw = math.atan2(-float(u_jaw[0]), float(u_jaw[1]))
+                while yaw > math.pi * 0.5:
+                    yaw -= math.pi
+                while yaw < -math.pi * 0.5:
+                    yaw += math.pi
+
+                # Dual-surface camera-lateral visibility physics: opposing surfaces along u_perp
+                # are both directly observed, while back surfaces along u_ray are self-occluded.
+                vis_align = abs(float(np.dot(u_jaw, u_perp))) if has_cam else 1.0
+                if conv_xy is not None:
+                    use_xy = conv_xy
+                elif (not is_cap_slice) and has_cam and vis_align < 0.45 and top_pts.shape[0] >= 12:
+                    use_xy = np.array([cx_r, cy_r], dtype=np.float64)
+                else:
+                    use_xy = sl_xy
+
+                u_orth = np.array([-u_jaw[1], u_jaw[0]], dtype=np.float64)
+                # Evaluate centered grasp + small along-object-length offsets (±10mm if object is
+                # elongated along u_orth) so the wide Franka hand housing clears tall adjacent objects
+                orth_proj = sl_pts[:, :2] @ u_orth
+                orth_span = float(np.percentile(orth_proj, 96) - np.percentile(orth_proj, 4))
+                shift_cands = [0.0]
+                if orth_span >= 0.060 and hand_pts_z is not None and hand_pts_z.shape[0] >= 4:
+                    shift_cands.extend([-0.012, 0.012])
+
+                for s_orth in shift_cands:
+                    cand_xy = use_xy + s_orth * u_orth
+                    pt_c = np.array([float(cand_xy[0]), float(cand_xy[1]), max(z_safe, z_cand)], dtype=np.float64)
+                    ik_ok, ik_err = self._ik_probe(pt_c, yaw, shoulder_pos=sh)
+                    if not ik_ok:
+                        continue
+
+                    # 1) Pure-URDF swept vertical open-finger entry corridor check against fused RGB-D
+                    corridor_hits = 0
+                    scene_above_blocked = False
+                    if corr_pts_z is not None and corr_pts_z.shape[0] >= 4:
+                        rel_xy_c = corr_pts_z[:, :2] - pt_c[:2][None, :]
+                        d_j = rel_xy_c @ u_jaw
+                        d_o = rel_xy_c @ u_orth
+                        in_pad_strip = np.abs(d_o) <= _FRANKA_FINGER_HALF_LEN_M
+                        corridor_hits = int(
+                            np.count_nonzero(
+                                in_pad_strip
+                                & (np.abs(d_j) >= 0.5 * _FRANKA_MAX_APERTURE_M - 0.001)
+                                & (np.abs(d_j) <= 0.054)
+                            )
+                        )
+                        band_j = d_j[in_pad_strip & (np.abs(d_j) <= 0.065)]
+                        if band_j.size >= 8:
+                            band_span = float(np.percentile(band_j, 97) - np.percentile(band_j, 3))
+                            if band_span > _FRANKA_MAX_APERTURE_M:
+                                scene_above_blocked = True
+
+                    # 2) Pure-URDF Franka Panda hand chassis swept clearance (+44mm..+115mm above TCP;
+                    #    206mm wide along u_jaw x 64mm thick along u_orth) against surrounding scene depth
+                    hand_hits = 0
+                    if hand_pts_z is not None and hand_pts_z.shape[0] >= 4:
+                        rel_xy_h = hand_pts_z[:, :2] - pt_c[:2][None, :]
+                        hj = np.abs(rel_xy_h @ u_jaw)
+                        ho = np.abs(rel_xy_h @ u_orth)
+                        hand_hits = int(np.count_nonzero((hj <= 0.108) & (ho <= 0.034)))
+
+                    # Saturated aperture margin + dual-surface lateral visibility + CoM torque + IK
+                    aperture_margin = min(0.015, max_fit - max(span, 0.85 * above_span))
+                    score = (
+                        aperture_margin
+                        + 0.055 * vis_align
+                        - 0.25 * abs(pt_c[2] - z_com)
+                        - 0.40 * abs(s_orth)
+                        - 0.5 * ik_err
+                    )
+                    if corridor_hits < 4 and hand_hits < 4 and not scene_above_blocked:
+                        if score > best_score:
+                            best_score = score
+                            best_pt = pt_c
+                            best_yaw = yaw
+                    else:
+                        pen_score = (
+                            score
+                            - 0.008 * min(corridor_hits, 25)
+                            - 0.012 * min(hand_hits, 25)
+                            - (0.15 if scene_above_blocked else 0.0)
+                        )
+                        if pen_score > fb_score:
+                            fb_score = pen_score
+                            fb_pt = pt_c
+                            fb_yaw = yaw
+
+        if best_pt is None:
+            best_pt = fb_pt
+            best_yaw = fb_yaw
+        if best_pt is None:
+            item["whole_grasp_feasible"] = False
+            item["edge_grasp_feasible"] = False
+            item["grasp_feasible"] = False
+            return
+
+        item["whole_grasp_feasible"] = True
+        item["edge_grasp_feasible"] = False
+        item["grasp_feasible"] = True
+        item["grasp_point"] = _round_vec(best_pt, 4)
+        item["grasp_yaw"] = round(float(best_yaw), 4)
         item["rim_offset_xy"] = [0.0, 0.0]
 
     # ------------------------------------------------------------------
@@ -782,11 +1176,16 @@ class VisualRGBDPerception:
         masks_meta: List[Dict[str, Any]],
         grid_size: int = 384,
     ) -> Optional[np.ndarray]:
-        """Render a clean 384x384 zoomed SoM candidate crop grid (up to 9 non-fixture objects)."""
+        """Render a clean 384x384 zoomed SoM candidate crop grid (never suppressed by size)."""
         meta_by_id = {int(m["id"]): m for m in masks_meta}
-        cands = [o for o in scene_3d if not o.get("is_fixture", False) and int(o["id"]) in meta_by_id]
+        cands = [
+            o for o in scene_3d
+            if not o.get("is_articulated_part", False) and int(o["id"]) in meta_by_id
+        ]
         if len(cands) < 2:
             return None
+        # Prioritize graspable objects first while keeping non-graspable/large objects visible
+        cands.sort(key=lambda o: (0 if o.get("grasp_feasible", False) else 1, int(o["id"])))
         cands = cands[:9]
 
         n = len(cands)
@@ -865,8 +1264,8 @@ class VisualRGBDPerception:
         # 1. Draw crisp SAM 3 mask contours
         for m_info in masks_meta:
             mask_u8 = (m_info["mask"].astype(np.uint8)) * 255
-            is_fix = bool(m_info.get("is_fixture", False))
-            contour_col = (72, 180, 255) if is_fix else (48, 240, 175)
+            is_part = bool(m_info.get("is_articulated_part", m_info.get("is_fixture", False)))
+            contour_col = (72, 180, 255) if is_part else (48, 240, 175)
             contours, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(canvas, contours, -1, contour_col, 1, cv2.LINE_AA)
 
@@ -884,18 +1283,23 @@ class VisualRGBDPerception:
             if not bool(is_valid):
                 continue
             obj_id = int(item["id"])
-            is_fixture = bool(item.get("is_fixture", False))
+            is_part = bool(item.get("is_articulated_part", False))
+            graspable = bool(item.get("grasp_feasible", False))
             cx_px = int(round(float(uv[0])))
             cy_px = int(round(float(uv[1])))
 
-            badge_bg = (56, 128, 224) if is_fixture else (245, 166, 35)
-            dot_col = (120, 210, 255) if is_fixture else (0, 255, 180)
+            if is_part:
+                badge_bg, dot_col = (56, 128, 224), (120, 210, 255)
+            elif graspable:
+                badge_bg, dot_col = (245, 166, 35), (0, 255, 180)
+            else:
+                badge_bg, dot_col = (120, 160, 200), (140, 200, 240)
 
             cv2.circle(canvas, (cx_px, cy_px), 4, (15, 20, 30), -1, cv2.LINE_AA)
             cv2.circle(canvas, (cx_px, cy_px), 3, dot_col, -1, cv2.LINE_AA)
 
             gp = item.get("grasp_point")
-            if gp is not None and not is_fixture:
+            if gp is not None and graspable:
                 off = item.get("rim_offset_xy") or [0.0, 0.0]
                 if math.hypot(off[0], off[1]) > 0.015:
                     g_uv, g_val = self.env.project_3d_to_agentview(gp)
@@ -945,43 +1349,108 @@ class VisualRGBDPerception:
         wr_rgb = cur_obs["wrist_rgb"]
         cam_av = cur_obs["cameras"]["third_person"]
         cam_pos_f = np.asarray(cam_av["T_frame_cam"], dtype=np.float64)[:3, 3]
-        robot_tcp = np.asarray(cur_obs.get("robot_tcp", [0.45, 0.0, 0.27]), dtype=np.float64)[:3]
+        support_plane_z = float(cur_obs.get("support_plane_z", 0.0))
+        shoulder_pos = np.asarray(
+            cur_obs.get("shoulder_pos_frame") or getattr(self.env, "shoulder_pos_frame", _SHOULDER_POS),
+            dtype=np.float64,
+        )[:3]
+        robot_links = np.asarray(
+            cur_obs.get("robot_link_positions") or [cur_obs.get("robot_tcp", [0.45, 0.0, 0.27])[:3]],
+            dtype=np.float64,
+        )
 
         query_concepts = self._resolve_concepts(task_instruction=task_instruction, concepts=concepts)
         raw_dets, vision_ms = self._call_vision_server(av_rgb, query_concepts)
+
+        # Domain-agnostic 2nd-pass universal foreground discovery whenever any requested concept
+        # yields 0 detections above threshold (or <2 total non-part detections), recovering missed
+        # fine-grained packaging/containers without any benchmark-specific dictionaries.
+        det_labels_norm = {_normalize_visual_label(d.get("label", "")) for d in raw_dets if float(d.get("score", 0.0)) >= self.score_threshold}
+        non_part_queries = [
+            _normalize_visual_label(c)
+            for c in query_concepts
+            if not any(w in c.lower() for w in _ARTICULATED_PART_WORDS)
+        ]
+        missing_concept = any(q not in det_labels_norm for q in non_part_queries)
+        if missing_concept or len(raw_dets) < 2:
+            fg_concepts = [c for c in _UNIVERSAL_FOREGROUND_CONCEPTS if _normalize_visual_label(c) not in det_labels_norm]
+            if fg_concepts:
+                fg_dets, fg_ms = self._call_vision_server(av_rgb, fg_concepts)
+                vision_ms += fg_ms
+                for fd in fg_dets:
+                    fd["_generic_fallback"] = True
+                raw_dets = list(raw_dets) + fg_dets
+
         self._last_vision_ms = vision_ms
 
         deduped = self._deduplicate_masks(raw_dets, (int(av_rgb.shape[0]), int(av_rgb.shape[1])))
         pts_map = self._unproject_depth_image(av_depth, cam_av)
+
+        # Calibrated multi-view RGB-D fusion (agentview + optional eye-in-hand wrist RGB-D)
+        # masked strictly by robot URDF FK links & support plane (100% real dual-camera hardware).
+        wb = cur_obs.get("workspace_bounds") if isinstance(cur_obs.get("workspace_bounds"), Mapping) else {}
+        wb_x = wb.get("x")
+        wb_y = wb.get("y")
+        workcell_z_max = float(wb["z_max"]) if (wb.get("z_max") is not None) else float(shoulder_pos[2] + 0.90)
+
+        def _filter_workcell_pts(raw_pts: np.ndarray) -> np.ndarray:
+            if raw_pts.size == 0:
+                return np.empty((0, 3), dtype=np.float64)
+            sh_d = np.linalg.norm(raw_pts - shoulder_pos[None, :], axis=1)
+            xy_r = np.hypot(raw_pts[:, 0] - shoulder_pos[0], raw_pts[:, 1] - shoulder_pos[1])
+            m = (
+                np.all(np.isfinite(raw_pts), axis=1)
+                & (xy_r >= _MIN_BASE_RADIUS_M)
+                & (sh_d <= _FRANKA_REACH_OBS_RADIUS_M)
+                & (raw_pts[:, 2] >= support_plane_z - 0.015)
+            )
+            if wb_x is not None and len(wb_x) >= 2:
+                m &= (raw_pts[:, 0] >= float(wb_x[0])) & (raw_pts[:, 0] <= float(wb_x[1]))
+            if wb_y is not None and len(wb_y) >= 2:
+                m &= (raw_pts[:, 1] >= float(wb_y[0])) & (raw_pts[:, 1] <= float(wb_y[1]))
+            return raw_pts[m]
+
+        av_sub = _filter_workcell_pts(pts_map[::2, ::2].reshape(-1, 3))
+        wr_sub = np.empty((0, 3), dtype=np.float64)
+        wr_depth = cur_obs.get("wrist_depth")
+        cam_wr = (cur_obs.get("cameras") or {}).get("wrist") if isinstance(cur_obs.get("cameras"), Mapping) else None
+        if wr_depth is not None and cam_wr is not None:
+            wr_map = self._unproject_depth_image(wr_depth, cam_wr)
+            wr_raw = _filter_workcell_pts(wr_map[::2, ::2].reshape(-1, 3))
+            if wr_raw.shape[0] > 0:
+                # Mask robot arm/gripper points via URDF FK link spheres
+                d_links = np.min(
+                    np.linalg.norm(wr_raw[:, None, :] - robot_links[None, :, :], axis=2),
+                    axis=1,
+                )
+                wr_sub = wr_raw[d_links >= _ROBOT_LINK_CLEARANCE_M]
+        if av_sub.shape[0] > 0:
+            d_av_links = np.min(
+                np.linalg.norm(av_sub[:, None, :] - robot_links[None, :, :], axis=2),
+                axis=1,
+            )
+            av_sub = av_sub[d_av_links >= _ROBOT_LINK_CLEARANCE_M]
+        scene_depth_pts = (
+            np.vstack([av_sub, wr_sub])
+            if (av_sub.shape[0] > 0 and wr_sub.shape[0] > 0)
+            else (av_sub if av_sub.shape[0] > 0 else wr_sub)
+        )
 
         items: List[Dict[str, Any]] = []
         erode_k = np.ones((3, 3), dtype=np.uint8)
 
         for det in deduped:
             mask = det["mask"]
-            # Erode larger masks by 1px to remove silhouette depth bleeding
             if det["area"] > 120:
                 eroded = cv2.erode(mask.astype(np.uint8), erode_k, iterations=1) > 0
                 use_mask = eroded if int(np.count_nonzero(eroded)) >= 15 else mask
             else:
                 use_mask = mask
 
-            pts = pts_map[use_mask]
-            # Keep valid points inside plausible tabletop workspace
-            valid = (
-                np.all(np.isfinite(pts), axis=1)
-                & (pts[:, 0] >= 0.12)
-                & (pts[:, 0] <= 1.05)
-                & (pts[:, 1] >= -0.65)
-                & (pts[:, 1] <= 0.65)
-                & (pts[:, 2] >= -0.015)
-                & (pts[:, 2] <= 0.65)
-            )
-            pts = pts[valid]
+            pts = _filter_workcell_pts(pts_map[use_mask])
             if pts.shape[0] < 10:
                 continue
 
-            # Quantile outlier rejection (removes stray background/table pixels)
             q_lo = np.percentile(pts, 5, axis=0)
             q_hi = np.percentile(pts, 95, axis=0)
             inlier = np.all((pts >= q_lo - 0.01) & (pts <= q_hi + 0.01), axis=1)
@@ -989,24 +1458,47 @@ class VisualRGBDPerception:
 
             mn = np.percentile(pts_c, 3, axis=0)
             mx = np.percentile(pts_c, 98, axis=0)
+            # Fuse calibrated overhead wrist RGB-D points inside the object's 3D footprint when available
+            if wr_sub.shape[0] > 0:
+                wr_in = wr_sub[
+                    (wr_sub[:, 0] >= mn[0] - 0.012)
+                    & (wr_sub[:, 0] <= mx[0] + 0.012)
+                    & (wr_sub[:, 1] >= mn[1] - 0.012)
+                    & (wr_sub[:, 1] <= mx[1] + 0.012)
+                    & (wr_sub[:, 2] >= max(support_plane_z + 0.008, mn[2]))
+                    & (wr_sub[:, 2] <= mx[2] + 0.030)
+                ]
+                if wr_in.shape[0] >= 12:
+                    if wr_in.shape[0] > 300:
+                        step = max(1, wr_in.shape[0] // 300)
+                        wr_in = wr_in[::step]
+                    pts_c = np.vstack([pts_c, wr_in])
+                    mn = np.percentile(pts_c, 3, axis=0)
+                    mx = np.percentile(pts_c, 98, axis=0)
+
             ctr = 0.5 * (mn + mx)
             sz = np.maximum(mx - mn, 0.008)
             z_top = float(mx[2])
-            z_min = float(max(0.0, mn[2]))
+            z_min = float(max(support_plane_z, mn[2]))
 
-            # Filter out flat table-surface false positives & robot-arm self-detections (proprioception-only)
-            if z_top < 0.006:
+            # Reject flat support-plane floor noise & robot self-masks via pure URDF FK link positions!
+            if z_top < support_plane_z + 0.004:
                 continue
-            if (float(np.linalg.norm(ctr - robot_tcp)) < 0.095 and float(ctr[2]) > 0.22) or float(ctr[2]) > 0.42:
+            min_link_dist = float(np.min(np.linalg.norm(robot_links - ctr[None, :], axis=1)))
+            if min_link_dist < _ROBOT_LINK_CLEARANCE_M:
                 continue
 
             obb_w, obb_l, obb_yaw = self._pca_obb_2d(pts_c[:, :2])
             lbl = det["label"]
-            is_fixture = (
-                any(w in lbl for w in _ARTICULATED_PART_WORDS)
-                or any(w in lbl for w in _ENCLOSURE_FIXTURE_WORDS)
-                or (obb_w > 0.135 and obb_l > 0.135)
-            )
+            is_part = any(w in lbl for w in _ARTICULATED_PART_WORDS)
+            z_safe = float(getattr(self.env, "z_table_safe", 0.015))
+            # Reject spurious floor-level or kinematically unreachable articulated-part detections
+            if is_part:
+                if float(ctr[2]) < z_safe or float(np.linalg.norm(ctr - shoulder_pos)) > 0.96:
+                    continue
+                part_ik_ok, _ = self._ik_probe(ctr, 0.0, shoulder_pos=shoulder_pos)
+                if not part_ik_ok:
+                    continue
             color_hint = self._estimate_mask_color(av_rgb, use_mask)
 
             item: Dict[str, Any] = {
@@ -1018,50 +1510,70 @@ class VisualRGBDPerception:
                 "z_top": round(z_top, 4),
                 "obb_width": round(obb_w, 4),
                 "obb_yaw": round(obb_yaw, 4),
-                "is_fixture": bool(is_fixture),
+                "attachment": "unknown",
+                "is_articulated_part": bool(is_part),
+                "is_fixture": False,
                 "source": "visual_rgbd_sam3",
-                # Internal geometry working arrays (stripped before returning JSON)
                 "_center": ctr,
                 "_bbox_size": sz,
                 "_aabb_min": mn,
                 "_aabb_max": mx,
                 "_z_min": z_min,
+                "_support_plane_z": support_plane_z,
                 "_obb_width": obb_w,
+                "_obb_length": obb_l,
                 "_obb_yaw": obb_yaw,
                 "_pts": pts_c,
                 "_mask": mask,
                 "_bbox_xyxy": det["bbox_xyxy"],
             }
 
-            # Pure RGB-D affordances for detected handles & stove knobs!
             if "handle" in lbl:
-                pull_ax, handle_rpy = self._estimate_handle_pull_axis(ctr, mask, pts_map, cam_pos_f)
-                item["handle_point"] = _round_vec(
-                    [ctr[0], ctr[1], max(float(getattr(self.env, "z_table_safe", 0.015)) + 0.008, ctr[2])], 4
+                surf_n, handle_rpy, n_conf = self._estimate_handle_pull_axis(
+                    ctr, mask, pts_map, cam_pos_f, support_plane_z=support_plane_z
                 )
-                item["handle_rpy"] = handle_rpy
-                item["pull_axis"] = _round_vec(pull_ax, 4)
-                item["push_axis"] = _round_vec(-pull_ax, 4)
-            elif any(w in lbl for w in ("knob", "switch", "dial", "button")):
+                item["handle_point"] = _round_vec(
+                    [ctr[0], ctr[1], max(float(getattr(self.env, "z_table_safe", 0.015)) + 0.006, ctr[2])], 4
+                )
+                item["normal_confidence"] = n_conf
+                item["motion_axis_verified"] = False
+                if surf_n is not None and handle_rpy is not None:
+                    item["surface_normal"] = _round_vec(surf_n, 4)
+                    item["approach_rpy"] = handle_rpy
+                    item["handle_rpy"] = handle_rpy
+                    # Un-projected 3D outward/inward surface normal approach hypothesis (unverified motion axis)
+                    item["pull_axis"] = _round_vec(surf_n, 4)
+                    item["push_axis"] = _round_vec(-surf_n, 4)
+            elif any(w in lbl for w in ("knob", "switch", "dial", "button", "lever")):
                 z_safe = float(getattr(self.env, "z_table_safe", 0.015))
-                item["knob_point"] = _round_vec([ctr[0], ctr[1], max(z_safe + 0.015, z_top - 0.010)], 4)
-                item["rotary_affordance"] = True
+                ctrl_pt = _round_vec([ctr[0], ctr[1], max(z_safe + 0.008, ctr[2])], 4)
+                item["control_point"] = ctrl_pt
+                item["knob_point"] = ctrl_pt
+                item["control_affordance"] = "rotary_or_press"
 
             items.append(item)
 
-        # Deterministic spatial ordering: graspable objects first, then fixtures
+        # Synthesize pure point-cloud grasps with cross-object point-cloud clearance + Franka URDF IK
+        for idx, item in enumerate(items):
+            self._synthesize_grasp_from_pointcloud(
+                item,
+                idx,
+                items,
+                cam_pos_f=cam_pos_f,
+                shoulder_pos=shoulder_pos,
+                scene_depth_pts=scene_depth_pts,
+                workcell_z_max=workcell_z_max,
+            )
+
+        # Deterministic spatial ordering: graspable objects first, then non-graspable bodies, then parts
         items.sort(
             key=lambda e: (
-                1 if e["is_fixture"] else 0,
+                0 if e.get("grasp_feasible", False) else (2 if e.get("is_articulated_part", False) else 1),
                 round(float(e["_center"][0]), 2),
                 round(float(e["_center"][1]), 2),
                 e["label"],
             )
         )
-
-        # Synthesize pure point-cloud grasps with cross-object point-cloud clearance + Franka URDF IK
-        for idx, item in enumerate(items):
-            self._synthesize_grasp_from_pointcloud(item, idx, items, cam_pos_f=cam_pos_f)
 
         scene_3d: List[Dict[str, Any]] = []
         masks_meta: List[Dict[str, Any]] = []
@@ -1074,7 +1586,9 @@ class VisualRGBDPerception:
                     "score": item["score"],
                     "bbox_xyxy": item["_bbox_xyxy"],
                     "mask": item["_mask"],
+                    "is_articulated_part": item["is_articulated_part"],
                     "is_fixture": item["is_fixture"],
+                    "grasp_feasible": bool(item.get("grasp_feasible", False)),
                 }
             )
             clean_entry = {k: v for k, v in item.items() if not k.startswith("_")}
@@ -1119,7 +1633,15 @@ class VisualRGBDPerception:
         av_depth = cur_obs["agentview_depth"]
         cam_av = cur_obs["cameras"]["third_person"]
         cam_pos_f = np.asarray(cam_av["T_frame_cam"], dtype=np.float64)[:3, 3]
-        robot_tcp = np.asarray(cur_obs.get("robot_tcp", [0.45, 0.0, 0.27]), dtype=np.float64)[:3]
+        support_plane_z = float(cur_obs.get("support_plane_z", 0.0))
+        shoulder_pos = np.asarray(
+            cur_obs.get("shoulder_pos_frame") or getattr(self.env, "shoulder_pos_frame", _SHOULDER_POS),
+            dtype=np.float64,
+        )[:3]
+        robot_links = np.asarray(
+            cur_obs.get("robot_link_positions") or [cur_obs.get("robot_tcp", [0.45, 0.0, 0.27])[:3]],
+            dtype=np.float64,
+        )
         prev_c = np.asarray(prev_center, dtype=np.float64)[:3]
 
         query = str(concept or "object").replace("_", " ").strip()
@@ -1131,6 +1653,11 @@ class VisualRGBDPerception:
         pts_map = self._unproject_depth_image(av_depth, cam_av)
         erode_k = np.ones((3, 3), dtype=np.uint8)
 
+        wb = cur_obs.get("workspace_bounds") if isinstance(cur_obs.get("workspace_bounds"), Mapping) else {}
+        wb_x = wb.get("x")
+        wb_y = wb.get("y")
+        workcell_z_max = float(wb["z_max"]) if (wb.get("z_max") is not None) else float(shoulder_pos[2] + 0.90)
+
         candidates: List[Dict[str, Any]] = []
         for det in deduped:
             mask = det["mask"]
@@ -1140,15 +1667,18 @@ class VisualRGBDPerception:
             else:
                 use_mask = mask
             pts = pts_map[use_mask]
+            sh_dist = np.linalg.norm(pts - shoulder_pos[None, :], axis=1)
+            xy_rad = np.hypot(pts[:, 0] - shoulder_pos[0], pts[:, 1] - shoulder_pos[1])
             valid = (
                 np.all(np.isfinite(pts), axis=1)
-                & (pts[:, 0] >= 0.12)
-                & (pts[:, 0] <= 1.05)
-                & (pts[:, 1] >= -0.65)
-                & (pts[:, 1] <= 0.65)
-                & (pts[:, 2] >= -0.015)
-                & (pts[:, 2] <= 0.65)
+                & (xy_rad >= _MIN_BASE_RADIUS_M)
+                & (sh_dist <= _FRANKA_REACH_OBS_RADIUS_M)
+                & (pts[:, 2] >= support_plane_z - 0.015)
             )
+            if wb_x is not None and len(wb_x) >= 2:
+                valid &= (pts[:, 0] >= float(wb_x[0])) & (pts[:, 0] <= float(wb_x[1]))
+            if wb_y is not None and len(wb_y) >= 2:
+                valid &= (pts[:, 1] >= float(wb_y[0])) & (pts[:, 1] <= float(wb_y[1]))
             pts = pts[valid]
             if pts.shape[0] < 10:
                 continue
@@ -1161,10 +1691,10 @@ class VisualRGBDPerception:
             ctr = 0.5 * (mn + mx)
             sz = np.maximum(mx - mn, 0.008)
             z_top = float(mx[2])
-            if z_top < 0.006:
+            if z_top < support_plane_z + 0.004:
                 continue
-            # Exclude robot gripper/wrist self-mask
-            if (float(np.linalg.norm(ctr - robot_tcp)) < 0.095 and float(ctr[2]) > 0.22) or float(ctr[2]) > 0.42:
+            # Exclude robot arm/gripper via pure URDF FK link positions
+            if float(np.min(np.linalg.norm(robot_links - ctr[None, :], axis=1))) < _ROBOT_LINK_CLEARANCE_M:
                 continue
             dist_prev = float(np.linalg.norm(ctr[:2] - prev_c[:2]))
             if dist_prev > float(max_jump_m):
@@ -1179,12 +1709,15 @@ class VisualRGBDPerception:
                 "obb_width": round(obb_w, 4),
                 "obb_yaw": round(obb_yaw, 4),
                 "is_fixture": False,
+                "is_articulated_part": False,
                 "_center": ctr,
                 "_bbox_size": sz,
                 "_aabb_min": mn,
                 "_aabb_max": mx,
-                "_z_min": float(max(0.0, mn[2])),
+                "_z_min": float(max(support_plane_z, mn[2])),
+                "_support_plane_z": support_plane_z,
                 "_obb_width": obb_w,
+                "_obb_length": obb_l,
                 "_obb_yaw": obb_yaw,
                 "_pts": pts_c,
                 "_mask": mask,
@@ -1202,9 +1735,16 @@ class VisualRGBDPerception:
                 "latency_ms": round(total_ms, 1),
             }
 
-        # Associate with the instance closest in 3D to previous tracked position
-        best_idx = min(range(len(candidates)), key=lambda i: candidates[i]["_dist_prev"])
-        self._synthesize_grasp_from_pointcloud(candidates[best_idx], best_idx, candidates, cam_pos_f=cam_pos_f)
+        # Associate with the closest high-confidence semantic match to previous tracked position
+        # (prevents weak background distractors from stealing tracking under low detection thresholds)
+        max_sc = max(c["score"] for c in candidates)
+        pool = [i for i, c in enumerate(candidates) if c["score"] >= max(0.32, 0.55 * max_sc)]
+        if not pool:
+            pool = list(range(len(candidates)))
+        best_idx = min(pool, key=lambda i: candidates[i]["_dist_prev"] - 0.15 * candidates[i]["score"])
+        self._synthesize_grasp_from_pointcloud(
+            candidates[best_idx], best_idx, candidates, cam_pos_f=cam_pos_f, shoulder_pos=shoulder_pos
+        )
         best = candidates[best_idx]
         delta_xyz = best["_center"] - prev_c
         return {

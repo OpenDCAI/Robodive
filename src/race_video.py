@@ -78,7 +78,7 @@ class RaceSample:
 
 
 class _TimedVLMProxy:
-    """Transparent async wrapper around AstraVLMClient that logs exact VLM start/end wall timestamps."""
+    """Transparent async wrapper around AstraVLMClient logging VLM start/liftoff timestamps."""
 
     def __init__(self, inner: Any, on_vlm_start: Callable[[], None], on_vlm_end: Callable[[], None]) -> None:
         self._inner = inner
@@ -97,6 +97,37 @@ class _TimedVLMProxy:
             return res
         finally:
             self._on_end()
+
+    def stream_phases(self, *args: Any, **kwargs: Any) -> Any:
+        self._on_start()
+        sig = inspect.signature(self._inner.stream_phases)
+        accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        filtered = kwargs if accepts_var else {k: v for k, v in kwargs.items() if k in sig.parameters}
+        handle = self._inner.stream_phases(*args, **filtered)
+
+        # Signal liftoff right when Phase 0 arrives (or stream finishes)
+        orig_q = handle.phase_queue
+        proxy_q: asyncio.Queue[Any] = asyncio.Queue()
+        on_end = self._on_end
+
+        async def _relay() -> None:
+            ended = False
+            try:
+                while True:
+                    ev = await orig_q.get()
+                    if not ended:
+                        ended = True
+                        on_end()
+                    await proxy_q.put(ev)
+                    if ev is None:
+                        break
+            finally:
+                if not ended:
+                    on_end()
+
+        asyncio.create_task(_relay())
+        handle.phase_queue = proxy_q
+        return handle
 
     def close(self) -> None:
         if hasattr(self._inner, "close"):
@@ -252,6 +283,10 @@ async def record_policy_timeline(
         select_effort_fn=select_effort_fn,
         step_hook=_hook,
     )
+    # External evaluator check strictly AFTER policy stops (0% sim oracle during control!)
+    env_ok = bool(env.check_success()) if hasattr(env, "check_success") else bool(res.agent_declared_success)
+    res.env_success = env_ok
+    res.strict_finish_success = bool(env_ok and res.finish_status == "success")
     end_wall = _policy_now()
     final_rgb = _capture_rgb()
     samples.append(
@@ -260,10 +295,10 @@ async def record_policy_timeline(
             rgb=final_rgb,
             turn=res.total_turns,
             sim_step=res.total_sim_steps,
-            phase_label="solved" if res.env_success else "stopped",
+            phase_label="solved" if env_ok else "stopped",
             is_thinking=False,
             done=True,
-            success=res.env_success,
+            success=env_ok,
             vlm_calls=res.total_turns,
         )
     )
@@ -515,7 +550,9 @@ async def run_live_race(args: argparse.Namespace) -> Dict[str, Any]:
     def _build_perc(env: Any, instr: str) -> Any:
         kw: Dict[str, Any] = {}
         sig = inspect.signature(PerceptionCls.__init__).parameters
-        if "vision_url" in sig:
+        if "vision_server_url" in sig:
+            kw["vision_server_url"] = args.vision_url
+        elif "vision_url" in sig:
             kw["vision_url"] = args.vision_url
         elif "server_url" in sig:
             kw["server_url"] = args.vision_url
@@ -523,7 +560,7 @@ async def run_live_race(args: argparse.Namespace) -> Dict[str, Any]:
             kw["task_instruction"] = instr
         return PerceptionCls(env, **kw)
 
-    # 1) RIGHT: Skydive-RUA v3 (8-phase macro + Watchdog + Lookahead)
+    # 1) RIGHT: Skydive-RUA v4 (SSE Streaming Liftoff + C2 OTG + 8-phase macro + Watchdog + Lookahead)
     env_r = _build_env()
     vlm_r = AstraVLMClient()
     try:
@@ -539,10 +576,13 @@ async def run_live_race(args: argparse.Namespace) -> Dict[str, Any]:
             enable_escalation=True,
             enable_lookahead=True,
             enable_active_3d=True,
+            enable_streaming_liftoff=True,
+            enable_otg_servo=True,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=8,
         )
         right_samples, right_meta = await record_policy_timeline(
-            label="skydive_v3",
+            label="skydive_v4_stream",
             task_instruction=instr,
             env=env_r,
             perception=perc_r,
@@ -556,7 +596,7 @@ async def run_live_race(args: argparse.Namespace) -> Dict[str, Any]:
         vlm_r.close()
         env_r.close()
 
-    # 2) LEFT: Legacy Single-Move RUA (1 phase/call, no lookahead, no watchdog)
+    # 2) LEFT: Legacy Single-Move RUA (1 phase/call, batch, no lookahead, no watchdog)
     env_l = _build_env()
     vlm_l = AstraVLMClient()
     try:
@@ -571,6 +611,9 @@ async def run_live_race(args: argparse.Namespace) -> Dict[str, Any]:
             enable_escalation=False,
             enable_lookahead=False,
             enable_active_3d=True,
+            enable_streaming_liftoff=False,
+            enable_otg_servo=False,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=1,
         )
         left_samples, left_meta = await record_policy_timeline(

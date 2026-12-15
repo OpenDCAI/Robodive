@@ -1,17 +1,19 @@
-"""Skydive-RUA v3 (Real2Real · Zero Sim Oracle) LIBERO Benchmark & Ablation Runner.
+"""Skydive-RUA v4 (Streaming · Real2Real · Zero Sim Oracle) LIBERO Benchmark & Ablation Runner.
 
 Supports:
 - Strict real-robot perception mode by default: `--perception-mode visual_rgbd` (`allow_sim_oracle=False`),
   paired with GPU visual perception servers (`src/vision_server.py` + `src/visual_perception.py`).
+- Strict external post-episode evaluation: `harness_loop.run_episode()` NEVER reads `env.check_success()`;
+  this evaluator queries `env.check_success()` strictly AFTER `run_episode()` returns.
 - Multi-GPU parallel execution (`--gpus 0,1,2,3,4,5,6,7`, `--vision-base-port 18900`), binding each
   worker to its dedicated GPU and vision server port (`http://127.0.0.1:<base_port + gpu_id>`).
-- Full 4-Suite LIBERO sweeps (`--suite all4`: libero_spatial, libero_object, libero_goal, libero_10;
-  single or multi-trial e.g. 40 tasks x 3-5 init states = 120-200 episodes).
-- Controlled 3-way Ablation Study on identical (suite, task_id, init_state_id, seed):
-    - A0_single_move_legacy : max_phases_per_turn=1, no preview/watchdog/escalation/lookahead (low only)
-    - A1_multimove_4phase   : max_phases_per_turn=4, active 3D + prompt cache, no preview/watchdog/escalation/lookahead (low only)
-    - A2_skydive_rua_full   : full Skydive-RUA (max_phases_per_turn=8 + Pure Visual RGB-D 3D Affordance
-                              + Gateway Preview + Watchdog + Multi-Tier minimal/low/high Escalation + Lookahead)
+- Full 4-Suite LIBERO sweeps (`--suite all4`: libero_spatial, libero_object, libero_goal, libero_10).
+- Controlled Ablation Presets on identical (suite, task_id, init_state_id, seed):
+    - A0_single_move_legacy   : max_phases_per_turn=1, no preview/watchdog/escalation/lookahead/streaming
+    - A1_multimove_4phase     : max_phases_per_turn=4, active 3D + prompt cache, no streaming/watchdog/escalation
+    - B0_turn_batch           : 16-phase + preview/watchdog/escalation/lookahead + OTG, batch JSON (no SSE liftoff)
+    - A2_skydive_rua_full     : full Skydive-RUA v4 Streaming (SSE First-Phase Liftoff + C2 OTG + 16-phase +
+                                Pure Visual RGB-D 3D Affordance + Gateway Preview + Watchdog + Escalation + Lookahead)
 - Crash-safe atomic per-episode JSON saving + --resume + --recompute-report
 - Automated failure diagnosis + System resource guard (RAM <85%, /dev/shm <85%, GPU telemetry)
 """
@@ -49,74 +51,106 @@ from hud_renderer import HUDRecorder
 # Ablation Presets (controlled identical init states)
 # ---------------------------------------------------------------------------
 
+def _make_harness_config(**kwargs: Any) -> HarnessConfig:
+    """Filter kwargs against current HarnessConfig signature for clean forward/backward compat."""
+    sig = inspect.signature(HarnessConfig)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return HarnessConfig(**filtered)
+
+
 def build_ablation_config(
     name: str,
     *,
     max_turns: int = 25,
     max_tokens: int = 1000,
-    stop_on_env_success: bool = True,
+    enable_midflight_hotswap: bool = False,
     verbose: bool = False,
 ) -> HarnessConfig:
     """Return a HarnessConfig for a named benchmark/ablation preset."""
     if name in ("A0_single_move_legacy", "A0_baseline_single_move"):
-        return HarnessConfig(
+        return _make_harness_config(
             max_turns=max_turns,
             enable_preview=False,
             enable_watchdog=False,
             enable_escalation=False,
             enable_lookahead=False,
             enable_active_3d=True,
+            enable_streaming_liftoff=False,
+            enable_otg_servo=False,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=1,
             max_tokens=min(max_tokens, 320),
             force_effort="low",
-            stop_on_env_success=stop_on_env_success,
             verbose=verbose,
         )
     if name == "A0_no_3d":
-        return HarnessConfig(
+        return _make_harness_config(
             max_turns=max_turns,
             enable_preview=False,
             enable_watchdog=False,
             enable_escalation=False,
             enable_lookahead=False,
             enable_active_3d=False,
+            enable_streaming_liftoff=False,
+            enable_otg_servo=False,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=1,
             max_tokens=min(max_tokens, 320),
             force_effort="low",
-            stop_on_env_success=stop_on_env_success,
             verbose=verbose,
         )
     if name in ("A1_multimove_4phase", "A1_multimove_3d"):
-        return HarnessConfig(
+        return _make_harness_config(
             max_turns=max_turns,
             enable_preview=False,
             enable_watchdog=False,
             enable_escalation=False,
             enable_lookahead=False,
             enable_active_3d=True,
+            enable_streaming_liftoff=False,
+            enable_otg_servo=False,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=4,
             max_tokens=min(max_tokens, 480),
             force_effort="low",
-            stop_on_env_success=stop_on_env_success,
             verbose=verbose,
         )
-    if name in ("A2_skydive_rua_full", "A2_full_skydive"):
-        return HarnessConfig(
+    if name in ("B0_turn_batch", "A2_turn_batch"):
+        return _make_harness_config(
             max_turns=max_turns,
             enable_preview=True,
             enable_watchdog=True,
             enable_escalation=True,
             enable_lookahead=True,
             enable_active_3d=True,
+            enable_streaming_liftoff=False,
+            enable_otg_servo=True,
+            enable_midflight_hotswap=False,
             max_phases_per_turn=16,
             max_tokens=max_tokens,
             force_effort=None,
-            stop_on_env_success=stop_on_env_success,
+            verbose=verbose,
+        )
+    if name in ("A2_skydive_rua_full", "A2_full_skydive", "B1_skydive_v4_streaming"):
+        return _make_harness_config(
+            max_turns=max_turns,
+            enable_preview=True,
+            enable_watchdog=True,
+            enable_escalation=True,
+            enable_lookahead=True,
+            enable_active_3d=True,
+            enable_streaming_liftoff=True,
+            enable_otg_servo=True,
+            enable_midflight_hotswap=enable_midflight_hotswap,
+            max_phases_per_turn=16,
+            max_tokens=max_tokens,
+            force_effort=None,
             verbose=verbose,
         )
     raise ValueError(
         f"Unknown ablation preset '{name}'. Valid: "
-        "A0_single_move_legacy, A1_multimove_4phase, A2_skydive_rua_full, "
+        "A0_single_move_legacy, A1_multimove_4phase, B0_turn_batch, "
+        "A2_skydive_rua_full, B1_skydive_v4_streaming, "
         "A0_baseline_single_move, A1_multimove_3d, A2_full_skydive, A0_no_3d"
     )
 
@@ -127,8 +161,11 @@ DEFAULT_ABLATION_ORDER = [
     "A0_no_3d",
     "A1_multimove_4phase",
     "A1_multimove_3d",
+    "B0_turn_batch",
+    "A2_turn_batch",
     "A2_skydive_rua_full",
     "A2_full_skydive",
+    "B1_skydive_v4_streaming",
 ]
 
 DEFAULT_3WAY_ABLATION = [
@@ -444,7 +481,7 @@ def diagnose_episode(ep_result: EpisodeResult, env: Any = None, perception: Any 
         return diag
 
     cats: List[str] = []
-    if ep_result.finish_status == "success":
+    if ep_result.finish_status in ("success", "end_after_macro"):
         cats.append("PREMATURE_FINISH_CALL")
     elif ep_result.finish_status == "unrecoverable":
         cats.append("VLM_DECLARED_UNRECOVERABLE")
@@ -536,12 +573,23 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     for r in records:
         all_turns.extend(r.get("turns") or [])
 
-    perc_ms = [float(t.get("perception_ms", 0.0)) for t in all_turns if float(t.get("perception_ms", 0.0)) > 0]
-    prev_ms = [float(t.get("preview_ms", 0.0)) for t in all_turns if float(t.get("preview_ms", 0.0)) > 0]
-    vlm_ms = [float(t.get("vlm_wall_ms", 0.0)) for t in all_turns if float(t.get("vlm_wall_ms", 0.0)) > 0]
-    ttft_ms = [float(t.get("vlm_ttft_ms", 0.0)) for t in all_turns if float(t.get("vlm_ttft_ms", 0.0)) > 0]
+    perc_ms = [float(t.get("perception_ms") or 0.0) for t in all_turns if float(t.get("perception_ms") or 0.0) > 0]
+    prev_ms = [float(t.get("preview_ms") or 0.0) for t in all_turns if float(t.get("preview_ms") or 0.0) > 0]
+    vlm_ms = [float(t.get("vlm_wall_ms") or 0.0) for t in all_turns if float(t.get("vlm_wall_ms") or 0.0) > 0]
+    ttft_ms = [float(t.get("vlm_ttft_ms") or 0.0) for t in all_turns if float(t.get("vlm_ttft_ms") or 0.0) > 0]
+    ttfa_ms = [float(t.get("ttfa_ms") or 0.0) for t in all_turns if t.get("ttfa_ms") is not None and float(t.get("ttfa_ms") or 0.0) > 0]
+    stream_hidden_all_ms = [float(t.get("streaming_decode_hidden_ms") or 0.0) for t in all_turns]
+    stream_hidden_used_ms = [
+        float(t.get("streaming_decode_hidden_ms") or 0.0)
+        for t in all_turns
+        if t.get("streaming_liftoff_used") or float(t.get("streaming_decode_hidden_ms") or 0.0) > 0
+    ]
+    stream_liftoff_turns = sum(int(r.get("streaming_liftoff_turns") or 0) for r in records)
+    stream_abort_count = sum(int(r.get("stream_abort_count") or 0) for r in records)
+    midflight_hotswaps = sum(int(r.get("total_midflight_hotswaps") or 0) for r in records)
+    ep_stream_hidden_ms = [float(r.get("total_streaming_decode_hidden_ms") or 0.0) for r in records]
     ep_exec_s = [
-        sum(float(t.get("exec_wall_ms", 0.0)) for t in (r.get("turns") or [])) / 1000.0
+        sum(float(t.get("exec_wall_ms") or 0.0) for t in (r.get("turns") or [])) / 1000.0
         for r in records
     ]
     ep_vlm_s = [
@@ -678,11 +726,22 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             "vlm_wall_p95": round(_pct(vlm_ms, 0.95), 1),
             "vlm_ttft_mean": round(_mean(ttft_ms), 1),
             "vlm_ttft_p50": round(_pct(ttft_ms, 0.50), 1),
+            "ttfa_mean": round(_mean(ttfa_ms), 1),
+            "ttfa_p50": round(_pct(ttfa_ms, 0.50), 1),
+            "streaming_decode_hidden_mean_all_turns": round(_mean(stream_hidden_all_ms), 1),
+            "streaming_decode_hidden_mean_when_used": round(_mean(stream_hidden_used_ms), 1),
+            "streaming_decode_hidden_per_ep_ms": round(_mean(ep_stream_hidden_ms), 1),
             "lookahead_hidden_mean_all_turns": round(_mean(hidden_all_ms), 1),
             "lookahead_hidden_mean_when_used": round(_mean(hidden_used_ms), 1),
             "visible_pause_mean": round(_mean(vis_ms), 1),
             "visible_pause_p50": round(_pct(vis_ms, 0.50), 1),
             "visible_pause_p95": round(_pct(vis_ms, 0.95), 1),
+        },
+        "streaming": {
+            "liftoff_turns": stream_liftoff_turns,
+            "stream_aborts": stream_abort_count,
+            "midflight_hotswaps": midflight_hotswaps,
+            "decode_hidden_per_ep_ms": round(_mean(ep_stream_hidden_ms), 1),
         },
         "prompt_cache": {
             "total_prompt_tokens": total_prompt,
@@ -801,7 +860,7 @@ def build_summary_and_report(
 
     md: List[str] = []
     mode_tag = "PURE VISUAL RGB-D + SAM3 (0% SIM ORACLE)" if perc_modes == ["visual_rgbd"] else ", ".join(perc_modes)
-    md.append(f"# Skydive-RUA v3 — LIBERO Benchmark & Ablation Report ({mode_tag})")
+    md.append(f"# Skydive-RUA v4 (Streaming) — LIBERO Benchmark & Ablation Report ({mode_tag})")
     md.append("")
     md.append(f"- **Generated (UTC)**: `{summary['generated_utc']}`")
     if run_meta:
@@ -816,8 +875,8 @@ def build_summary_and_report(
     md.append("")
     md.append(
         "| Condition | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Exec / Pause (s) | Avg VLM Turns | "
-        "Perception (ms) | Preview (ms) | VLM Wall (ms) | TTFT (ms) | Lookahead Hidden (ms) | "
-        "**Visible Pause (ms)** | Cache Hit | Min/Low/High | Watchdog (Empty/Coll) | Preview Rej |"
+        "Perception (ms) | Preview (ms) | VLM Wall (ms) | TTFT / **TTFA (ms)** | **Decode Overlap (ms)** | "
+        "**Visible Pause (ms)** | Cache Hit | Low/High | Watchdog (Empty/Coll) | Preview Rej |"
     )
     md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for c in ordered_conds:
@@ -826,16 +885,13 @@ def build_summary_and_report(
         pc = s["prompt_cache"]
         rt = s["routing"]
         sw = s["safety_and_watchdog"]
-        if rt["minimal_tier_turns"] > 0:
-            tier_str = (
-                f"{rt['minimal_ratio']*100:.0f}%/{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% "
-                f"({rt['minimal_tier_turns']}/{rt['low_tier_turns']}/{rt['high_tier_turns']})"
-            )
-        else:
-            tier_str = (
-                f"0%/{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% "
-                f"(0/{rt['low_tier_turns']}/{rt['high_tier_turns']})"
-            )
+        tier_str = (
+            f"{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% "
+            f"({rt['low_tier_turns']}/{rt['high_tier_turns']})"
+        )
+        ttfa_val = lat.get("ttfa_mean", 0.0)
+        dec_hid = lat.get("streaming_decode_hidden_mean_when_used", 0.0)
+        dec_ep = lat.get("streaming_decode_hidden_per_ep_ms", 0.0)
         md.append(
             f"| `{c}` | {s['n_episodes']} | "
             f"**{s['env_success_rate']*100:.1f}%** ({s['env_success_count']}/{s['n_episodes']}) | "
@@ -843,8 +899,8 @@ def build_summary_and_report(
             f"{s['avg_exec_s']:.2f}s / {s['avg_visible_pause_total_s']:.2f}s | "
             f"{s['avg_turns']:.2f} | "
             f"{lat['perception_mean']:.1f} | {lat['preview_mean']:.1f} | "
-            f"{lat['vlm_wall_mean']:.0f} | {lat['vlm_ttft_mean']:.0f} | "
-            f"{lat['lookahead_hidden_mean_all_turns']:.0f} (used: {lat['lookahead_hidden_mean_when_used']:.0f}) | "
+            f"{lat['vlm_wall_mean']:.0f} | {lat['vlm_ttft_mean']:.0f} / **{ttfa_val:.0f}** | "
+            f"**{dec_hid:.0f}** ({dec_ep:.0f}/ep) | "
             f"**{lat['visible_pause_mean']:.0f}** (p50 {lat['visible_pause_p50']:.0f}) | "
             f"{pc['hit_ratio']*100:.1f}% | {tier_str} | "
             f"{sw['watchdog_empty_grasp_count']}/{sw['watchdog_collision_count']} | "
@@ -887,10 +943,10 @@ def build_summary_and_report(
         )
         md.append("")
         md.append(
-            "| Condition | **Completion Rate** | **Completion Time (s)** | **Speedup vs A0** | Avg Turns | **Turn Reduction** | "
-            "VLM Wall (ms) | Lookahead Hidden (ms) | Visible Pause (ms) | Cache Hit | Watchdog Recoveries |"
+            "| Condition | **Completion Rate** | **Completion Time (s)** | **Speedup vs Base** | Avg Turns | **Turn Reduction** | "
+            "VLM Wall (ms) | **TTFA (ms)** | **Decode Overlap (ms)** | Visible Pause (ms) | Cache Hit | Watchdog Recoveries |"
         )
-        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for c in ordered_conds:
             s = mc[c]
             lat = s["latency_ms"]
@@ -900,7 +956,8 @@ def build_summary_and_report(
                 f"| `{c}` | **{s['env_success_rate']*100:.1f}%** ({s['env_success_count']}/{s['n_episodes']}) | "
                 f"**{s['avg_wall_s']:.2f}s** | **{s['wall_speedup_vs_base']:.2f}x** | "
                 f"{s['avg_turns']:.2f} | **{s['turn_reduction_vs_base']:.2f}x** | "
-                f"{lat['vlm_wall_mean']:.0f} | {lat['lookahead_hidden_mean_all_turns']:.0f} | "
+                f"{lat['vlm_wall_mean']:.0f} | **{lat.get('ttfa_mean', 0.0):.0f}** | "
+                f"**{lat.get('streaming_decode_hidden_per_ep_ms', 0.0):.0f}** | "
                 f"**{lat['visible_pause_mean']:.0f}** | {s['prompt_cache']['hit_ratio']*100:.1f}% | {rec_str} |"
             )
         md.append("")
@@ -1124,8 +1181,8 @@ def run_parallel_coordinator(
         ]
         if args.resume:
             cmd.append("--resume")
-        if args.no_stop_on_env_success:
-            cmd.append("--no-stop-on-env-success")
+        if args.enable_midflight_hotswap:
+            cmd.append("--enable-midflight-hotswap")
         if args.verbose:
             cmd.append("--verbose")
         with open(log_file, "w", encoding="utf-8") as lf:
@@ -1282,7 +1339,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     cond,
                     max_turns=args.max_turns,
                     max_tokens=args.max_tokens,
-                    stop_on_env_success=not args.no_stop_on_env_success,
+                    enable_midflight_hotswap=args.enable_midflight_hotswap,
                     verbose=args.verbose,
                 )
             cfg = cfg_cache[cond]
@@ -1354,8 +1411,15 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     select_effort_fn=select_reasoning_effort,
                     hud=hud,
                 )
+                # Strict external post-episode evaluation (0% sim oracle inside policy/controller!)
+                env_ok = bool(env.check_success())
+                strict_ok = bool(env_ok and ep_res.finish_status in ("success", "end_after_macro"))
+                ep_res.env_success = env_ok
+                ep_res.strict_finish_success = strict_ok
                 diag = diagnose_episode(ep_res, env=env, perception=perception)
                 rec = ep_res.to_dict()
+                rec["env_success"] = env_ok
+                rec["strict_finish_success"] = strict_ok
                 rec.update({
                     "condition": cond,
                     "perception_mode": args.perception_mode,
@@ -1426,7 +1490,9 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
             all_records.append(rec)
 
             print(
-                f"    -> env_success={rec['env_success']} turns={rec['total_turns']} wall={rec['total_wall_s']:.2f}s "
+                f"    -> env_success={rec['env_success']} finish={rec.get('finish_status')} turns={rec['total_turns']} "
+                f"wall={rec['total_wall_s']:.2f}s ttfa={float(rec.get('avg_ttfa_ms') or 0.0):.0f}ms "
+                f"dec_hid={float(rec.get('total_streaming_decode_hidden_ms') or 0.0):.0f}ms "
                 f"vlm={rec['avg_vlm_wall_ms']:.0f}ms vis_pause={rec['avg_visible_pause_ms']:.0f}ms "
                 f"cache={rec['prompt_cache_hit_ratio']*100:.0f}% "
                 f"high={rec['high_tier_turns']} wd={rec['watchdog_empty_grasp_count']}/{rec['watchdog_collision_count']} "
@@ -1479,7 +1545,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Skydive-RUA v3 Real2Real LIBERO Benchmark & Ablation Runner")
+    p = argparse.ArgumentParser(description="Skydive-RUA v4 (Streaming · Real2Real) LIBERO Benchmark & Ablation Runner")
     p.add_argument("--mode", choices=["smoke", "benchmark", "ablation", "single"], default="smoke")
     p.add_argument(
         "--perception-mode",
@@ -1529,7 +1595,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--video-limit", type=int, default=3, help="Max videos per condition (0=unlimited)")
     p.add_argument("--resume", action="store_true", help="Skip already-completed episode JSONs in output-dir")
     p.add_argument("--recompute-report", action="store_true", help="Recompute summary.json + report.md from saved episodes")
-    p.add_argument("--no-stop-on-env-success", action="store_true")
+    p.add_argument(
+        "--enable-midflight-hotswap",
+        action="store_true",
+        help="Enable live mid-flight SAM3 RGB-D object tracking + C2 OTG hot-swap during static benchmarks",
+    )
+    p.add_argument("--no-stop-on-env-success", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--verbose", action="store_true")
     return p
 

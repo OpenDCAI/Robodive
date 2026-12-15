@@ -1,0 +1,40 @@
+{
+  "suite": "libero_spatial",
+  "task_id": 3,
+  "perception_mode": "visual_rgbd",
+  "race": {
+    "output_mp4": "outputs/demos_v4/demo5_race_legacy_vs_skydive.mp4",
+    "frame_count": 1140,
+    "fps": 24,
+    "duration_s": 47.5,
+    "file_bytes": 1021653,
+    "left_wall_s": 45.15,
+    "right_wall_s": 6.61,
+    "speedup_x": 6.83,
+    "left_success": true,
+    "right_success": true,
+    "left_turns": 8,
+    "right_turns": 1,
+    "ffmpeg_stderr": ""
+  },
+  "gif": {
+    "ok": true,
+    "gif_path": "outputs/demos_v4/demo5_race_legacy_vs_skydive_preview.gif",
+    "width": 720,
+    "fps": 12,
+    "size_bytes": 1287096,
+    "size_mb": 1.23
+  },
+  "left_summary": {
+    "env_success": true,
+    "total_turns": 8,
+    "total_wall_s": 45.149,
+    "avg_visible_pause_ms": 5356.51
+  },
+  "right_summary": {
+    "env_success": true,
+    "total_turns": 1,
+    "total_wall_s": 6.608,
+    "avg_visible_pause_ms": 5511.25
+  }
+}

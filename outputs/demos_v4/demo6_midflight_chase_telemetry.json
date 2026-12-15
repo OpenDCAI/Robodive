@@ -1,0 +1,71 @@
+{
+  "demo": "demo6_midflight_chase_hotswap",
+  "perception_mode": "visual_rgbd",
+  "allow_sim_oracle": false,
+  "suite": "libero_spatial",
+  "task_id": 0,
+  "task_instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+  "env_success": true,
+  "total_vlm_turns": 1,
+  "total_sim_steps": 116,
+  "policy_wall_s": 7.075,
+  "perception_ms": 310.87,
+  "vlm_wall_ms": 5083.72,
+  "preview_ms": 4.51,
+  "max_pos_err_m": 0.0484,
+  "hotswap": {
+    "displace_tick": 7,
+    "target_label": "black_bowl",
+    "delta_applied": [
+      -0.091,
+      -0.091,
+      0.0
+    ],
+    "tracked_shift_cm": 13.78,
+    "track_ms": 310.65,
+    "ctrl_hotswap_ms": 0.036,
+    "old_center": [
+      0.598,
+      0.2038,
+      0.0279
+    ],
+    "new_center": [
+      0.5148,
+      0.0939,
+      0.0286
+    ],
+    "new_grasp_point": [
+      0.5561,
+      0.0929,
+      0.0285
+    ],
+    "new_grasp_yaw": -1.5708,
+    "otg_revision": 1,
+    "min_turn_speed_mps": 0.127,
+    "max_turn_speed_mps": 0.2582
+  },
+  "hud_info": {
+    "output_mp4": "outputs/demos_v4/demo6_midflight_chase_hotswap.mp4",
+    "backend": "ffmpeg:libx264",
+    "frame_count": 93,
+    "fps": 24,
+    "duration_s": 3.88,
+    "file_bytes": 448469,
+    "snapshots": [
+      "outputs/demos_v4/midflight_chase_snapshots/01_initial_approach.png",
+      "outputs/demos_v4/midflight_chase_snapshots/02_midflight_hotswap_arc.png",
+      "outputs/demos_v4/midflight_chase_snapshots/03_curved_regrasp.png",
+      "outputs/demos_v4/midflight_chase_snapshots/04_task_solved_1turn.png"
+    ],
+    "ffmpeg_stderr": "",
+    "hud_render_overhead_s": 14.454
+  },
+  "gif": {
+    "ok": true,
+    "gif_path": "outputs/demos_v4/demo6_midflight_chase_hotswap_preview.gif",
+    "width": 720,
+    "fps": 12,
+    "size_bytes": 601494,
+    "size_mb": 0.57
+  }
+}

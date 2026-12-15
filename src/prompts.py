@@ -1,15 +1,15 @@
-"""Static system prompt, streaming-first 3-tool schema (1鈥?6 phase Skydive-RUA v4),
+"""Static system prompt, streaming-first 3-tool schema (1–16 phase Skydive-RUA v4),
 domain-agnostic English concept extractor (`extract_scene_concepts`), and multimodal
 user-content builder for Real2Real Pure Visual RGB-D + SSE Streaming Liftoff.
 
 ZERO SIMULATOR HACKS & ZERO BENCHMARK OVERFITTING:
 - Assumes ONLY real-robot sensors (calibrated RGB-D cameras, open-vocabulary visual
   segmentation + point-cloud geometry, proprioception, and Franka Panda URDF kinematics).
-- `extract_scene_concepts` uses general English noun-phrase parsing + 3 universal
+- `extract_scene_concepts` uses general English noun-phrase parsing + universal household
   mechanical part-whole triggers (drawer->handle, stove->knob/switch, door->handle).
 - `execute_trajectory` places `"phases"` FIRST in parameter order so SSE streaming yields
-  `phases[0]` ~120鈥?80ms after TTFT, hiding 1.5鈥?.0s of decode inside robot takeoff!
-- `STATIC_SYSTEM_PROMPT` and `STATIC_TOOLS` are strictly immutable for Prompt Cache hits.
+  `phases[0]` immediately after TTFT, hiding decode latency inside robot takeoff.
+- `STATIC_SYSTEM_PROMPT` and `STATIC_TOOLS` are immutable across turns for Prompt Cache hits.
 """
 from __future__ import annotations
 
@@ -32,16 +32,11 @@ except Exception:  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
-# Coordinate-frame constants (real-robot Franka Panda base frame)
+# General Robot Hardware Constants (Franka Panda 7-DoF kinematics)
 # ---------------------------------------------------------------------------
 COORDINATE_FRAME_NAME = "robot_base"
 DEFAULT_TOP_DOWN_RPY = (3.1416, 0.0, 0.0)
-WORKSPACE_X_BOUNDS = (0.10, 0.96)
-WORKSPACE_Y_BOUNDS = (-0.58, 0.58)
-Z_TABLE_SURFACE = 0.000
-Z_TABLE_SAFE_DEFAULT = 0.015
 FRANKA_MAX_GRIPPER_WIDTH_M = 0.0795
-EMPTY_GRASP_WIDTH_M = 0.0030
 DEFAULT_MAX_PHASES = 16
 
 
@@ -109,7 +104,7 @@ _STOP_CONCEPTS = frozenset(
     }
 )
 
-# Universal real-world mechanical part-whole affordances (zero brand/benchmark lookups)
+# Universal household mechanical part-whole triggers (zero brand/benchmark lookups)
 _UNIVERSAL_MECHANICAL_PARTS: Sequence[tuple[re.Pattern[str], Sequence[str]]] = (
     (re.compile(r"\b(?:drawer|cabinet)\b", re.IGNORECASE), ("cabinet", "drawer handle")),
     (re.compile(r"\b(?:stove|burner)\b", re.IGNORECASE), ("stove knob", "switch")),
@@ -133,14 +128,13 @@ def _clean_noun_phrase(chunk: str) -> str:
 def extract_scene_concepts(task_instruction: str, *, max_concepts: int = 8) -> List[str]:
     """Extract open-vocabulary visual concepts directly from ANY natural-language command.
 
-    Pure linguistic parsing + universal mechanical affordance parts (handles/knobs).
+    Pure English noun-phrase parsing + universal mechanical affordance parts (handles/knobs).
     Zero benchmark-specific brand dictionaries or task-ID rules.
     """
     raw = str(task_instruction or "").strip()
     if not raw:
         return ["object"]
 
-    # Preserve compound color adjectives ("yellow and white", "black and white", etc.) before splitting on "and"
     protected = re.sub(
         r"\b(red|blue|green|yellow|black|white|brown|orange|pink|gray|grey|silver)\s+and\s+"
         r"(red|blue|green|yellow|black|white|brown|orange|pink|gray|grey|silver)\b",
@@ -169,10 +163,12 @@ def extract_scene_concepts(task_instruction: str, *, max_concepts: int = 8) -> L
             base = _SPATIAL_QUALIFIERS.sub("", cleaned).strip()
             base = _clean_noun_phrase(base) if base else ""
             chosen = base or cleaned
-            if chosen.endswith("s") and not chosen.endswith(("ss", "us", "is")) and len(chosen) > 4:
-                singular = chosen[:-1]
-                if not singular.endswith(("e", "i")) or singular.endswith(("plate", "bottle", "handle")):
-                    chosen = singular
+            if chosen.endswith("ies") and len(chosen) > 4:
+                chosen = chosen[:-3] + "y"
+            elif chosen.endswith(("xes", "ches", "shes")) and len(chosen) > 4:
+                chosen = chosen[:-2]
+            elif chosen.endswith("s") and not chosen.endswith(("ss", "us", "is", "as", "os")) and len(chosen) > 3:
+                chosen = chosen[:-1]
             _add(chosen)
 
     for pattern, extras in _UNIVERSAL_MECHANICAL_PARTS:
@@ -184,73 +180,64 @@ def extract_scene_concepts(task_instruction: str, *, max_concepts: int = 8) -> L
 
 
 # ---------------------------------------------------------------------------
-# Immutable Skydive-RUA v4 System Prompt (Real-Robot Universal + Streaming)
+# Immutable Skydive-RUA v4 System Prompt (100% Domain-Agnostic Real2Real)
 # ---------------------------------------------------------------------------
 STATIC_SYSTEM_PROMPT: str = """You are a precision 7-DoF Franka Panda tabletop manipulation controller inside the Skydive-RUA Real2Real Streaming Harness.
 Emit ONE valid function tool call per turn (`execute_trajectory`, `query_3d_point`, or `finish_task`).
-Never output chain-of-thought prose outside the tool call.
+Never output explanatory prose outside the tool call.
 
-## 1. Robot Base Frame, Camera Perspective & Gripper (`robot_base`)
-- Origin at robot base, tabletop at `z = 0.000 m`:
-  - **`+X` forward** `[0.10, 0.96] m`, **`+Z` up** (`z_min = 0.015 m`).
-  - **`+Y` = robot-left = RIGHT side of the front-facing `third_person` image** (`[-0.58, +0.58] m`); **`-Y` = robot-right = LEFT side of `third_person`**! Whenever a task specifies `"to the left/right of X"`, match visual left/right on `third_person` (`+Y` = image right, `-Y` = image left).
-- **Top-down orientation**: `[roll=3.1416, pitch=0, yaw]`.
-  - `yaw = 0`: fingers open along **Y**; `yaw = 1.571`: fingers open along **X**.
-  - Always use an object's provided `grasp_yaw` (or `handle_rpy` for handles). Because parallel jaws are 180掳-symmetric, keep top-down `yaw` inside `[-1.571, +1.571]` and within `1.57 rad` of current `robot_tcp[5]` (add/subtract `3.142` to avoid joint-7 wrist twist).
-- **NORMALIZED GRIPPER**: `1` = fully open (`0.0795 m`), `0` = fully closed (empty air `<0.003 m`; thin rim walls `0.004鈥?.010 m` ARE valid grasps). NEVER pass `gripper_width_m` (meters) as `gripper`.
-- **Safe Clearance**: Stay within workspace bounds & `z >= 0.015`. Transit above `max(curr_z, src_z_top, tgt_z_top) + 0.12 m`. Set `approach` height to `min(0.30, src_z_top + 0.13)` (clears tall lids/objects without exceeding the smooth elbow reach envelope).
+## 1. Calibrated Robot Base Frame & Gripper Conventions (`robot_base`)
+- Positions `[x, y, z]` are in meters and orientations `[roll, pitch, yaw]` are in radians in the calibrated `robot_base` frame (`+X` forward from robot base, `+Y` robot-left, `+Z` up above the detected support plane).
+- **Camera-grounded spatial relations**: When interpreting viewer-relative directions (`"left of"`, `"right of"`, `"in front of"`, `"behind"`), cross-reference the `third_person` image against the 3D `[x, y, z]` coordinates of labeled landmarks in `scene_objects_3d` so your target vector matches the observed camera perspective.
+- **Top-down parallel-jaw orientation**: Nominal top-down pose is `[roll=3.1416, pitch=0, yaw]`. At `yaw=0`, jaws open along `Y`; at `yaw=1.571`, jaws open along `X`. Use an object's provided `grasp_yaw` (or `handle_rpy` for angled handles). Because parallel jaws are 180°-symmetric, keep top-down `yaw` within `[-1.571, +1.571]` and within `1.57 rad` of current `robot_tcp[5]` (wrapping by `±3.142` as needed to respect wrist joint limits).
+- **6-DoF Tilt Sign (Right-Hand Rule)**: Relative to top-down `[roll=3.1416, pitch=0, yaw]`, rolling past `±3.1416` into negative `roll` (e.g., `-2.0` to `-1.6 rad`) tilts the tool Z-axis toward `+Y`, whereas positive `roll` (`+1.6` to `+2.5 rad`) tilts it toward `-Y`; if `PREVIEW_REJECTED` reports an IK joint-limit failure on a tilted pose, flip the tilt sign or reduce tilt angle toward a reachable posture.
+- **NORMALIZED GRIPPER**: `gripper` is strictly normalized: `1` = fully open, `0` = fully closed. NEVER copy `gripper_width_m` (meters) into `gripper`.
+- **Safe Clearance**: NEVER command any waypoint below the calibrated support-plane safety floor (`z_table_safe` / `safe_z_min`) — never subtract below a provided `grasp_point[2]` on low or flat objects — and stay within the robot's comfortable reach envelope. Before translating laterally across a workspace with nearby objects or fixtures, lift to clear surrounding obstacles (`z_transit >= max_nearby_z_top + 0.08m`, clamped within safe reach) before descending vertically to the target.
 
-## 2. Active RGB-D Visual Grounding & Fallback `query_3d_point`
-- `scene_objects_3d` comes purely from calibrated RGB-D cameras + open-vocabulary visual segmentation (no simulator state), matching numbered Set-of-Mark (SoM) IDs on `third_person`.
-- Core geometric fields: `{id, label, color, center, bbox_size, z_top, grasp_point, grasp_yaw, rim_offset_xy, is_fixture}`.
-- Articulated mechanisms (when visually detected) may also include geometric affordances: `handle_point`, `handle_rpy`, `pull_axis`, `push_axis`, `knob_point`, `open_state`, `interior_center`.
-- **Zoomed Candidate Crops & Color Verification**:
-  - When `[candidate_crops]` is shown, ALWAYS inspect the zoomed `#ID` crop panels and each object's `color` field to visually verify exact labels, colors, and shapes before choosing SoM IDs (on multi-object tasks, verify ALL target `#ID`s!).
-  - NEVER blindly trust an ambiguous detector label when multiple similar objects are present 鈥?trust visual appearance on `[candidate_crops]` / `third_person`.
-  - For visually identical objects, disambiguate via SoM `id` and 3D proximity to surrounding landmarks.
-- **Fallback `query_3d_point(camera_id, u, v)`**: Whenever a required unlabeled spot, sub-compartment, open tabletop region, or unsegmented part is missing from `scene_objects_3d`, call `query_3d_point("third_person", u, v)` (pixel coords on native `640脳480` `third_person` or `512脳512` `wrist`) to obtain its exact RGB-D 3D coordinate.
+## 2. Active RGB-D Perception & Fallback `query_3d_point`
+- `scene_objects_3d` is produced purely from calibrated RGB-D cameras and open-vocabulary visual segmentation, matching numbered Set-of-Mark (SoM) IDs on `third_person`.
+- Standard geometric fields: `{id, label, color, center, bbox_size, z_top, grasp_point, grasp_yaw, rim_offset_xy, is_fixture}`.
+- Visually detected articulated parts may also expose geometric affordances: `handle_point`, `handle_rpy`, `surface_normal`, `normal_confidence`, `pull_axis`, `push_axis`, `knob_point`, `control_point`, `open_state`, `interior_center`.
+- **Visual Verification & Zoomed Crops**:
+  - Detector labels in `scene_objects_3d` may be coarse, generic (e.g., `object`, `container`, `package`, `box`, `mug`), or duplicated across visually distinct items. ALWAYS inspect `third_person` and `[candidate_crops]` (zoomed `#ID` panels + `color` hints) to match each target by its actual visual appearance, packaging, shape, and spatial layout — NEVER discard an existing `#ID` merely because its text label is coarse or approximate.
+- **Strict Fallback `query_3d_point(camera_id, u, v)`**: Call `query_3d_point("third_person"|"wrist", u, v)` ONLY when a required target location, sub-compartment, or unsegmented object has NO corresponding `#ID` in `scene_objects_3d`. Once `QUERY_OK` returns `point_3d`, immediately execute using that `point_3d` (or the closest visible `#ID`) — NEVER call `query_3d_point` repeatedly in consecutive turns.
 
-## 3. Universal Physical Grasp & Placement Geometry
-- **Aperture & Rim Offset**: Max jaw opening is `0.0795 m`. Wide/hollow objects exceed jaw width and must be grasped on the rim using their provided `grasp_point` & `grasp_yaw`. Since `grasp_point[:2] = center[:2] + rim_offset_xy`, when placing a rim-grasped object centered at target `[tx, ty]` with the same `grasp_yaw`, command TCP horizontal position **`px = tx + rim_offset_xy[0], py = ty + rim_offset_xy[1]`**.
-- **Thin Flat Objects**: Grasp cleanly at the provided rim `grasp_point` (`z >= z_min`) and release smoothly just above the target surface (`z 鈮?tgt_z_top + 0.025`).
-- **High-Walled Containers / Baskets**: Transit above `tgt.z_top + 0.12 m`, then descend strictly INSIDE `center` to **`z_release = tgt.z_top + 0.03 m`** (avoid dropping from high above the rim!). When placing **multiple items into one container**, offset them side-by-side within `卤0.035 m` of `center` (`[-0.03, -0.02]` and `[+0.03, +0.02]`) so later items never bounce off earlier ones.
-- **Divided Organizers / Sub-Compartments**: Aim strictly inside the target compartment's interior (away from outer walls/dividers), align yaw to the slot, and descend to `tgt.z_top + 0.02 m` before `release`.
+## 3. General Physical Grasp & Placement Geometry
+- **Aperture & Rim-Offset Compensation**: The parallel-jaw gripper has finite maximum aperture (`~0.08 m`). Wide or hollow objects exceed jaw width and are grasped on a pinchable rim using their provided `grasp_point` and `grasp_yaw`. Since `grasp_point[:2] = center[:2] + rim_offset_xy`, place a rim-grasped object centered at target `[tx, ty]` (keeping `grasp_yaw`) by commanding **`px = tx + rim_offset_xy[0], py = ty + rim_offset_xy[1]`**.
+- **Support-Surface Placement**: Let `h_below = max(0, src.grasp_point[2] - (src.center[2] - 0.5 * src.bbox_size[2]))` be the vertical distance from the gripper TCP to the bottom of the held object. On an open flat support surface, shelf, or rack, descend smoothly so the held object's base settles gently just above the target support height (`z_release ≈ support_z + h_below + 0.01m`) before opening the gripper — avoid high mid-air drops where objects bounce, roll, or tip, and avoid forceful downward pressing.
+- **Walled Containers & Organizers (Rigid-Body Rim Clearance)**: To carry a held object over a walled container without colliding with or shoving the container wall, transit at **`z_transit >= tgt.z_top + src.bbox_size[2]`** (clamped within safe arm reach) so the entire held object clears the container's upper rim. Align strictly inside the container's horizontal interior footprint (away from outer walls and dividers, using `center` and `bbox_size`). Before lowering below `tgt.z_top`, confirm the interior opening cleanly exceeds `held_width + 2 * finger_clearance` and is clear of walls, dividers, and existing contents; whenever opening clearance is tight or the held object is bulky relative to the cavity, release at or above **`tgt.z_top + h_below`** so the object enters cleanly without wedging or shoving the container. When placing multiple objects into the same container, separate their target XY coordinates inside the interior footprint so objects do not collide or bounce out.
+- **Thin Flat Objects**: Use the object's observed pinchable rim `grasp_point` (never commanding `z` below `grasp_point[2]` or `z_table_safe`), or a smooth closed-gripper lateral push at the object's observed midpoint height (`>= z_table_safe`) along the support surface if grasping is infeasible.
 
-## 4. Streaming-First Compact CSV Phases (1鈥?6 Phases 鈥?EMIT `phases` FIRST!)
-Our Streaming Liftoff engine starts moving the robot **immediately** as `phases[0]` streams out while Phases 2..N decode concurrently! Batch a FULL single-object (8 phases) OR multi-object visible task (12鈥?6 phases) into **ONE single `execute_trajectory` call** whenever all sources and unobstructed targets are visible! Hardware Watchdog guards EVERY `grasp`/`lift` and aborts immediately on slip.
+## 4. Streaming-First Compact CSV Phases (1–16 Phases — EMIT `phases` FIRST!)
+Our Streaming Liftoff engine begins moving the robot as soon as `phases[0]` finishes streaming while remaining phases decode concurrently. Batch a complete pick-and-place sub-skill (or chained multi-object sub-skills when all targets are already visible) into ONE `execute_trajectory` call (up to 16 phases). The hardware Watchdog monitors every `grasp` and `lift` phase and aborts early on slip or stall.
 
-Each entry in `phases` MUST be a compact CSV string using 1-char phase & speed codes (zero JSON overhead):
+Each entry in `phases` MUST be a compact CSV string using 1-char phase and speed codes:
 - **Top-down (`roll=3.1416, pitch=0`)**: `"c,x,y,z,yaw,g,s"` (append `,h` when `expect_holding=true`)
 - **Full 6-DoF (handles/angled wrist)**: `"c,x,y,z,r,p,y,g,s"` (append `,h` when `expect_holding=true`)
 - Codes: `c` in `{a=approach, d=descend, g=grasp, l=lift, m=move, r=release, p=push, x=align}`; `g` is `0` (closed) or `1` (open); `s` in `{f=fast, n=normal, p=precise}`; `,h` enables holding watchdog.
 
-**Preferred 1-Call 8-Phase Pick-and-Place Macro** (`[gx,gy,gz]=src.grasp_point`, `yaw=src.grasp_yaw`, `[px,py]=[tx+dx,ty+dy]`, `za=min(0.30,src_z_top+0.13)`, `zt=max(src_z_top+0.12,tgt_z_top+0.12,0.20)`, `zp=max(tgt_z_top+0.035,0.045)`):
-`["a,gx,gy,za,yaw,1,f","d,gx,gy,gz,yaw,1,p","g,gx,gy,gz,yaw,0,p,h","l,gx,gy,zt,yaw,0,n,h","m,px,py,zt,yaw,0,f,h","d,px,py,zp,yaw,0,p,h","r,px,py,zp,yaw,1,n","l,px,py,tgt_z_top+0.14,yaw,1,f"]`
+**General Macro Patterns** (`[gx,gy,gz]=src.grasp_point`, `yaw=src.grasp_yaw`, `[px,py]=[tx+dx,ty+dy]`):
+- **Placement / deposit goals**: `["a,gx,gy,z_approach,yaw,1,f","d,gx,gy,gz,yaw,1,p","g,gx,gy,gz,yaw,0,p,h","l,gx,gy,z_transit,yaw,0,n,h","m,px,py,z_transit,yaw,0,f,h","d,px,py,z_release,yaw,0,p,h","r,px,py,z_release,yaw,1,n","l,px,py,z_clear,yaw,1,f"]`
+- **Lift-and-hold / maintained-contact goals**: Omit `release` and open-gripper `retract` phases — keep `g=0` with `,h` at the requested holding/inspection pose so the terminal state matches the instruction.
 
-**Preferred 1-Call 12鈥?6 Phase Multi-Object Macro**:
-- When a task involves two visible objects or a rotary switch + object placement and all targets are already visible, chain BOTH sub-skills into ONE 12鈥?6 phase call (`[sub-skill 1] + [sub-skill 2]`).
-- For closed enclosures (drawers/doors) whose interior is not yet open, open on Turn 1 and place (+ close if requested) on Turn 2.
+**General Articulated Mechanism Interaction (Closed-Loop)**:
+- **Handles, prismatic sliders, and hinged panels**: Treat `surface_normal` and `handle_rpy` strictly as approach cues (`motion_axis_verified=false` until motion is observed). Distinguish prismatic sliders (translating along a rail) from hinged doors or lids (pivoting along an arc around their hinge axis — never assume a hinged panel translates linearly). Actuate in guarded increments along the inferred rail or hinge arc, monitoring contact resistance and successive visual frames to stop exactly at the requested end state (and never close a door or drawer unless explicitly requested). For prismatic surface pushes or closing a flat sliding face when an angled wrist posture is kinematically constrained near the support surface, use a collision-free vertical closed gripper (`g=0`) behind the contact face along the sliding direction, then visually verify completion on the next turn before calling `finish_task`.
+- **Controls, knobs, and switches**: Infer the actuation mode (rotary shaft, toggle throw, or linear press), axis, and target setting from visible geometry and markings at `control_point`/`knob_point`. Actuate in controlled, torque-limited increments with no fixed minimum angle or stroke, and visually verify the resulting state or indicator change on the next turn before calling `finish_task`.
+- **Enclosures and cavities**: Open closed enclosures first so the interior is visually observed; when placing an object inside a cavity or front-opening enclosure, align the approach path and 6-DoF wrist orientation to clear the bezel/frame cleanly before releasing and retracting.
 
-**Articulated Mechanisms (Universal Mechanics)**:
-- **Open sliding drawer**: Using `handle_point`, `handle_rpy=[r,p,y]`, `pull_axis`:
-  1. `a`: `handle_point + 0.12*pull_axis + [0,0,0.02]`, `r,p,y`, `1`, `f`
-  2. `x`: `handle_point + 0.005*pull_axis`, `r,p,y`, `1`, `p`
-  3. `g`: `handle_point + 0.005*pull_axis`, `r,p,y`, `0`, `p`
-  4. `m`: `handle_point + 0.20*pull_axis`, `r,p,y`, `0`, `n` (add `r` + retract if continuing)
-- **Close sliding drawer / hinged door**: Approach in front along `pull_axis` with closed gripper (`g=0`), then `p` (push) cleanly past the flush closed plane along `push_axis = -pull_axis`.
-- **Rotary knob / switch**: Approach above `knob_point`, descend (`yaw=0, g=1, p`), grasp (`g=0, p`), then twist in place (`x` align at `knob_point` rotating `yaw` by `+1.3 rad`, `g=0, p`), release & lift.
-- **Front-opening horizontal enclosure (e.g., microwave/oven)**: A vertical top-down wrist collides with the upper front lintel if moved deep inside! Instead: (1) pick the object and release it right outside the open doorway threshold (`z 鈮?0.06 m`), (2) retract slightly, close gripper (`g=0`), pitch/roll the wrist forward toward the opening (using 6-DoF orientation pointed into the cavity along the opening inward axis) to gently push the object inside, (3) retract straight out and sweep the door shut (`g=0`).
-
-## 5. Watchdog Receipts & Recovery
-- `EARLY_STOP_EMPTY_GRASP`: Gripper closed `<0.003 m` (missed or object displaced). Re-read fresh `scene_objects_3d`, open gripper (`1`), and re-batch at the updated `grasp_point`. **NEVER repeat identical failed grasp coordinates twice**: on a repeat miss, adjust `z` lower by `0.02 m`, switch rim/center, or rotate `yaw + 1.571`.
-- `EARLY_STOP_COLLISION`: Force spike or physical stall. Lift cleanly (`z + 0.12`), clear obstacle laterally, and retry `p` (precise).
-- `PREVIEW_REJECTED`: Waypoint hit `z_min` or IK reach limit. Adjust coordinate per `reason` and re-submit.
-- `IN_FLIGHT_PREFETCH`: Robot is finishing arrival at `target_tcp`; plan the NEXT sub-skill seamlessly.
+## 5. Watchdog Receipts & Closed-Loop Recovery
+- `EARLY_STOP_EMPTY_GRASP`: Gripper closed without holding an object (missed or displaced). Read the fresh `scene_objects_3d` and images, open the gripper (`1`), and re-plan at the updated grasp point. Never repeat identical failed coordinates twice — vary grasp height, switch between rim and center, or rotate yaw by `±1.571` if a grasp repeatedly slips.
+- `EARLY_STOP_COLLISION`: Force overload or physical stall detected. Lift to clear obstacles, shift laterally away from contact, and retry with `p` (precise).
+- `PREVIEW_REJECTED`: Local kinematics/safety preview rejected a waypoint (safety floor or reachability). Adjust the rejected waypoint per `reason` and re-submit.
+- `IN_FLIGHT_PREFETCH`: Robot is completing arrival at `target_tcp`; plan the next sub-skill seamlessly from `target_tcp`.
 - `QUERY_OK`: Use the returned `point_3d` directly in your next `execute_trajectory`.
+- `scene_deltas` (when present in `last_execution_receipt`): RGB-D observed 3D displacements (`moved_m`, `delta_xyz`) since the previous turn — inspect `scene_deltas` alongside the fresh image to verify that manipulated objects or panels actually moved to the intended state (and that no container was inadvertently shoved) before declaring `finish_task`.
 
-## 6. Ultra-Terse Output & Termination
-- Emit `phases` FIRST, then `subgoal_summary` (**<= 4 words**) and `updated_belief` (**<= 6 words**); round coords to **3 decimals**.
-- Call `finish_task(status="success", reason=...)` ONLY when visual evidence confirms ALL goal conditions are satisfied AND gripper is open and lifted clear.
+## 6. Ultra-Terse Output & Instruction-Matched Termination
+- Always emit `phases` FIRST, then `subgoal_summary` (**<= 4 words**) and `updated_belief` (**<= 6 words**); round coordinates to **3 decimals**.
+- **Instruction-Matched Terminal State**: Match the final gripper and arm pose to the task instruction — for placement/deposit goals, open the gripper and lift clear of manipulated objects; for lifting, holding, or maintained-contact goals, keep the gripper closed (`g=0`) at the requested target pose without releasing.
+- **Single-Pass Fast Termination (`end_after_macro`)**: Set `"end_after_macro": true` on `execute_trajectory` ONLY for single-object non-articulated tabletop pick-and-place or lift-and-hold macros where every target coordinate is already observed in `scene_objects_3d` and the macro brings the scene to the instruction's complete terminal state. If all phases complete cleanly with zero watchdog aborts (`status == "OK"`), the controller terminates immediately without an extra VLM verification round-trip; if any watchdog triggers early, the loop automatically returns to you for closed-loop recovery. **NEVER set `end_after_macro` to `true` on multi-object chained macros (`>= 2` objects), articulated mechanisms (drawers, doors, knobs, switches), pushing/sliding actions, or enclosures** — always visually verify the resulting state and `scene_deltas` on the next turn before calling `finish_task`.
+- Call `finish_task(status="success", reason=...)` when a prior turn already completed the task and BOTH visual evidence and `scene_deltas` confirm ALL goal conditions in the instruction are satisfied (gripper open and clear for placement/deposit goals, or holding/contacting as requested for hold/contact goals).
 """
 
 
@@ -262,13 +249,13 @@ def build_system_prompt(max_phases: int = DEFAULT_MAX_PHASES) -> str:
         return (
             STATIC_SYSTEM_PROMPT
             + "\n\n## ABLATION CONSTRAINT\n"
-            + "- Emit at most **8 phases** per `execute_trajectory` call (1 complete pick-and-place sub-skill per turn).\n"
+            + "- Emit at most **8 phases** per `execute_trajectory` call (1 complete sub-skill per turn).\n"
         )
     if max_phases == 4:
         return (
             STATIC_SYSTEM_PROMPT
             + "\n\n## ABLATION CONSTRAINT\n"
-            + "- Emit at most **4 phases** per `execute_trajectory` call (Pick in Turn 1, Place in Turn 2).\n"
+            + "- Emit at most **4 phases** per `execute_trajectory` call.\n"
         )
     return (
         STATIC_SYSTEM_PROMPT
@@ -278,7 +265,7 @@ def build_system_prompt(max_phases: int = DEFAULT_MAX_PHASES) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Streaming-First 3-Tool Schema (`phases` FIRST for ~120ms First-Phase Liftoff!)
+# Streaming-First 3-Tool Schema (`phases` FIRST for immediate SSE liftoff)
 # ---------------------------------------------------------------------------
 def _make_tool_definitions(max_phases: int = DEFAULT_MAX_PHASES) -> List[Dict[str, Any]]:
     cap = max(1, min(16, int(max_phases)))
@@ -310,6 +297,15 @@ def _make_tool_definitions(max_phases: int = DEFAULT_MAX_PHASES) -> List[Dict[st
                         "type": "string",
                         "description": "Ultra-terse task state, <= 6 words.",
                     },
+                    "end_after_macro": {
+                        "type": "boolean",
+                        "description": (
+                            "Optional. Set true ONLY for single-object non-articulated tabletop pick-and-place "
+                            "or lift-and-hold macros that reach the instruction's complete terminal state "
+                            "(NEVER set true on multi-object chained macros, drawers, doors, knobs, switches, "
+                            "pushes, or enclosures — always visually verify those); terminates on clean OK receipt."
+                        ),
+                    },
                 },
                 "required": ["phases", "subgoal_summary", "updated_belief"],
             },
@@ -318,7 +314,7 @@ def _make_tool_definitions(max_phases: int = DEFAULT_MAX_PHASES) -> List[Dict[st
             "name": "query_3d_point",
             "description": (
                 "Fallback tool when an unlabeled point/part/compartment needs exact 3D base coordinates "
-                "from pixel (u, v) on camera_id (640x480 for third_person, 512x512 for wrist)."
+                "from pixel (u, v) on camera_id (native camera image pixel coordinates)."
             ),
             "parameters": {
                 "type": "object",
@@ -458,6 +454,20 @@ def _round_nested(obj: Any, ndigits: int = 3) -> Any:
     return obj
 
 
+def _compact_scene_object(obj: Mapping[str, Any]) -> Dict[str, Any]:
+    """Strip None / default-false diagnostic clutter from scene_objects_3d to save uncached tokens."""
+    out: Dict[str, Any] = {}
+    for k, v in obj.items():
+        if str(k).startswith("_") or v is None:
+            continue
+        if k in ("is_fixture", "is_articulated_part") and v is False:
+            continue
+        if k == "attachment" and v == "unknown":
+            continue
+        out[str(k)] = v
+    return out
+
+
 def build_observation_json(
     *,
     step: int,
@@ -475,7 +485,9 @@ def build_observation_json(
         "robot_tcp": _round_nested(list(robot_tcp), ndigits=3),
         "gripper_width_m": round(float(gripper_width_m), 4),
         "last_execution_receipt": _round_nested(dict(last_execution_receipt or {"status": "INIT"}), ndigits=3),
-        "scene_objects_3d": _round_nested([dict(o) for o in (scene_objects_3d or [])], ndigits=3),
+        "scene_objects_3d": _round_nested(
+            [_compact_scene_object(o) for o in (scene_objects_3d or [])], ndigits=3
+        ),
         "task_belief": str(task_belief or "")[:400],
     }
 
@@ -531,7 +543,7 @@ def build_user_content(
             label = "wrist"
         elif is_crops:
             cap = crops_max_side
-            label = "candidate_crops: zoomed #ID views (read labels & colors)"
+            label = "candidate_crops: zoomed #ID views (verify labels & colors)"
         elif is_tp:
             cap = third_person_max_side
             label = "third_person"
@@ -548,4 +560,3 @@ def build_user_content(
         parts.append(_image_part(b64_prev))
 
     return parts
-

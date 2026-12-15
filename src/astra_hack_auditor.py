@@ -160,7 +160,8 @@ architecture:
 
 ### Output Format (STRICT JSON ONLY)
 Return ONLY a single valid JSON object (no markdown fences, no commentary outside
-JSON) matching this exact schema:
+JSON; escape all internal quotes cleanly and keep each field crisp, 1-3 sentences)
+matching this exact schema:
 {
   "verdict": "PASS" | "FAIL",
   "summary": "<concise 3-6 sentence adversarial review summary>",
@@ -386,6 +387,7 @@ def call_astra_audit(
         "store": False,
         "reasoning": {"effort": reasoning_effort},
         "max_output_tokens": int(max_output_tokens),
+        "text": {"format": {"type": "json_object"}},
         "stream": bool(stream),
         "input": [
             {"role": "developer", "content": ADVERSARIAL_SYSTEM_PROMPT},
@@ -417,6 +419,9 @@ def call_astra_audit(
                     code = resp.status_code
                     snippet = _redact_secrets(resp.text[:400], secrets_to_redact)
                     resp.close()
+                    if code == 400 and "text" in payload and "format" in snippet.lower():
+                        payload.pop("text", None)
+                        continue
                     if code in (429, 502, 503, 504) and attempt + 1 < max_retries:
                         time.sleep(min(8.0, 1.5 * (2**attempt)))
                         continue
@@ -896,7 +901,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"incomplete_details={resp_data.get('incomplete_details')})"
         )
 
-    parsed = _parse_json_strict_or_fenced(raw_text)
+    try:
+        parsed = _parse_json_strict_or_fenced(raw_text)
+    except Exception as parse_exc:
+        raw_dump = args.output_json.with_suffix(".raw.txt")
+        raw_dump.parent.mkdir(parents=True, exist_ok=True)
+        raw_dump.write_text(raw_text, encoding="utf-8")
+        print(
+            f"[astra-auditor] JSON parse failed ({parse_exc}); saved raw output to {raw_dump}. Retrying once...",
+            flush=True,
+        )
+        resp_data, wall_ms2, ttft_ms2 = call_astra_audit(
+            audit_bundle=audit_bundle,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            proxies=proxies,
+            reasoning_effort=args.reasoning_effort,
+            max_output_tokens=args.max_output_tokens,
+            timeout_s=args.timeout_s,
+            stream=not args.no_stream,
+        )
+        wall_ms += wall_ms2
+        ttft_ms = ttft_ms2
+        raw_text = _extract_output_text(resp_data)
+        parsed = _parse_json_strict_or_fenced(raw_text)
     report = build_structured_report(
         parsed=parsed,
         response_data=resp_data,

@@ -40,6 +40,7 @@ from vlm_client import (  # noqa: E402
     StreamedPhaseEvent,
     VLMPlan,
     _IncrementalPhasesParser,
+    _normalize_reasoning_effort,
     _validate_and_normalize_tool_call,
     select_reasoning_effort,
 )
@@ -57,18 +58,23 @@ def make_jpeg_bytes(w: int, h: int, bg: tuple[int, int, int]) -> bytes:
 
 
 def test_unit_all() -> None:
-    # 1. Dual-tier routing
+    # 1. Dual-tier routing + effective effort normalization
     assert select_reasoning_effort(0, 0, {"status": "INIT"}) == "low"
     assert select_reasoning_effort(1, 0, {"status": "OK"}) == "low"
     assert select_reasoning_effort(2, 1, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "low"
     assert select_reasoning_effort(3, 2, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "high"
     assert select_reasoning_effort(1, 0, {"status": "EARLY_STOP_COLLISION"}) == "high"
+    assert _normalize_reasoning_effort("none") == "low"
+    assert _normalize_reasoning_effort("minimal") == "low"
+    assert _normalize_reasoning_effort("medium") == "medium"
+    assert _normalize_reasoning_effort("high") == "high"
 
-    # 2. Streaming-first parameter ordering ("phases" MUST be first!)
+    # 2. Streaming-first parameter ordering ("phases" MUST be first, optional end_after_macro present!)
     for cap in (1, 4, 8, 16):
         tools = build_tools(cap)
         props = list(tools[0]["function"]["parameters"]["properties"].keys())
         assert props[0] == "phases", f"phases must be first for SSE liftoff, got {props}"
+        assert "end_after_macro" in props, f"end_after_macro missing from schema: {props}"
         assert tools[0]["function"]["parameters"]["properties"]["phases"]["maxItems"] == cap
         assert len(build_system_prompt(cap)) > 2000
     assert [t["name"] for t in to_responses_tools(STATIC_TOOLS)] == [
@@ -102,48 +108,110 @@ def test_unit_all() -> None:
             ],
             "subgoal_summary": "Move bowl",
             "updated_belief": "Done",
+            "end_after_macro": True,
         },
     )
     assert ok, err
     assert [p["name"] for p in args["phases"]] == ["approach", "grasp", "align", "lift", "release"]
     assert args["phases"][0]["speed"] == "fast" and args["phases"][1]["expect_holding"] is True
     assert args["phases"][2]["tcp_pose"] == [0.555, 0.1, 0.12, 1.571, 0.0, 1.571]
+    assert args["end_after_macro"] is True
 
-    # 5. Adversarial 1-character-at-a-time streaming parser test
-    stream_json = json.dumps(
+    # 4b. Strict Cat-C validation: reject malformed tool calls (NO silent coercion!)
+    _, _, ok_bad_phase, err_bp = _validate_and_normalize_tool_call(
+        "execute_trajectory",
+        {"phases": ["teleport,0.5,0.0,0.1,0,1,f"], "subgoal_summary": "x", "updated_belief": "y"},
+    )
+    assert not ok_bad_phase and err_bp == "bad_phase"
+    _, _, ok_bad_flag, _ = _validate_and_normalize_tool_call(
+        "execute_trajectory",
+        {"phases": ["a,0.5,0.0,0.1,0,1,turbo"], "subgoal_summary": "x", "updated_belief": "y"},
+    )
+    assert not ok_bad_flag
+    _, _, ok_bad_grip, _ = _validate_and_normalize_tool_call(
+        "execute_trajectory",
+        {"phases": ["a,0.5,0.0,0.1,0,1.8,f"], "subgoal_summary": "x", "updated_belief": "y"},
+    )
+    assert not ok_bad_grip
+    _, _, ok_bad_nan, _ = _validate_and_normalize_tool_call(
+        "execute_trajectory",
+        {"phases": ["a,nan,0.0,0.1,0,1,f"], "subgoal_summary": "x", "updated_belief": "y"},
+    )
+    assert not ok_bad_nan
+    _, _, ok_bad_end, err_be = _validate_and_normalize_tool_call(
+        "execute_trajectory",
+        {"phases": ["a,0.5,0.0,0.1,0,1,f"], "subgoal_summary": "x", "updated_belief": "y", "end_after_macro": "yes"},
+    )
+    assert not ok_bad_end and err_be == "bad_end_after_macro"
+    _, _, ok_bad_cam, err_bc = _validate_and_normalize_tool_call(
+        "query_3d_point", {"camera_id": "overhead", "u": 100, "v": 100}
+    )
+    assert not ok_bad_cam and err_bc == "bad_camera_id"
+    _, _, ok_bad_fin, err_bf = _validate_and_normalize_tool_call(
+        "finish_task", {"status": "done", "reason": "ok"}
+    )
+    assert not ok_bad_fin and err_bf == "bad_finish_status"
+
+    # 5. Adversarial 1-character-at-a-time streaming parser test:
+    # (a) Fault immediately on first invalid phase (NEVER skip or renumber later phases!)
+    stream_bad = json.dumps(
         {
             "phases": [
                 "a,0.54,-0.008,0.18,0,1,f",
+                "teleport,0.54,-0.008,0.18,0,1,f",
                 "d,0.54,-0.008,0.03,0,1,p",
                 "g,0.54,-0.008,0.03,0,0,p,h",
             ],
             "subgoal_summary": "Pick bowl",
             "updated_belief": "Start",
+            "end_after_macro": True,
         }
     )
-    parser = _IncrementalPhasesParser(max_phases=16)
-    streamed = []
-    for ch in stream_json:
-        streamed.extend(parser.feed(ch))
-    assert len(streamed) == 3
-    assert [p["name"] for p in streamed] == ["approach", "descend", "grasp"]
+    parser_bad = _IncrementalPhasesParser(max_phases=16)
+    streamed_bad = []
+    for ch in stream_bad:
+        streamed_bad.extend(parser_bad.feed(ch))
+    assert parser_bad.faulted is True
+    assert parser_bad.invalid_count == 1
+    assert [p["name"] for p in streamed_bad] == ["approach"], f"must stop on fault, got {streamed_bad}"
 
-    # 6. Selective geometric candidate_crops clutter gate
+    # (b) Strictly bind to top-level "phases" array (ignore embedded string/nested "phases")
+    stream_nested = json.dumps(
+        {
+            "subgoal_summary": 'ignore "phases": ["a,0,0,0,0,1,f"]',
+            "meta": {"phases": ["m,0,0,0,0,1,f"]},
+            "phases": [
+                "d,0.54,-0.008,0.03,0,1,p",
+                "g,0.54,-0.008,0.03,0,0,p,h",
+            ],
+            "updated_belief": "Start",
+        }
+    )
+    parser_ok = _IncrementalPhasesParser(max_phases=16)
+    streamed_ok = []
+    for ch in stream_nested:
+        streamed_ok.extend(parser_ok.feed(ch))
+    assert parser_ok.faulted is False
+    assert [p["name"] for p in streamed_ok] == ["descend", "grasp"]
+
+    # 6. Selective geometric candidate_crops disambiguation gate
     cl = AstraVLMClient(api_key="dummy-unit-test-token")
     try:
-        clean_2same = [
-            {"id": 1, "label": "bowl", "color": "black", "is_fixture": False},
-            {"id": 2, "label": "bowl", "color": "black", "is_fixture": False},
-            {"id": 3, "label": "plate", "color": "white", "is_fixture": True},
+        single_specific = [
+            {"id": 1, "label": "black_bowl", "color": "black", "is_fixture": False},
         ]
-        cluttered_3 = [
-            {"id": 1, "label": "can", "color": "red", "is_fixture": False},
-            {"id": 2, "label": "bottle", "color": "brown", "is_fixture": False},
-            {"id": 3, "label": "box", "color": "yellow", "is_fixture": False},
+        single_generic = [
+            {"id": 1, "label": "package", "color": "red", "is_fixture": False},
         ]
-        assert cl._should_include_crops(0, {"status": "INIT"}, 0.079, clean_2same) is False
-        assert cl._should_include_crops(0, {"status": "INIT"}, 0.079, cluttered_3) is True
-        assert cl._should_include_crops(10, {"status": "EARLY_STOP_EMPTY_GRASP"}, 0.002, clean_2same) is True
+        multi_same = [
+            {"id": 1, "label": "white_mug", "color": "white", "is_fixture": False},
+            {"id": 2, "label": "white_mug", "color": "white", "is_fixture": False},
+        ]
+        assert cl._should_include_crops(0, {"status": "INIT"}, 0.079, single_specific) is False
+        assert cl._should_include_crops(0, {"status": "INIT"}, 0.079, single_generic) is True
+        assert cl._should_include_crops(0, {"status": "INIT"}, 0.079, multi_same) is True
+        assert cl._should_include_crops(10, {"status": "EARLY_STOP_EMPTY_GRASP"}, 0.002, single_specific) is True
+        assert cl._should_include_crops(10, {"status": "QUERY_OK"}, 0.079, single_specific) is True
     finally:
         cl.close()
 
@@ -192,6 +260,7 @@ async def test_live_streaming_liftoff() -> None:
                     "turn": "t1_stream_8ph",
                     "ok": p1.parse_ok,
                     "tool": p1.tool,
+                    "end_after_macro": p1.args.get("end_after_macro"),
                     "streamed_n": len(evs1),
                     "ttft_ms": p1.ttft_ms,
                     "first_phase_ms": p1.first_phase_ms,
@@ -205,6 +274,10 @@ async def test_live_streaming_liftoff() -> None:
             flush=True,
         )
         assert p1.parse_ok and len(evs1) >= 6 and p1.first_phase_ms > 0 and overlap1 > 300.0
+        assert (
+            0.0 < h1.req_start_monotonic <= h1.ttft_monotonic <= h1.first_phase_monotonic <= h1.decode_done_monotonic
+        ), "Producer-side monotonic timestamps must be strictly ordered!"
+        assert p1.decode_done_monotonic == h1.decode_done_monotonic and evs1[0].arrival_monotonic > 0.0
 
         # Turn 2: Live SSE First-Phase Liftoff (16-phase 2-object macro, warm cache!)
         h2 = client.stream_phases(
@@ -233,6 +306,7 @@ async def test_live_streaming_liftoff() -> None:
                     "turn": "t2_stream_16ph_warm",
                     "ok": p2.parse_ok,
                     "tool": p2.tool,
+                    "end_after_macro": p2.args.get("end_after_macro"),
                     "streamed_n": len(evs2),
                     "ttft_ms": p2.ttft_ms,
                     "first_phase_ms": p2.first_phase_ms,
@@ -285,4 +359,3 @@ async def test_live_streaming_liftoff() -> None:
 if __name__ == "__main__":
     test_unit_all()
     asyncio.run(test_live_streaming_liftoff())
-

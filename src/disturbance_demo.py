@@ -85,7 +85,9 @@ def _make_perception(
     kwargs: Dict[str, Any] = {}
     try:
         sig = inspect.signature(perc_cls.__init__)
-        if vision_url and "vision_url" in sig.parameters:
+        if vision_url and "vision_server_url" in sig.parameters:
+            kwargs["vision_server_url"] = vision_url
+        elif vision_url and "vision_url" in sig.parameters:
             kwargs["vision_url"] = vision_url
         elif vision_url and "server_url" in sig.parameters:
             kwargs["server_url"] = vision_url
@@ -235,6 +237,9 @@ async def run_clean_demo(
         init_idx=init_idx,
         allow_sim_oracle=(perception_mode == "oracle"),
     )
+    from eval_disturbance import EvaluatorDisturbanceHandle
+
+    disturb_handle = EvaluatorDisturbanceHandle(env)
     vlm_client = AstraVLMClient()
     try:
         env.reset()
@@ -269,6 +274,9 @@ async def run_clean_demo(
             select_effort_fn=select_reasoning_effort,
             hud=hud,
         )
+        # External evaluator check strictly AFTER policy stops (0% sim oracle during control!)
+        res.env_success = bool(env.check_success())
+        res.strict_finish_success = bool(res.env_success and res.finish_status == "success")
     finally:
         if hasattr(vlm_client, "close"):
             vlm_client.close()
@@ -327,6 +335,9 @@ async def run_disturbance_recovery_demo(
         init_idx=init_idx,
         allow_sim_oracle=(perception_mode == "oracle"),
     )
+    from eval_disturbance import EvaluatorDisturbanceHandle
+
+    disturb_handle = EvaluatorDisturbanceHandle(env)
     vlm_client = AstraVLMClient()
     disturbance_log: Dict[str, Any] = {
         "injected": False,
@@ -380,8 +391,8 @@ async def run_disturbance_recovery_demo(
                 obj_center, scene_pre, obj_id, requested_delta=delta_xyz, magnitude_m=nudge_m
             )
 
-            # Inject real physical disturbance in MuJoCo (simulating external human perturbation)!
-            inj_res = env.inject_disturbance(obj_name, chosen_delta)
+            # Inject physical perturbation via standalone evaluator-only handle (never on policy adapter!)
+            inj_res = disturb_handle.inject_disturbance(obj_name, chosen_delta)
             inject_wall_s = time.perf_counter() - demo_t0
 
             obs_post = env.get_observation(render_depth=True)
@@ -448,6 +459,9 @@ async def run_disturbance_recovery_demo(
             hud=hud,
             step_hook=disturbance_hook,
         )
+        # External evaluator check strictly AFTER policy stops (0% sim oracle during control!)
+        res.env_success = bool(env.check_success())
+        res.strict_finish_success = bool(res.env_success and res.finish_status == "success")
     finally:
         if hasattr(vlm_client, "close"):
             vlm_client.close()
