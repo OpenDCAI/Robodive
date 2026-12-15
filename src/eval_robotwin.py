@@ -213,10 +213,11 @@ _PROXY_ALLOWED_ATTRS = frozenset(
         "agentview_w",
         "check_ik_reachable",
         "control_dt",
+        "control_freq",
         "coordinate_frame",
         "empty_grasp_width",
-        "frame_origin",
-        "frame_rot",
+        "fast_ctrl",
+        "frame_id",
         "gateway_preview",
         "get_gripper_width",
         "get_observation",
@@ -237,6 +238,7 @@ _PROXY_ALLOWED_ATTRS = frozenset(
         "support_plane_uncertainty_m",
         "support_plane_valid",
         "support_plane_xy_extent_m",
+        "task_instruction",
         "tcp_pose",
         "workspace_x_bounds",
         "workspace_y_bounds",
@@ -273,12 +275,16 @@ class _MainThreadEnvProxy:
                 raise PermissionError(
                     f"Access to {name!r} through policy env proxy is FORBIDDEN (allow_sim_oracle=False)."
                 )
-            attr = _call_on_main(getattr, env, name)
-            if callable(attr):
+            is_callable = _call_on_main(lambda n: callable(getattr(env, n)), name)
+            if is_callable:
+                # Return a plain function without binding `env` or any bound method (zero `.__self__` leak!)
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                    return _call_on_main(attr, *args, **kwargs)
+                    return _call_on_main(lambda n, a, kw: getattr(env, n)(*a, **kw), name, args, kwargs)
                 return _wrapped
-            return attr
+            val = _call_on_main(getattr, env, name)
+            if isinstance(val, np.ndarray):
+                return val.copy()
+            return val
 
         object.__setattr__(self, "_resolve", _resolve)
 
@@ -445,6 +451,32 @@ def run_single_episode(
         except Exception:
             pass
 
+    turns_list = getattr(ep_res, "turns", None)
+    n_turns = (
+        int(getattr(ep_res, "total_turns", 0))
+        if hasattr(ep_res, "total_turns")
+        else (len(turns_list) if isinstance(turns_list, list) else int(turns_list or 0))
+    )
+    wd_empty = int(getattr(ep_res, "watchdog_empty_grasp_count", 0))
+    wd_coll = int(getattr(ep_res, "watchdog_collision_count", 0))
+    turn_summaries: List[Dict[str, Any]] = []
+    if isinstance(turns_list, list):
+        for tr in turns_list:
+            if isinstance(tr, dict):
+                turn_summaries.append(tr)
+            else:
+                turn_summaries.append(
+                    {
+                        "turn": int(getattr(tr, "turn_idx", getattr(tr, "turn", len(turn_summaries)))),
+                        "tool": str(getattr(tr, "tool_name", getattr(tr, "action_type", ""))),
+                        "status": str(getattr(tr, "receipt_status", getattr(tr, "status", ""))),
+                        "phases": int(getattr(tr, "num_phases", getattr(tr, "phases_planned", 0))),
+                        "steps": int(getattr(tr, "sim_steps", 0)),
+                        "vlm_ms": round(float(getattr(tr, "vlm_wall_ms", 0.0)), 1),
+                        "perc_ms": round(float(getattr(tr, "perception_ms", 0.0)), 1),
+                    }
+                )
+
     rec: Dict[str, Any] = {
         "benchmark": "robotwin2",
         "task_config": task_config,
@@ -456,29 +488,31 @@ def run_single_episode(
         "allow_sim_oracle": False,
         "env_success": env_success,
         "score": float(outcome.get("score", 100.0 if env_success else 0.0)),
-        "policy_finished": bool(getattr(ep_res, "finished", getattr(ep_res, "success", False))),
-        "finish_reason": str(
-            getattr(ep_res, "termination_reason", getattr(ep_res, "finish_reason", ""))
-        ),
-        "wall_time_s": round(policy_wall_s, 3),
+        "agent_declared_success": bool(getattr(ep_res, "agent_declared_success", False)),
+        "finish_status": str(getattr(ep_res, "finish_status", "")),
+        "finish_reason": str(getattr(ep_res, "finish_reason", "")),
+        "wall_time_s": round(float(getattr(ep_res, "policy_wall_s", policy_wall_s)), 3),
+        "raw_wall_time_s": round(policy_wall_s, 3),
         "reset_wall_s": round(reset_wall_s, 3),
-        "turns": int(getattr(ep_res, "turns", 0)),
-        "vlm_calls": int(getattr(ep_res, "vlm_calls", getattr(ep_res, "turns", 0))),
-        "total_sim_steps": int(getattr(env, "_sim_steps_total", 0)),
+        "turns": n_turns,
+        "total_sim_steps": int(getattr(ep_res, "total_sim_steps", getattr(env, "_sim_steps_total", 0))),
         "take_action_cnt": int(outcome.get("take_action_cnt", 0)),
         "step_lim": int(outcome.get("step_lim", 400)),
         "preview_rejections": int(getattr(ep_res, "preview_rejections", 0)),
-        "watchdog_triggers": int(getattr(ep_res, "watchdog_triggers", 0)),
-        "vlm_wall_s": round(float(getattr(ep_res, "vlm_wall_s", 0.0)), 3),
-        "exec_wall_s": round(float(getattr(ep_res, "exec_wall_s", 0.0)), 3),
-        "perception_wall_s": round(float(getattr(ep_res, "perception_wall_s", 0.0)), 3),
-        "prompt_cache_hit_rate": round(
-            float(getattr(ep_res, "prompt_cache_hit_rate", getattr(ep_res, "cache_hit_rate", 0.0))), 4
-        ),
+        "watchdog_empty_grasp": wd_empty,
+        "watchdog_collision": wd_coll,
+        "watchdog_triggers": wd_empty + wd_coll,
+        "avg_vlm_wall_ms": round(float(getattr(ep_res, "avg_vlm_wall_ms", 0.0)), 1),
+        "avg_vlm_ttft_ms": round(float(getattr(ep_res, "avg_vlm_ttft_ms", 0.0)), 1),
+        "avg_ttfa_ms": round(float(getattr(ep_res, "avg_ttfa_ms", 0.0)), 1),
+        "avg_perception_ms": round(float(getattr(ep_res, "avg_perception_ms", 0.0)), 1),
+        "sim_motion_s": round(float(getattr(ep_res, "sim_motion_s", 0.0)), 3),
+        "prompt_cache_hit_rate": round(float(getattr(ep_res, "prompt_cache_hit_ratio", 0.0)), 4),
         "support_plane_valid": bool(env.support_plane_valid),
         "support_plane_confidence": float(env.support_plane_confidence),
         "support_plane_residual_std": float(env.support_plane_residual_std),
-        "hud_video": str(hud_video_path) if hud_video_path else None,
+        "turn_summaries": turn_summaries,
+        "hud_video": hud_video_path.name if hud_video_path else None,
         "utc_finished": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     return rec
@@ -526,9 +560,9 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         "avg_wall_s": round(_mean(walls), 3),
         "avg_success_wall_s": round(_mean(succ_walls), 3),
         "avg_turns": round(_mean([float(r.get("turns", 0)) for r in valid]), 2),
-        "avg_vlm_wall_s": round(_mean([float(r.get("vlm_wall_s", 0.0)) for r in valid]), 3),
-        "avg_exec_wall_s": round(_mean([float(r.get("exec_wall_s", 0.0)) for r in valid]), 3),
-        "avg_perception_wall_s": round(_mean([float(r.get("perception_wall_s", 0.0)) for r in valid]), 3),
+        "avg_vlm_wall_ms": round(_mean([float(r.get("avg_vlm_wall_ms", 0.0)) for r in valid]), 1),
+        "avg_perception_ms": round(_mean([float(r.get("avg_perception_ms", 0.0)) for r in valid]), 1),
+        "avg_sim_motion_s": round(_mean([float(r.get("sim_motion_s", 0.0)) for r in valid]), 3),
         "per_task": per_task,
         "utc_updated": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
@@ -542,7 +576,7 @@ def write_summary_and_report(out_dir: Path, records: List[Dict[str, Any]]) -> Di
         "# RoboTwin 2.0 Evaluation Report (Skydive-RUA · Zero Sim Oracle)",
         "",
         f"- **Completion Rate**: **{summary['successes']}/{summary['total_episodes']} ({summary['completion_rate_pct']:.2f}%)** (errors: {summary['error_episodes']})",
-        f"- **Avg Episode Wall Time**: **{summary['avg_wall_s']:.2f}s** (success avg: {summary['avg_success_wall_s']:.2f}s, VLM {summary['avg_vlm_wall_s']:.2f}s, exec {summary['avg_exec_wall_s']:.2f}s, perc {summary['avg_perception_wall_s']:.2f}s)",
+        f"- **Avg Episode Wall Time**: **{summary['avg_wall_s']:.2f}s** (success avg: {summary['avg_success_wall_s']:.2f}s, sim_motion {summary['avg_sim_motion_s']:.2f}s, avg VLM {summary['avg_vlm_wall_ms']:.0f}ms/turn, avg perc {summary['avg_perception_ms']:.0f}ms/turn)",
         f"- **Avg Turns**: {summary['avg_turns']:.2f}",
         "",
         "| Task | Success | CR (%) | Avg Wall (s) | Avg Turns |",
@@ -562,8 +596,10 @@ def write_summary_and_report(out_dir: Path, records: List[Dict[str, Any]]) -> Di
 def _run_worker_jobs(args: argparse.Namespace) -> int:
     from vlm_client import AstraVLMClient
 
-    jobs: List[Dict[str, Any]] = json.loads(Path(args.jobs_json).read_text(encoding="utf-8"))
-    out_dir = Path(args.output_dir)
+    # Resolve absolute paths BEFORE RoboTwinHarnessEnv calls os.chdir(ROBOTWIN_REPO_DIR)
+    jobs_path = Path(args.jobs_json).expanduser().resolve()
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    jobs: List[Dict[str, Any]] = json.loads(jobs_path.read_text(encoding="utf-8"))
     vision_url = args.vision_server_url or f"http://127.0.0.1:{int(args.vision_base_port) + int(args.gpu_id)}"
     if not check_vision_url(vision_url, timeout_s=5.0):
         raise RuntimeError(f"SAM 3 vision server unreachable at {vision_url}/health")
@@ -672,7 +708,7 @@ def _load_saved_records(out_dir: Path) -> List[Dict[str, Any]]:
 
 
 def run_coordinator(args: argparse.Namespace) -> int:
-    out_dir = Path(args.output_dir)
+    out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.recompute_report:

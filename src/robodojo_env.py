@@ -25,9 +25,14 @@ Real-Robot Deployable Design (`allow_sim_oracle: bool = False` strictly enforced
     universal parallel-jaw convention: nominal top-down `[pi, 0, 0]` has `+Z_tcp` pointing down
     (`[0, 0, -1]`) and `+Y_tcp` along finger opening (`±Y`), mapped via exact URDF orthogonal
     transform `R_link6 = R_tcp @ Ry(+pi/2)` (`+X_link6 = +Z_tcp` approach, `+Y_link6 = +Y_tcp` jaw).
-  - Pure kinematic dual-arm selection routes targets to the kinematically best reachable arm when
-    both arms are free/open, preserves strict grasp-ownership continuity while holding an object,
-    and smoothly parks the idle arm toward its home pose.
+- Honest Real-Robot Safety Boundary:
+  - `RoboDojoHarnessEnv` enforces (i) calibrated live RGB-D tabletop support-plane floor clearance
+    (`z >= live_support_z + unc + clearance`, fitted from depth with robot-FK self-masking,
+    atomically revoked and revalidated on live depth frames, failing closed when uncalibrated),
+    (ii) calibrated URDF symmetric reach envelope + joint-limited IK, and (iii) proprioceptive
+    contact-force / joint-tracking safety stops (`force_exceeded=True`). Upstream 3D grasp and
+    obstacle-free approach geometry is planned by `VisualRGBDPerception` + VLM (not by ad-hoc
+    single-viewpoint ray-penetration heuristics inside the controller).
 """
 
 from __future__ import annotations
@@ -52,7 +57,7 @@ from scipy.spatial.transform import Rotation as R
 COORDINATE_FRAME_NAME = "robot_base"
 DEFAULT_TOP_DOWN_RPY = (math.pi, 0.0, 0.0)
 Z_TABLE_SAFE = 0.015
-EMPTY_GRASP_WIDTH = 0.0030
+EMPTY_GRASP_WIDTH = 0.0012  # Verified ARX X5 encoder calibration: air-close=0.0000m, thin rims=0.0021-0.0030m
 DEFAULT_X5_GRIPPER_BIAS_M = 0.145
 DEFAULT_X5_GRIPPER_SCALE = (-0.01, 0.044)
 DEFAULT_X5_MAX_GRIPPER_WIDTH_M = 0.088
@@ -340,9 +345,11 @@ class X5Kinematics:
         seeds: List[np.ndarray] = []
         if seed_qpos is not None:
             seeds.append(np.asarray(seed_qpos, dtype=np.float64).reshape(-1)[:6].copy())
-        # Default neutral elbow-up seed for ARX X5 reaching forward/down
-        seeds.append(np.array([0.0, 0.9, 1.1, 0.5, 0.0, 0.0], dtype=np.float64))
-        seeds.append(np.array([0.0, 1.2, 1.4, -0.3, 0.0, 0.0], dtype=np.float64))
+        # Geometric base-azimuth seeds from target XY in base_link frame (zero heuristics)
+        q0_az = float(np.clip(math.atan2(float(tgt_p[1]), float(tgt_p[0])), self.qmin[0], self.qmax[0]))
+        seeds.append(np.array([q0_az, 0.9, 1.1, 0.5, 0.0, 0.0], dtype=np.float64))
+        seeds.append(np.array([q0_az, 1.2, 1.4, -0.3, 0.0, 0.0], dtype=np.float64))
+        seeds.append(np.array([q0_az, 0.6, 0.8, 0.8, 0.0, 0.0], dtype=np.float64))
 
         best_ok = False
         best_err = 999.0
@@ -799,6 +806,7 @@ class _LiveRoboDojoBackend:
         self.control_dt = self.dt * float(self.collect_interval)
         self.step_lim = int(getattr(self.task_env, "step_lim", 800))
         self._static_camera_calib: Dict[str, Dict[str, Any]] = {}
+        self._owned_target_robots: List[Any] = []
 
     @property
     def available_layout_ids(self) -> List[int]:
@@ -902,9 +910,11 @@ class _LiveRoboDojoBackend:
         """
         rm = self.task_env.robot_manager
         arms: List[Dict[str, Any]] = []
+        owned_targets: List[Any] = []
         for robot in rm.robot_list:
             if getattr(robot, "type", "target") != "target":
                 continue
+            owned_targets.append(robot)
             raw_root_pos = getattr(robot, "default_root_pos", None)
             raw_root_rot = getattr(robot, "default_root_rot", None)
             if raw_root_pos is None or raw_root_rot is None:
@@ -953,6 +963,7 @@ class _LiveRoboDojoBackend:
                     "init_gripper": init_grip.copy(),
                 }
             )
+        self._owned_target_robots = owned_targets
         return arms
 
     def get_arm_state(self, robot: Any) -> Dict[str, Any]:
@@ -988,16 +999,23 @@ class _LiveRoboDojoBackend:
         interpolation_steps: Optional[int] = None,
         tick_reward_tracker: bool = False,
     ) -> None:
-        """Interpolate joint + gripper targets over one control interval and advance physics."""
+        """Interpolate joint + gripper targets strictly for owned `target` robots and advance physics.
+
+        Never reads encoders of or issues commands to non-target robots in the scene.
+        """
         from env.robot_manager.control_manager import MetaControl
 
         rm = self.task_env.robot_manager
+        target_robots = list(self._owned_target_robots)
+        if not target_robots:
+            target_robots = [r for r in rm.robot_list if getattr(r, "type", "target") == "target"]
+            self._owned_target_robots = list(target_robots)
         n_steps = max(1, int(self.collect_interval if interpolation_steps is None else interpolation_steps))
         interp_n = max(1, int(n_steps * 0.8))
 
         cur_arms: Dict[str, np.ndarray] = {}
         cur_grips: Dict[str, np.ndarray] = {}
-        for robot in rm.robot_list:
+        for robot in target_robots:
             aname = str(robot.arm_name)
             cur_arms[aname] = np.asarray(rm.get_joint(robot, env_idx_list=[0])[0], dtype=np.float64)
             cur_grips[aname] = np.asarray(rm.get_end_effector_real_val(robot, env_idx_list=[0])[0], dtype=np.float64)
@@ -1005,7 +1023,7 @@ class _LiveRoboDojoBackend:
         for step_i in range(n_steps):
             alpha = 1.0 if step_i >= interp_n else float(step_i + 1) / float(interp_n)
             ctrl_dict: Dict[str, Any] = {}
-            for robot in rm.robot_list:
+            for robot in target_robots:
                 aname = str(robot.arm_name)
                 gname = str(robot.gripper_name)
                 if aname in arm_targets:
@@ -1165,7 +1183,7 @@ class RoboDojoHarnessEnv:
         self.robodojo_repo = robodojo_repo
         self.allow_sim_oracle: bool = False
         self._enable_reward_tracker: bool = bool(enable_reward_tracker)
-        self.z_table_safe: float = float(z_table_safe)
+        self._base_z_table_safe: float = float(z_table_safe)
         self.empty_grasp_width: float = float(empty_grasp_width)
         self.max_joint_step_rad: float = float(max(0.05, max_joint_step_rad))
         self.coordinate_frame: str = COORDINATE_FRAME_NAME
@@ -1219,6 +1237,17 @@ class RoboDojoHarnessEnv:
         self.support_plane_xy_extent_m: Tuple[float, float] = (0.0, 0.0)
         self.support_plane_xy_bounds: Tuple[Tuple[float, float], Tuple[float, float]] = ((0.0, 0.0), (0.0, 0.0))
         self.support_plane_normal: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+        self._support_patches: List[Dict[str, Any]] = []
+        self._primary_support_cells: frozenset[Tuple[int, int]] = frozenset()
+        self._primary_z_frame: float = 0.0
+        self._primary_unc_m: float = 0.0
+        self._last_depth_map: Optional[np.ndarray] = None
+        self._last_robot_fk_pts_w: Optional[np.ndarray] = None
+        self._support_plane_last_validated_step: int = -1
+        self._support_plane_last_validated_mono: float = -1.0
+        # Freshness budget depends strictly on physics/sensor control rate (never coupled to task step_lim)
+        self.max_depth_validation_age_steps: int = max(40, int(round(8.0 / max(self.control_dt, 1e-3))))
+        self.max_depth_validation_age_s: float = 60.0
         self.support_plane_valid: bool = False
         self._support_plane_valid: bool = False
 
@@ -1255,6 +1284,11 @@ class RoboDojoHarnessEnv:
         return self._active_arm
 
     @property
+    def z_table_safe(self) -> float:
+        """Exact live calibrated minimum safe tabletop height in `robot_base` frame."""
+        return float(self._primary_z_frame + self._primary_unc_m + self._base_z_table_safe)
+
+    @property
     def tcp_pose(self) -> List[float]:
         return self.get_tcp_pose()
 
@@ -1289,13 +1323,15 @@ class RoboDojoHarnessEnv:
         return "arm" if idx == 0 else f"arm_{idx}"
 
     # ------------------------------------------------------------------
-    # Pure RGB-D Horizontal Support-Plane Calibration (Zero Oracle)
+    # Pure RGB-D Multi-Patch Horizontal Support Calibration (Zero Oracle)
     # ------------------------------------------------------------------
     @staticmethod
-    def _largest_grid_connected_component(xy: np.ndarray, cell_size: float = 0.03) -> Tuple[np.ndarray, int]:
-        """Find the largest 8-connected component of 2D XY points on a `cell_size` grid."""
-        if xy.shape[0] == 0:
-            return np.zeros((0,), dtype=bool), 0
+    def _grid_connected_components(
+        xy: np.ndarray, cell_size: float = 0.03, min_cells: int = 4, min_pts: int = 16
+    ) -> List[Tuple[np.ndarray, frozenset[Tuple[int, int]]]]:
+        """Return ALL 8-connected 2D XY grid components meeting minimal tool-footprint support."""
+        if xy.shape[0] < min_pts:
+            return []
         ix = np.floor(xy[:, 0] / float(cell_size)).astype(np.int64)
         iy = np.floor(xy[:, 1] / float(cell_size)).astype(np.int64)
         cell_to_pts: Dict[Tuple[int, int], List[int]] = {}
@@ -1304,33 +1340,27 @@ class RoboDojoHarnessEnv:
             cell_to_pts.setdefault(cell, []).append(idx)
 
         visited: set[Tuple[int, int]] = set()
-        best_pts: List[int] = []
-        best_n_cells = 0
+        comps: List[Tuple[np.ndarray, frozenset[Tuple[int, int]]]] = []
         neighbors = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
         for start in cell_to_pts:
             if start in visited:
                 continue
             stack = [start]
             visited.add(start)
-            comp_cells = 0
+            comp_cells: List[Tuple[int, int]] = []
             comp_pts: List[int] = []
             while stack:
                 cx, cy = stack.pop()
-                comp_cells += 1
+                comp_cells.append((cx, cy))
                 comp_pts.extend(cell_to_pts[(cx, cy)])
                 for dx, dy in neighbors:
                     nb = (cx + dx, cy + dy)
                     if nb in cell_to_pts and nb not in visited:
                         visited.add(nb)
                         stack.append(nb)
-            if len(comp_pts) > len(best_pts):
-                best_pts = comp_pts
-                best_n_cells = comp_cells
-
-        mask = np.zeros(xy.shape[0], dtype=bool)
-        if best_pts:
-            mask[np.asarray(best_pts, dtype=np.int64)] = True
-        return mask, best_n_cells
+            if len(comp_cells) >= min_cells and len(comp_pts) >= min_pts:
+                comps.append((np.asarray(comp_pts, dtype=np.int64), frozenset(comp_cells)))
+        return comps
 
     def _estimate_support_plane_z_from_rgbd(
         self,
@@ -1340,17 +1370,28 @@ class RoboDojoHarnessEnv:
         T_w_c_av: np.ndarray,
         depth_up: Optional[np.ndarray],
         arm_mounts_w: Optional[List[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]]] = None,
-    ) -> Tuple[float, float, float, float, Tuple[float, float], Tuple[Tuple[float, float], Tuple[float, float]], Tuple[float, float, float], bool]:
-        """Estimate the primary connected horizontal support plane inside the arms' reachable footprint.
+    ) -> Tuple[
+        float,
+        float,
+        float,
+        float,
+        Tuple[float, float],
+        Tuple[Tuple[float, float], Tuple[float, float]],
+        Tuple[float, float, float],
+        List[Dict[str, Any]],
+        bool,
+    ]:
+        """Detect ALL valid connected horizontal support patches across the full URDF 3D reach volume.
 
-        Uses ONLY calibrated RGB-D depth + robot URDF mounts/FK keepouts:
-        1. Filters 3D depth points strictly to the union of per-arm calibrated URDF reach volumes,
-           masking per-mount base cylinders and initial FK robot link keepout spheres.
-        2. Clusters candidate horizontal height slices into 8-connected 2D XY components, fits a
-           local plane normal via PCA/SVD (`|n_z| >= 0.98`) with held-out residual verification.
-        3. Selects the highest valid connected horizontal worktop below shoulder height (preventing
-           a visible lower floor from outvoting a raised worktop), and fails closed if support is
-           missing, tilted, disconnected, or ambiguous.
+        Pure real-robot RGB-D geometry (zero arbitrary vertical cutoffs or table-size assumptions):
+        1. Filters 3D depth points strictly to the union of per-arm calibrated URDF 3D reach
+           spheres minus per-mount base cylinders and initial FK robot link keepout spheres.
+        2. Clusters candidate height slices across the FULL reachable Z range into 8-connected 2D
+           grid patches (minimal tool-footprint support), verifying local PCA normal (`|n_z|>=0.98`)
+           and held-out plane residual (`std<=6mm`, `unc<=4mm`).
+        3. Retains ALL valid patches for exact per-(x,y) local clearance enforcement (`local_safe_z`)
+           and selects the central reachable patch (purely by kinematic workspace proximity) as the
+           frame-origin height reference; fails closed if zero valid horizontal patches exist.
         """
         fail_ret = (
             float(base_pos_w[2]),
@@ -1360,6 +1401,7 @@ class RoboDojoHarnessEnv:
             (0.0, 0.0),
             ((0.0, 0.0), (0.0, 0.0)),
             (0.0, 0.0, 1.0),
+            [],
             False,
         )
         if depth_up is None:
@@ -1371,7 +1413,7 @@ class RoboDojoHarnessEnv:
         us = (np.arange(w_s, dtype=np.float64) * step)[None, :]
         vs = (np.arange(h_s, dtype=np.float64) * step)[:, None]
         valid = np.isfinite(ds) & (ds > 0.15) & (ds < 5.0)
-        if int(np.count_nonzero(valid)) < 40:
+        if int(np.count_nonzero(valid)) < 20:
             return fail_ret
 
         fx, fy = float(K_av[0, 0]), float(K_av[1, 1])
@@ -1383,26 +1425,25 @@ class RoboDojoHarnessEnv:
         pts_w = pts_c @ T_w_c_av[:3, :3].T + T_w_c_av[:3, 3][None, :]
         pts_b = (pts_w - base_pos_w[None, :]) @ base_rot_w
 
-        # Filter strictly to union of per-arm calibrated URDF reach envelopes minus per-arm robot keepouts
+        # Filter strictly to union of per-arm calibrated URDF 3D reach spheres minus robot keepouts
         if arm_mounts_w:
             in_reach = np.zeros(pts_w.shape[0], dtype=bool)
             keepout = np.zeros(pts_w.shape[0], dtype=bool)
-            sh_z_list: List[float] = []
+            reach_vals: List[float] = []
             for bpos_i, sh_w_i, reach_i, fk_pts_i in arm_mounts_w:
-                sh_z_list.append(float(sh_w_i[2]))
+                reach_vals.append(float(reach_i))
                 in_reach |= np.linalg.norm(pts_w - sh_w_i[None, :], axis=1) <= float(reach_i)
-                # Mask arm base mount cylinder + initial FK robot link keepout spheres
                 keepout |= np.hypot(pts_w[:, 0] - bpos_i[0], pts_w[:, 1] - bpos_i[1]) < self.min_base_radius_m
                 for lp in fk_pts_i:
-                    keepout |= np.linalg.norm(pts_w - lp[None, :], axis=1) < 0.055
+                    keepout |= np.linalg.norm(pts_w - lp[None, :], axis=1) < 0.075
             ws_mask = in_reach & (~keepout)
-            z_upper_bound = float(min(sh_z_list)) + 0.02
+            ref_reach = float(max(reach_vals))
         else:
             sh_b = np.array([0.0, 0.0, X5_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
             sh_dist = np.linalg.norm(pts_b - sh_b[None, :], axis=1)
             xy_rad = np.hypot(pts_b[:, 0], pts_b[:, 1])
             ws_mask = (xy_rad >= self.min_base_radius_m) & (sh_dist <= X5_SINGLE_ARM_MAX_REACH_M)
-            z_upper_bound = float(base_pos_w[2] + X5_SHOULDER_HEIGHT_ABOVE_BASE_M + 0.02)
+            ref_reach = float(X5_SINGLE_ARM_MAX_REACH_M)
 
         if "x" in self._user_workspace_bounds:
             ux = self._user_workspace_bounds["x"]
@@ -1414,11 +1455,11 @@ class RoboDojoHarnessEnv:
         pts_w_ws = pts_w[ws_mask]
         pts_b_ws = pts_b[ws_mask]
         z_ws = pts_w_ws[:, 2]
-        if z_ws.size < 40:
+        if z_ws.size < 20:
             return fail_ret
 
-        # Evaluate distinct candidate height slices via 2D connected components + PCA normal + held-out residuals
-        quantiles = np.linspace(5.0, 95.0, 45)
+        # Scan candidate horizontal slices across the FULL reachable Z range (no vertical cutoff!)
+        quantiles = np.linspace(2.0, 98.0, 60)
         raw_zs = np.percentile(z_ws, quantiles)
         cand_zs: List[float] = []
         for zv in raw_zs:
@@ -1428,120 +1469,352 @@ class RoboDojoHarnessEnv:
         tol = 0.006
         cell_size = 0.03
         n_tot = float(z_ws.size)
-        valid_planes: List[Dict[str, Any]] = []
+        raw_patches: List[Dict[str, Any]] = []
 
         for z0 in cand_zs:
-            if z0 > z_upper_bound:
-                continue
             slice_idx = np.flatnonzero(np.abs(z_ws - z0) <= tol)
-            if slice_idx.size < 25:
+            if slice_idx.size < 16:
                 continue
-            comp_local_mask, n_cells = self._largest_grid_connected_component(
-                pts_b_ws[slice_idx, :2], cell_size=cell_size
+            comps = self._grid_connected_components(
+                pts_b_ws[slice_idx, :2], cell_size=cell_size, min_cells=4, min_pts=16
             )
-            comp_idx = slice_idx[comp_local_mask]
-            n_comp = int(comp_idx.size)
-            if n_comp < 25:
-                continue
-            inlier_ratio = float(n_comp) / n_tot
-            if inlier_ratio < 0.10:
-                continue
+            for local_idx, cells in comps:
+                comp_idx = slice_idx[local_idx]
+                p_comp_w = pts_w_ws[comp_idx]
+                p_comp_b = pts_b_ws[comp_idx]
+                p_fit = p_comp_w[0::2]
+                p_hold = p_comp_w[1::2]
+                if p_fit.shape[0] < 8 or p_hold.shape[0] < 8:
+                    continue
 
-            p_comp_w = pts_w_ws[comp_idx]
-            p_comp_b = pts_b_ws[comp_idx]
-            # Deterministic split into fit half and held-out validation half
-            p_fit = p_comp_w[0::2]
-            p_hold = p_comp_w[1::2]
-            if p_fit.shape[0] < 10 or p_hold.shape[0] < 10:
-                continue
+                mu_fit = np.mean(p_fit, axis=0)
+                _, _, vt = np.linalg.svd(p_fit - mu_fit[None, :], full_matrices=False)
+                normal = vt[-1].astype(np.float64)
+                if normal[2] < 0.0:
+                    normal = -normal
+                if float(normal[2]) < 0.98:
+                    continue
 
-            mu_fit = np.mean(p_fit, axis=0)
-            _, _, vt = np.linalg.svd(p_fit - mu_fit[None, :], full_matrices=False)
-            normal = vt[-1].astype(np.float64)
-            if normal[2] < 0.0:
-                normal = -normal
-            if float(normal[2]) < 0.98:
-                continue
+                r_hold = (p_hold - mu_fit[None, :]) @ normal
+                resid_std = float(np.std(r_hold))
+                height_unc = float(1.96 * resid_std / math.sqrt(float(p_hold.shape[0])) + 0.5 * resid_std)
+                if resid_std > 0.006 or height_unc > 0.004:
+                    continue
 
-            r_hold = (p_hold - mu_fit[None, :]) @ normal
-            resid_std = float(np.std(r_hold))
-            height_unc = float(1.96 * resid_std / math.sqrt(float(p_hold.shape[0])) + 0.5 * resid_std)
-            if resid_std > 0.006 or height_unc > 0.004:
-                continue
+                z_med = float(np.median(p_comp_w[:, 2]))
+                span_x = float(np.percentile(p_comp_b[:, 0], 95) - np.percentile(p_comp_b[:, 0], 5))
+                span_y = float(np.percentile(p_comp_b[:, 1], 95) - np.percentile(p_comp_b[:, 1], 5))
+                xy_bounds = (
+                    (round(float(np.min(p_comp_b[:, 0])), 3), round(float(np.max(p_comp_b[:, 0])), 3)),
+                    (round(float(np.min(p_comp_b[:, 1])), 3), round(float(np.max(p_comp_b[:, 1])), 3)),
+                )
+                raw_patches.append(
+                    {
+                        "z_world": z_med,
+                        "n_comp": int(comp_idx.size),
+                        "inlier_ratio": float(comp_idx.size) / n_tot,
+                        "cell_size": cell_size,
+                        "grid_cells": cells,
+                        "area_m2": float(len(cells)) * (cell_size * cell_size),
+                        "resid_std": resid_std,
+                        "height_unc": height_unc,
+                        "xy_span": (round(span_x, 3), round(span_y, 3)),
+                        "xy_bounds": xy_bounds,
+                        "normal": (round(float(normal[0]), 5), round(float(normal[1]), 5), round(float(normal[2]), 5)),
+                    }
+                )
 
-            span_x = float(np.percentile(p_comp_b[:, 0], 95) - np.percentile(p_comp_b[:, 0], 5))
-            span_y = float(np.percentile(p_comp_b[:, 1], 95) - np.percentile(p_comp_b[:, 1], 5))
-            if span_x < 0.25 or span_y < 0.25:
-                continue
-
-            z_med = float(np.median(p_comp_w[:, 2]))
-            if z_med > z_upper_bound:
-                continue
-            area_m2 = float(n_cells) * (cell_size * cell_size)
-            if area_m2 < 0.08:
-                continue
-
-            xy_bounds = (
-                (round(float(np.percentile(p_comp_b[:, 0], 5)), 3), round(float(np.percentile(p_comp_b[:, 0], 95)), 3)),
-                (round(float(np.percentile(p_comp_b[:, 1], 5)), 3), round(float(np.percentile(p_comp_b[:, 1], 95)), 3)),
-            )
-            valid_planes.append(
-                {
-                    "z": z_med,
-                    "n_comp": n_comp,
-                    "inlier_ratio": inlier_ratio,
-                    "area_m2": area_m2,
-                    "resid_std": resid_std,
-                    "height_unc": height_unc,
-                    "xy_span": (round(span_x, 3), round(span_y, 3)),
-                    "xy_bounds": xy_bounds,
-                    "normal": (round(float(normal[0]), 5), round(float(normal[1]), 5), round(float(normal[2]), 5)),
-                }
-            )
-
-        if not valid_planes:
+        if not raw_patches:
             return fail_ret
 
-        # Merge candidate planes belonging to the same elevation level (within 0.02m), keeping largest connected patch
-        valid_planes.sort(key=lambda d: d["z"])
-        levels: List[Dict[str, Any]] = []
-        for pl in valid_planes:
-            if not levels or abs(pl["z"] - levels[-1]["z"]) > 0.02:
-                levels.append(pl)
-            elif pl["area_m2"] > levels[-1]["area_m2"] or (
-                pl["area_m2"] == levels[-1]["area_m2"] and pl["n_comp"] > levels[-1]["n_comp"]
-            ):
-                levels[-1] = pl
+        # Deduplicate patches belonging to the same elevation & overlapping XY footprint
+        # Conservatively preserve max(z_a, z_b) + merge elevation spread so ledges never erode clearance
+        raw_patches.sort(key=lambda d: (d["area_m2"], d["n_comp"]), reverse=True)
+        patches: List[Dict[str, Any]] = []
+        for cand in raw_patches:
+            merged = False
+            for ex in patches:
+                if abs(cand["z_world"] - ex["z_world"]) <= 0.015 and not cand["grid_cells"].isdisjoint(ex["grid_cells"]):
+                    dz_merge = abs(float(cand["z_world"]) - float(ex["z_world"]))
+                    ex["z_world"] = max(float(ex["z_world"]), float(cand["z_world"]))
+                    ex["grid_cells"] = ex["grid_cells"] | cand["grid_cells"]
+                    ex["area_m2"] = float(len(ex["grid_cells"])) * (cell_size * cell_size)
+                    ex["height_unc"] = max(float(ex["height_unc"]), float(cand["height_unc"])) + 0.5 * dz_merge
+                    ex["resid_std"] = max(float(ex["resid_std"]), float(cand["resid_std"]))
+                    merged = True
+                    break
+            if not merged:
+                patches.append(dict(cand))
 
-        # Select primary connected horizontal worktop without lower-floor bias:
-        # - Single distinct valid connected plane -> unambiguous winner.
-        # - Multiple levels: pick the highest valid connected worktop below shoulder height ONLY if it is
-        #   clearly elevated above lower surfaces (>= 0.10m, e.g. raised worktop over visible floor) OR
-        #   strictly dominant in connected area (>= 1.5x runner-up); otherwise fail closed as ambiguous!
-        if len(levels) == 1:
-            chosen = levels[0]
+        # Select frame-origin reference patch purely by 3D proximity-weighted cell density around
+        # the calibrated arms' own URDF encoder-FK centroid (ZERO magic forward-offset or height bias!)
+        if arm_mounts_w:
+            fk_tip_pts_w = [fk_pts[-1] for _, _, _, fk_pts in arm_mounts_w if fk_pts]
+            fk_centroid_w = (
+                np.mean(np.stack(fk_tip_pts_w, axis=0), axis=0)
+                if fk_tip_pts_w
+                else np.mean(np.stack([sh for _, sh, _, _ in arm_mounts_w], axis=0), axis=0)
+            )
+            fk_centroid_b = (fk_centroid_w - base_pos_w) @ base_rot_w
         else:
-            highest = levels[-1]
-            second_highest = levels[-2]
-            if (highest["z"] - second_highest["z"]) >= 0.10:
-                chosen = highest
-            else:
-                by_area = sorted(levels, key=lambda d: d["area_m2"], reverse=True)
-                if by_area[0]["area_m2"] >= 1.5 * by_area[1]["area_m2"]:
-                    chosen = by_area[0]
-                else:
-                    return fail_ret
+            fk_centroid_b = np.array([0.0, 0.0, X5_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
+            fk_centroid_w = base_pos_w + base_rot_w @ fk_centroid_b
+        sigma2 = max(0.04, (0.30 * ref_reach) ** 2)
+
+        def _central_score(patch: Dict[str, Any]) -> float:
+            cs = float(patch["cell_size"])
+            dz = float(patch["z_world"]) - float(fk_centroid_w[2])
+            total = 0.0
+            for gx, gy in patch["grid_cells"]:
+                cx_m = (gx + 0.5) * cs
+                cy_m = (gy + 0.5) * cs
+                d2 = (cx_m - float(fk_centroid_b[0])) ** 2 + (cy_m - float(fk_centroid_b[1])) ** 2 + dz * dz
+                total += math.exp(-d2 / (2.0 * sigma2))
+            return total
+
+        primary = max(patches, key=_central_score)
+        z_origin = float(primary["z_world"])
+        for p in patches:
+            p["z_frame"] = float(p["z_world"]) - z_origin
+            p["uncertainty_m"] = float(p["height_unc"])
+            p["is_primary"] = p is primary
 
         return (
-            float(chosen["z"]),
-            round(float(chosen["inlier_ratio"]), 3),
-            round(float(chosen["resid_std"]), 5),
-            round(float(chosen["height_unc"]), 5),
-            chosen["xy_span"],
-            chosen["xy_bounds"],
-            chosen["normal"],
+            z_origin,
+            round(float(primary["inlier_ratio"]), 3),
+            round(float(primary["resid_std"]), 5),
+            round(float(primary["height_unc"]), 5),
+            primary["xy_span"],
+            primary["xy_bounds"],
+            primary["normal"],
+            patches,
             True,
         )
+
+    def _build_current_arm_mounts_w(self, *, use_init_qpos: bool = False) -> List[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]]:
+        """Build per-arm calibrated URDF reach envelopes and live FK robot-body keepout spheres.
+
+        Includes all URDF link origins, inter-link segment midpoints, fingertip TCP, and the rigid
+        wrist-camera housing (`link6 -> camera_joint`) strictly from joint encoders + URDF FK so the
+        robot's own arm/wrist housing never creates spurious obstacles or self-occlusions in `D(u,v)`.
+        """
+        arm_mounts_w: List[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]] = []
+        all_fk_pts: List[np.ndarray] = []
+        for key in self._arm_order:
+            info = self._arms[key]
+            bpos_i = np.asarray(info["base_pos_w"], dtype=np.float64)
+            brot_i = np.asarray(info["base_rot_w"], dtype=np.float64)
+            sh_w_i = bpos_i + brot_i @ np.array([0.0, 0.0, X5_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
+            if use_init_qpos:
+                q_curr = info["init_qpos"]
+            else:
+                q_curr = self._backend.get_arm_state(info["robot"])["qpos"]
+            p_l6_b, R_l6_b, origins_b = self._kinematics[key].fk_base(q_curr)
+            link_pts_w = [brot_i @ p_b + bpos_i for p_b in origins_b]
+            fk_pts_w: List[np.ndarray] = list(link_pts_w)
+            # Add inter-link segment midpoints to cover continuous arm tubes
+            for a, b in zip(link_pts_w[:-1], link_pts_w[1:]):
+                fk_pts_w.append(0.5 * (a + b))
+            # Add URDF wrist camera housing (`camera_joint`: [0.0845, 0.0, 0.05] in link6 frame)
+            p_cam_b = p_l6_b + R_l6_b @ np.array([0.0845, 0.0, 0.05], dtype=np.float64)
+            fk_pts_w.append(brot_i @ p_cam_b + bpos_i)
+            # Append fingertip TCP last so `fk_pts[-1]` remains the exact calibrated TCP for FK centroid
+            fk_pts_w.append(link_pts_w[-1])
+            all_fk_pts.extend(fk_pts_w)
+            arm_mounts_w.append((bpos_i, sh_w_i, float(self._kinematics[key].max_reach_from_shoulder_m), fk_pts_w))
+        self._last_robot_fk_pts_w = np.stack(all_fk_pts, axis=0) if all_fk_pts else None
+        return arm_mounts_w
+
+    def _revoke_support_calibration(self) -> None:
+        """Atomically revoke support-plane authorization before any reset/capture/revalidation."""
+        self.support_plane_valid = False
+        self._support_plane_valid = False
+        self._support_patches = []
+        self._last_depth_map = None
+
+    def _refresh_support_patches_from_live_depth(self, depth_up: Optional[np.ndarray]) -> None:
+        """Atomically revoke and revalidate calibrated support by XY footprint correspondence.
+
+        Keeps the initial coordinate-frame origin stable while tracking the live measured elevation
+        of the XY-matched primary support patch (`_primary_z_frame`). Always revokes authorization
+        FIRST so any capture/fit exception or lost XY correspondence strictly fails closed.
+        """
+        self._revoke_support_calibration()
+        if depth_up is None or self._K_av is None or self._T_w_c_av is None or not self._primary_support_cells:
+            return
+
+        mean_base_w = np.array([self.frame_origin[0], self.frame_origin[1], self.table_z_world], dtype=np.float64)
+        arm_mounts_w = self._build_current_arm_mounts_w(use_init_qpos=False)
+        (
+            _z_now,
+            conf,
+            resid,
+            unc,
+            xy_ext,
+            xy_bounds,
+            plane_normal,
+            patches_now,
+            valid_now,
+        ) = self._estimate_support_plane_z_from_rgbd(
+            mean_base_w,
+            self.frame_rot,
+            self._K_av,
+            self._T_w_c_av,
+            depth_up,
+            arm_mounts_w=arm_mounts_w,
+        )
+        if not valid_now or not patches_now:
+            return
+
+        # Match live primary patch strictly by XY footprint overlap (never blind Z-window matching!)
+        best_match: Optional[Dict[str, Any]] = None
+        best_overlap = 0
+        min_ref_cells = max(4, int(math.ceil(0.20 * len(self._primary_support_cells))))
+        for p in patches_now:
+            ov = len(p["grid_cells"] & self._primary_support_cells)
+            if ov >= min_ref_cells and ov > best_overlap:
+                best_overlap = ov
+                best_match = p
+
+        if best_match is None:
+            return
+
+        live_z_frame = float(best_match["z_world"]) - self.table_z_world
+        # Large abrupt vertical shift (> 5cm) invalidates the calibrated table-relative frame -> fail closed
+        if abs(live_z_frame) > 0.05:
+            return
+
+        for p in patches_now:
+            p["z_frame"] = float(p["z_world"]) - self.table_z_world
+            p["uncertainty_m"] = float(p["height_unc"])
+            p["is_primary"] = p is best_match
+
+        self._primary_z_frame = live_z_frame
+        self._primary_unc_m = float(best_match["uncertainty_m"])
+        self.support_plane_confidence = float(conf)
+        self.support_plane_residual_std = float(resid)
+        self.support_plane_uncertainty_m = float(unc)
+        self.support_plane_xy_extent_m = (float(xy_ext[0]), float(xy_ext[1]))
+        self.support_plane_xy_bounds = xy_bounds
+        self.support_plane_normal = plane_normal
+        self._support_patches = patches_now
+        self._last_depth_map = np.asarray(depth_up, dtype=np.float32).copy()
+        self._support_plane_last_validated_step = int(self._sim_steps_total)
+        self._support_plane_last_validated_mono = float(time.monotonic())
+        self.support_plane_valid = True
+        self._support_plane_valid = True
+
+    def _try_auto_refresh_stale_depth(self) -> bool:
+        """Auto-reacquire a fresh live head depth frame when bounded validation age expires mid-macro."""
+        self._revoke_support_calibration()
+        try:
+            cams = self._backend.capture_cameras()
+            head_raw = self._pick_head_camera(cams)
+            cam_av = self._build_camera_meta(head_raw)
+            self._K_av = cam_av["K"].copy()
+            self._T_w_c_av = cam_av["T_world_cam"].copy()
+            self._T_f_c_av = cam_av["T_frame_cam"].copy()
+            self._T_c_f_av = cam_av["T_cam_frame"].copy()
+            self._refresh_support_patches_from_live_depth(head_raw.get("depth"))
+            return bool(self._support_plane_valid)
+        except Exception:
+            self._revoke_support_calibration()
+            return False
+
+    def _check_fresh_support_calibration_error(self, *, allow_auto_refresh: bool = True) -> Optional[str]:
+        if not self._support_plane_valid:
+            return (
+                "support_plane_uncalibrated: RGB-D support plane validation failed "
+                "(missing/corrupted depth or lost XY support correspondence); refusing actuation."
+            )
+        age = int(self._sim_steps_total) - int(self._support_plane_last_validated_step)
+        age_s = (
+            float(time.monotonic()) - float(self._support_plane_last_validated_mono)
+            if self._support_plane_last_validated_mono >= 0.0
+            else float("inf")
+        )
+        if (
+            self._support_plane_last_validated_step < 0
+            or age > int(self.max_depth_validation_age_steps)
+            or age_s > float(self.max_depth_validation_age_s)
+        ):
+            if allow_auto_refresh and self._try_auto_refresh_stale_depth():
+                return None
+            self._revoke_support_calibration()
+            return (
+                f"support_plane_stale: depth validation age {age} steps / {age_s:.1f}s exceeded "
+                f"budget ({int(self.max_depth_validation_age_steps)} steps / {float(self.max_depth_validation_age_s):.1f}s) "
+                "and live RGB-D revalidation failed; refusing actuation."
+            )
+        return None
+
+    def _ensure_fresh_support_calibration(self, *, allow_auto_refresh: bool = True) -> None:
+        err = self._check_fresh_support_calibration_error(allow_auto_refresh=allow_auto_refresh)
+        if err is not None:
+            raise RuntimeError(err)
+
+    @staticmethod
+    def _patch_covers_xy(patch: Dict[str, Any], x: float, y: float, pad_r: float) -> bool:
+        cs = float(patch["cell_size"])
+        rad = max(1, int(math.ceil(pad_r / cs)))
+        gx = int(math.floor(float(x) / cs))
+        gy = int(math.floor(float(y) / cs))
+        cells = patch["grid_cells"]
+        for dx in range(-rad, rad + 1):
+            for dy in range(-rad, rad + 1):
+                if (gx + dx, gy + dy) in cells:
+                    return True
+        return False
+
+    def check_local_clearance(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        z_min_override: Optional[float] = None,
+    ) -> Optional[str]:
+        """Enforce calibrated live RGB-D support-plane floor clearance (`z >= live_floor_z`).
+
+        Honest real-robot safety boundary:
+        - Over the calibrated primary support surface (or any covering calibrated lower support
+          patch), enforces `z >= live_support_z + unc + base_clearance`, synchronized to the
+          millimeter with `self.z_table_safe`, `obs["z_table_safe"]`, and `get_safety_envelope()`.
+        - Does NOT apply ad-hoc single-viewpoint ray-penetration thresholds inside the controller
+          (which falsely reject valid oblique grasps/pushes on rigid objects); 3D grasp and
+          obstacle-free approach geometry is planned upstream by `VisualRGBDPerception` + VLM,
+          while hardware-equivalent joint-tracking effort stops (`force_exceeded`) guard contacts.
+        """
+        margin = float(self._base_z_table_safe)
+        eps = 1e-6
+        live_primary_z = float(self._primary_z_frame)
+        live_primary_unc = float(self._primary_unc_m)
+        pad_r = 0.5 * DEFAULT_X5_MAX_GRIPPER_WIDTH_M
+
+        covering_primary = False
+        covering_lower: List[Dict[str, Any]] = []
+        for p in self._support_patches:
+            if not self._patch_covers_xy(p, x, y, pad_r):
+                continue
+            zf = float(p["z_frame"])
+            if p.get("is_primary") or abs(zf - live_primary_z) <= 0.015:
+                covering_primary = True
+            elif zf < (live_primary_z - 0.015):
+                covering_lower.append(p)
+
+        if covering_primary or not covering_lower:
+            floor_z = live_primary_z + live_primary_unc + margin
+        else:
+            floor_z = max(float(p["z_frame"]) + float(p["uncertainty_m"]) for p in covering_lower) + margin
+
+        if z_min_override is not None:
+            floor_z = max(floor_z, float(z_min_override))
+
+        if float(z) < (floor_z - eps):
+            return (
+                f"z={z:.4f}m violates tabletop safety floor z_min={floor_z:.4f}m "
+                f"at (x={x:.3f}, y={y:.3f})."
+            )
+        return None
 
     def _calibrate_frame_and_kinematics(self, cams: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
         """Calibrate unified `robot_base` frame from robot mounting poses + head RGB-D support plane."""
@@ -1617,15 +1890,7 @@ class RoboDojoHarnessEnv:
             raise ValueError("Head camera calibrated extrinsics T_world_cam is not a valid finite SE(3) transform.")
 
         # Build per-arm calibrated reach envelopes & initial FK keepout points in world frame
-        arm_mounts_w: List[Tuple[np.ndarray, np.ndarray, float, List[np.ndarray]]] = []
-        for key in self._arm_order:
-            info = self._arms[key]
-            bpos_i = np.asarray(info["base_pos_w"], dtype=np.float64)
-            brot_i = np.asarray(info["base_rot_w"], dtype=np.float64)
-            sh_w_i = bpos_i + brot_i @ np.array([0.0, 0.0, X5_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
-            _, _, origins_b = self._kinematics[key].fk_base(info["init_qpos"])
-            fk_pts_w = [brot_i @ p_b + bpos_i for p_b in origins_b]
-            arm_mounts_w.append((bpos_i, sh_w_i, float(self._kinematics[key].max_reach_from_shoulder_m), fk_pts_w))
+        arm_mounts_w = self._build_current_arm_mounts_w(use_init_qpos=True)
 
         # Strictly require live calibrated RGB-D connected horizontal support-plane estimation (never bypass!)
         (
@@ -1636,6 +1901,7 @@ class RoboDojoHarnessEnv:
             xy_ext,
             xy_bounds,
             plane_normal,
+            patches,
             valid,
         ) = self._estimate_support_plane_z_from_rgbd(
             mean_base_w,
@@ -1652,6 +1918,17 @@ class RoboDojoHarnessEnv:
         self.support_plane_xy_extent_m = (float(xy_ext[0]), float(xy_ext[1]))
         self.support_plane_xy_bounds = xy_bounds
         self.support_plane_normal = plane_normal
+        self._support_patches = patches
+        primary_list = [p for p in patches if p.get("is_primary")]
+        self._primary_support_cells = primary_list[0]["grid_cells"] if primary_list else frozenset()
+        self._primary_z_frame = 0.0
+        self._primary_unc_m = float(primary_list[0]["uncertainty_m"]) if primary_list else float(unc)
+        head_depth = head_cam.get("depth")
+        self._last_depth_map = (
+            np.asarray(head_depth, dtype=np.float32).copy() if (valid and head_depth is not None) else None
+        )
+        self._support_plane_last_validated_step = 0 if valid else -1
+        self._support_plane_last_validated_mono = float(time.monotonic()) if valid else -1.0
         self.support_plane_valid = bool(valid)
         self._support_plane_valid = bool(valid)
 
@@ -1731,6 +2008,15 @@ class RoboDojoHarnessEnv:
     # ------------------------------------------------------------------
     def reset(self, layout_id: Optional[int] = None, init_state_id: Optional[int] = None) -> Dict[str, Any]:
         """Reset RoboDojo scene to official eval layout and calibrate cameras + support plane."""
+        # Atomically revoke previous calibration FIRST so any exception during reset/capture fails closed
+        self._revoke_support_calibration()
+        self._primary_support_cells = frozenset()
+        self._primary_z_frame = 0.0
+        self._primary_unc_m = 0.0
+        self._support_plane_last_validated_step = -1
+        self._support_plane_last_validated_mono = -1.0
+        self._is_reset = False
+
         lid = self.layout_id
         if layout_id is not None:
             lid = int(layout_id)
@@ -1856,10 +2142,11 @@ class RoboDojoHarnessEnv:
                 from src.streaming_otg import SafetyEnvelope
             except ImportError:
                 return None
+        live_z_min = float(self.z_table_safe)
         return SafetyEnvelope(
             frame_id=self.coordinate_frame,
             shoulder_pos=tuple(float(x) for x in self.shoulder_pos_frame[:3]),
-            z_min=float(self.z_table_safe),
+            z_min=live_z_min,
             z_max=float(self.workspace_z_max),
             x_bounds=(float(self.workspace_x_bounds[0]), float(self.workspace_x_bounds[1])),
             y_bounds=(float(self.workspace_y_bounds[0]), float(self.workspace_y_bounds[1])),
@@ -1938,19 +2225,24 @@ class RoboDojoHarnessEnv:
         self, render_depth: bool = True, render_wrist: bool = True
     ) -> Dict[str, Any]:
         """Return ONLY calibrated RGB-D camera streams + robot proprioception (zero sim oracle)."""
+        if render_depth:
+            # Atomically revoke BEFORE capture so any camera/fit exception strictly leaves calibration invalid
+            self._revoke_support_calibration()
         cams = self._backend.capture_cameras()
         head_raw = self._pick_head_camera(cams)
         av_rgb = np.ascontiguousarray(head_raw["rgb"], dtype=np.uint8)
         av_depth = head_raw.get("depth") if render_depth else None
         cam_av = self._build_camera_meta(head_raw)
 
-        # Refresh cached head camera calibration
+        # Refresh cached head camera calibration and revalidate live RGB-D support patches
         self.agentview_w = cam_av["width"]
         self.agentview_h = cam_av["height"]
         self._K_av = cam_av["K"].copy()
         self._T_w_c_av = cam_av["T_world_cam"].copy()
         self._T_f_c_av = cam_av["T_frame_cam"].copy()
         self._T_c_f_av = cam_av["T_cam_frame"].copy()
+        if render_depth:
+            self._refresh_support_patches_from_live_depth(av_depth)
 
         wr_raw = self._pick_wrist_camera(cams, self._active_arm)
         if render_wrist and wr_raw is not None:
@@ -1979,6 +2271,21 @@ class RoboDojoHarnessEnv:
         tcp = self.get_tcp_pose()
         gw = self.get_gripper_width()
         dual_qpos = {k: self.get_robot_qpos(k) for k in self._arm_order}
+        # Pure URDF encoder-FK ready TCP pose per arm (computed from initial encoder pose; zero oracle)
+        ready_pose_tcp: Dict[str, List[float]] = {}
+        for k in self._arm_order:
+            info_k = self._arms[k]
+            p_l6_b, R_l6_b, _ = self._kinematics[k].fk_base(info_k["init_qpos"])
+            bpos_k = np.asarray(info_k["base_pos_w"], dtype=np.float64)
+            brot_k = np.asarray(info_k["base_rot_w"], dtype=np.float64)
+            p_tcp_w, R_tcp_w = link6_to_tcp_pose(
+                brot_k @ p_l6_b + bpos_k,
+                brot_k @ R_l6_b,
+                gripper_bias=float(info_k["gripper_bias"]),
+            )
+            p_tcp_f = self.world_to_frame(p_tcp_w)
+            eul_f = rot_to_euler_xyz_canonical(self.frame_rot.T @ R_tcp_w)
+            ready_pose_tcp[k] = [round(float(v), 5) for v in (*p_tcp_f.tolist(), *eul_f.tolist())]
 
         return {
             "agentview_rgb": av_rgb,
@@ -2005,6 +2312,7 @@ class RoboDojoHarnessEnv:
             "robot_tcp_pose": tcp,
             "robot_qpos": self.get_robot_qpos(),
             "dual_arm_qpos": dual_qpos,
+            "ready_pose_tcp": ready_pose_tcp,
             "robot_link_positions": self.get_robot_link_positions(),
             "gripper_width_m": gw,
             "active_arm": self._active_arm,
@@ -2012,8 +2320,8 @@ class RoboDojoHarnessEnv:
             "frame_id": self.coordinate_frame,
             "frame_origin": self.frame_origin.tolist(),
             "shoulder_pos_frame": self.shoulder_pos_frame.tolist(),
-            "z_table_safe": self.z_table_safe,
-            "support_plane_z": 0.0,
+            "z_table_safe": float(self.z_table_safe),
+            "support_plane_z": float(self._primary_z_frame),
             "support_plane_confidence": self.support_plane_confidence,
             "support_plane_residual_std": self.support_plane_residual_std,
             "support_plane_uncertainty_m": self.support_plane_uncertainty_m,
@@ -2022,7 +2330,7 @@ class RoboDojoHarnessEnv:
             "workspace_bounds": {
                 "x": list(self.workspace_x_bounds),
                 "y": list(self.workspace_y_bounds),
-                "z_min": self.z_table_safe,
+                "z_min": float(self.z_table_safe),
                 "z_max": self.workspace_z_max,
                 "max_arm_reach_m": self.max_arm_reach_m,
                 "min_base_radius_m": self.min_base_radius_m,
@@ -2086,6 +2394,7 @@ class RoboDojoHarnessEnv:
         target_pos_f: np.ndarray,
         target_rpy: np.ndarray,
         seed_qpos: Optional[np.ndarray] = None,
+        allow_jaw_symmetry: bool = False,
     ) -> Tuple[bool, float, Optional[np.ndarray]]:
         info = self._arms[arm_key]
         sh_f = np.asarray(info["shoulder_pos_frame"], dtype=np.float64)
@@ -2098,8 +2407,17 @@ class RoboDojoHarnessEnv:
         seed = seed_qpos if seed_qpos is not None else self._last_target_qpos.get(arm_key)
         with self._ik_lock:
             ok, err, q_out = self._kinematics[arm_key].solve_ik_link6_base(
-                p_l6_b, R_l6_b, seed_qpos=seed, max_iters=18, rot_weight=0.40
+                p_l6_b, R_l6_b, seed_qpos=seed, max_iters=28, rot_weight=0.40
             )
+        if not ok and allow_jaw_symmetry:
+            alt_rpy = flip_parallel_jaw_180_rpy(target_rpy)
+            _, _, p_l6_b2, R_l6_b2 = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, alt_rpy)
+            with self._ik_lock:
+                ok2, err2, q_out2 = self._kinematics[arm_key].solve_ik_link6_base(
+                    p_l6_b2, R_l6_b2, seed_qpos=seed, max_iters=28, rot_weight=0.40
+                )
+            if ok2 or err2 < err:
+                return ok2, err2, q_out2
         return ok, err, q_out
 
     def select_arm_for_target(
@@ -2109,7 +2427,7 @@ class RoboDojoHarnessEnv:
         *,
         gripper: Optional[float] = None,
     ) -> str:
-        """Choose left vs right arm purely by URDF reachability + grasp-ownership continuity."""
+        """Choose left vs right arm purely by URDF reachability + true physical grasp ownership."""
         if len(self._arm_order) <= 1:
             return self._arm_order[0]
 
@@ -2117,22 +2435,20 @@ class RoboDojoHarnessEnv:
         p = np.asarray(target_pos_f, dtype=np.float64)[:3]
         rpy = np.asarray(target_rpy, dtype=np.float64)[:3]
 
-        # Strict grasp-ownership lock: never switch away from an arm that is holding or closing to grasp
+        # Strict physical grasp-ownership lock: never switch away from an arm whose encoders show
+        # a held object (avoids dragging an unloaded closed arm across the table during OTG!)
         if self._is_arm_holding(cur):
             return cur
-        if gripper is not None and float(gripper) < 0.5:
-            cur_tcp, _ = self._get_arm_tcp_pos_and_mat(cur)
-            if float(np.linalg.norm(p - cur_tcp)) < 0.16:
-                return cur
 
+        allow_sym = bool(gripper is None or float(gripper) >= 0.5)
         best_arm = cur
         best_cost = float("inf")
         for key in self._arm_order:
             sh_f = np.asarray(self._arms[key]["shoulder_pos_frame"], dtype=np.float64)
             dist = float(np.linalg.norm(p - sh_f))
-            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy)
+            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy, allow_jaw_symmetry=allow_sym)
             # Small 2cm hysteresis favors active arm near workspace midline to prevent switching chatter
-            hysteresis = -0.02 if key == cur else 0.0
+            hysteresis = -0.02 if (key == cur and ok) else 0.0
             penalty = 0.0 if ok else (1.5 + err)
             cost = dist + penalty + hysteresis
             if cost < best_cost:
@@ -2143,7 +2459,7 @@ class RoboDojoHarnessEnv:
     def check_ik_reachable(
         self, target_pos_f: Sequence[float], target_rpy: Sequence[float] = DEFAULT_TOP_DOWN_RPY
     ) -> Tuple[bool, float]:
-        """Fast robot-only URDF IK reachability probe across available target arms (~0.3ms)."""
+        """Fast robot-only URDF IK reachability probe across available target arms (~0.4ms)."""
         p = np.asarray(target_pos_f, dtype=np.float64)[:3]
         rpy = np.asarray(target_rpy, dtype=np.float64)[:3]
         if float(np.linalg.norm(p - self.shoulder_pos_frame)) > self.max_arm_reach_m:
@@ -2151,7 +2467,7 @@ class RoboDojoHarnessEnv:
 
         best_err = 999.0
         for key in self._arm_order:
-            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy)
+            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy, allow_jaw_symmetry=True)
             if ok:
                 return True, float(err)
             if err < best_err:
@@ -2168,12 +2484,9 @@ class RoboDojoHarnessEnv:
         max_phases: int = 16,
     ) -> Optional[str]:
         """Validate 1..16 planned phases using pure robot URDF kinematics & calibrated workspace safety."""
-        if not self._support_plane_valid:
-            return (
-                "support_plane_uncalibrated: RGB-D support plane validation failed "
-                "(insufficient inliers/extent or excessive residual); refusing table-relative motion."
-            )
-        z_floor = float(self.z_table_safe if z_min is None else z_min)
+        fresh_err = self._check_fresh_support_calibration_error()
+        if fresh_err is not None:
+            return fresh_err
         if not isinstance(phases, (list, tuple)) or len(phases) == 0:
             return "Empty phases list: expected 1 to 16 trajectory phases."
         if len(phases) > int(max_phases):
@@ -2201,11 +2514,9 @@ class RoboDojoHarnessEnv:
                 return f"Phase {idx} ({pname}): gripper={gval:.3f} out of normalized [0.0, 1.0] range."
 
             x, y, z, roll, pitch, yaw = arr.tolist()
-            if z < z_floor:
-                return (
-                    f"Phase {idx} ({pname}): z={z:.4f}m violates tabletop safety floor "
-                    f"z_min={z_floor:.4f}m."
-                )
+            clearance_err = self.check_local_clearance(x, y, z, z_min_override=z_min)
+            if clearance_err is not None:
+                return f"Phase {idx} ({pname}): {clearance_err}"
             if not (self.workspace_x_bounds[0] <= x <= self.workspace_x_bounds[1]):
                 return (
                     f"Phase {idx} ({pname}): x={x:.3f}m outside workcell bounds "
@@ -2221,6 +2532,7 @@ class RoboDojoHarnessEnv:
 
             pos_f = arr[:3]
             rpy = arr[3:6]
+            allow_sym = bool(gval >= 0.5 and not sim_holding)
 
             # Choose arm respecting grasp continuity across phases
             if not sim_holding and len(self._arm_order) > 1:
@@ -2229,14 +2541,14 @@ class RoboDojoHarnessEnv:
                 chosen_arm = sim_active_arm
 
             ok, err, q_out = self._check_arm_ik_reachable(
-                chosen_arm, pos_f, rpy, seed_qpos=ik_seeds.get(chosen_arm)
+                chosen_arm, pos_f, rpy, seed_qpos=ik_seeds.get(chosen_arm), allow_jaw_symmetry=allow_sym
             )
             if not ok and not sim_holding and len(self._arm_order) > 1:
                 for alt_arm in self._arm_order:
                     if alt_arm == chosen_arm:
                         continue
                     ok2, err2, q_out2 = self._check_arm_ik_reachable(
-                        alt_arm, pos_f, rpy, seed_qpos=ik_seeds.get(alt_arm)
+                        alt_arm, pos_f, rpy, seed_qpos=ik_seeds.get(alt_arm), allow_jaw_symmetry=allow_sym
                     )
                     if ok2:
                         chosen_arm, ok, err, q_out = alt_arm, ok2, err2, q_out2
@@ -2399,11 +2711,7 @@ class RoboDojoHarnessEnv:
         self, target_pose: Sequence[float], gripper: float
     ) -> ControllerStepState:
         """Execute one closed-loop robot-only control tick toward `target_pose` + normalized `gripper`."""
-        if not self._support_plane_valid:
-            raise RuntimeError(
-                "support_plane_uncalibrated: RGB-D support plane validation failed; "
-                "refusing table-relative actuation in step_controller."
-            )
+        self._ensure_fresh_support_calibration()
         tgt = np.asarray(target_pose, dtype=np.float64).reshape(-1)
         if tgt.size < 6 or not np.all(np.isfinite(tgt[:6])):
             raise ValueError(f"step_controller requires 6 finite pose floats, got {target_pose!r}.")
@@ -2413,11 +2721,11 @@ class RoboDojoHarnessEnv:
         if not np.isfinite(float(gripper)) or not (0.0 <= float(gripper) <= 1.0):
             raise ValueError(f"step_controller gripper={gripper!r} outside normalized [0.0, 1.0].")
         eps = 1e-6
-        if float(tgt_pos[2]) < (self.z_table_safe - eps):
-            raise ValueError(
-                f"step_controller target z={float(tgt_pos[2]):.4f}m violates calibrated safety floor "
-                f"z_table_safe={self.z_table_safe:.4f}m."
-            )
+        clearance_err = self.check_local_clearance(
+            float(tgt_pos[0]), float(tgt_pos[1]), float(tgt_pos[2])
+        )
+        if clearance_err is not None:
+            raise ValueError(f"step_controller target rejected: {clearance_err}")
         if not ((self.workspace_x_bounds[0] - eps) <= float(tgt_pos[0]) <= (self.workspace_x_bounds[1] + eps)) or not (
             (self.workspace_y_bounds[0] - eps) <= float(tgt_pos[1]) <= (self.workspace_y_bounds[1] + eps)
         ) or float(tgt_pos[2]) > (self.workspace_z_max + eps):
@@ -2488,7 +2796,7 @@ class RoboDojoHarnessEnv:
         track_err_rad = float(np.linalg.norm(q_cmd - post_q_act))
         # Scaled joint-tracking effort proxy (nominal unobstructed tracking err < 0.05 rad -> < 20 N)
         est_force_n = float(track_err_rad * 400.0)
-        force_exceeded = bool((est_force_n > 350.0 and pos_error > 0.025) or est_force_n > 600.0)
+        force_exceeded = bool((not ik_ok) or (est_force_n > 350.0 and pos_error > 0.025) or est_force_n > 600.0)
         holding_hint = bool(g_norm < 0.5 and self.empty_grasp_width <= gw < (max_w - 0.004))
 
         euler_new = rot_to_euler_xyz_canonical(new_R)
@@ -2520,13 +2828,9 @@ class RoboDojoHarnessEnv:
         Strictly for physical reset/cleanup AFTER external benchmark grading has already frozen
         the policy-terminal outcome (NEVER called before `evaluate_task_outcome()`). Pure
         robot-only joint homing (zero sim oracle), guarded by the same fail-closed calibration
-        interlock as `step_controller`.
+        and freshness interlock as `step_controller`.
         """
-        if not self._support_plane_valid:
-            raise RuntimeError(
-                "support_plane_uncalibrated: RGB-D support plane validation failed; "
-                "refusing actuation in park_arms_home."
-            )
+        self._ensure_fresh_support_calibration()
         steps_run = 0
         for _ in range(max(1, int(max_steps))):
             arm_targets: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}

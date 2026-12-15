@@ -194,19 +194,19 @@
                   <p>Spatial 10/10 · Object 9/10 · Goal 7/10 · LIBERO-10 7/10（最快轮 12.65 s）</p>
                 </article>
                 <article>
-                  <strong>RoboDojo 双臂 RTX</strong>
-                  <span>实景接入 · 47 项任务</span>
-                  <p>IsaacSim 5.1 光追写实仿真 + ARX X5 双臂操控，纯视觉流水线与多机评测联调中。</p>
+                  <strong>LIBERO-Pro（4 类泛化）</strong>
+                  <span>已完成 · 62.5%</span>
+                  <p>Astra 20/32（lan 87.5%，spatial 8/8 @ 6.99 s，提速轮成功均 10.25 s）；DeepSeek 14/32（43.8%）。</p>
                 </article>
                 <article>
-                  <strong>LIBERO-Plus / LIBERO-Pro</strong>
-                  <span>初测推进中</span>
-                  <p>覆盖 7 类视觉/物理扰动与 4 类泛化维度，适配层均已通过 0/0/0/0 反作弊审计。</p>
+                  <strong>LIBERO-Plus（7 类扰动）</strong>
+                  <span>已完成 · 57.1%</span>
+                  <p>Astra 16/28（指令/布局/噪声均 75%，p50 16.51 s）；DeepSeek 11/28（39.3%）。</p>
                 </article>
                 <article>
-                  <strong>RoboTwin 2.0 / RoboCasa</strong>
-                  <span>统一接口就绪</span>
-                  <p>共享同一套 RGB-D + SAM 3 感知与 C² 连续轨迹后端，支持跨仿真器无缝切换。</p>
+                  <strong>RoboDojo / RoboTwin / RoboCasa</strong>
+                  <span>多仿真联调中</span>
+                  <p>RoboDojo（IsaacSim 5.1 RTX 双臂）已跑通实机长轨迹；RoboTwin 2.0 与 RoboCasa 适配层终审修补中。</p>
                 </article>
               </div>
             </div>
@@ -830,6 +830,17 @@ source .env.local
     "tasks": 47,
     "perception": "纯 RGB-D + SAM 3",
     "status": "多机联调中"
+  },
+  "extended_benchmarks": {
+    "libero_pro": {
+      "astra_best": { "ok": 20, "total": 32, "rate": 62.5, "avg_s": 29.59, "succ_s": 19.24 },
+      "astra_fast": { "ok": 18, "total": 32, "rate": 56.2, "avg_s": 21.61, "succ_s": 10.25 },
+      "deepseek": { "ok": 14, "total": 32, "rate": 43.8, "avg_s": 74.48, "succ_s": 33.77 }
+    },
+    "libero_plus": {
+      "astra_best": { "ok": 16, "total": 28, "rate": 57.1, "avg_s": 27.67, "p50_s": 16.51, "succ_s": 16.61 },
+      "deepseek": { "ok": 11, "total": 28, "rate": 39.3, "avg_s": 85.81, "succ_s": 39.94 }
+    }
   },
   "intent": {
     "video": "./assets/demos/demo7_midflight_intent_override.mp4",

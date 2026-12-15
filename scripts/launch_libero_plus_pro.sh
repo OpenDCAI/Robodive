@@ -14,11 +14,33 @@ if [ -f "${REPO_ROOT}/.env.local" ]; then
   source "${REPO_ROOT}/.env.local"
 fi
 
+# Detect --benchmark libero_pro so custom LIBERO-Pro object assets auto-bind cleanly
+BENCHMARK_MODE="libero_plus"
+PREV_ARG=""
+for arg in "$@"; do
+  if [ "${PREV_ARG}" = "--benchmark" ]; then
+    BENCHMARK_MODE="${arg}"
+    break
+  fi
+  case "${arg}" in
+    --benchmark=*)
+      BENCHMARK_MODE="${arg#--benchmark=}"
+      break
+      ;;
+  esac
+  PREV_ARG="${arg}"
+done
+
 # Resolve LIBERO-Plus & LIBERO-Pro paths purely via environment variables
 : "${LIBERO_PLUS_ROOT:?Set LIBERO_PLUS_ROOT (e.g. in .env.local or env) to the pre-installed libero-plus root}"
 LIBERO_PLUS_PYTHON="${LIBERO_PLUS_PYTHON:-${LIBERO_PLUS_ROOT}/conda-libero-plus/bin/python}"
-LIBERO_PLUS_REPO="${LIBERO_PLUS_REPO:-${LIBERO_PLUS_ROOT}/repo}"
-LIBERO_PLUS_CONFIG="${LIBERO_PLUS_CONFIG:-${LIBERO_PLUS_ROOT}/config}"
+if [ "${BENCHMARK_MODE}" = "libero_pro" ] && [ -n "${LIBERO_PRO_REPO:-}" ] && [ -d "${LIBERO_PRO_REPO}" ]; then
+  ACTIVE_LIBERO_REPO="${LIBERO_PRO_REPO}"
+  ACTIVE_LIBERO_CONFIG="${LIBERO_PRO_CONFIG:-${LIBERO_PLUS_ROOT}/config}"
+else
+  ACTIVE_LIBERO_REPO="${LIBERO_PLUS_REPO:-${LIBERO_PLUS_ROOT}/repo}"
+  ACTIVE_LIBERO_CONFIG="${LIBERO_PLUS_CONFIG:-${LIBERO_PLUS_ROOT}/config}"
+fi
 LIBERO_PLUS_EXTRA_SITE="${LIBERO_PLUS_EXTRA_SITE:-${REPO_ROOT}/.libero_plus_site}"
 MAGICK_HOME="${MAGICK_HOME:-${LIBERO_PLUS_ROOT}/conda-imagemagick}"
 
@@ -26,22 +48,22 @@ if [ ! -x "${LIBERO_PLUS_PYTHON}" ]; then
   echo "ERROR: LIBERO_PLUS_PYTHON not executable: ${LIBERO_PLUS_PYTHON}" >&2
   exit 1
 fi
-if [ ! -d "${LIBERO_PLUS_REPO}" ]; then
-  echo "ERROR: LIBERO_PLUS_REPO directory not found: ${LIBERO_PLUS_REPO}" >&2
+if [ ! -d "${ACTIVE_LIBERO_REPO}" ]; then
+  echo "ERROR: ACTIVE_LIBERO_REPO directory not found: ${ACTIVE_LIBERO_REPO}" >&2
   exit 1
 fi
 
-# Override base LIBERO_REPO / LIBERO_CONFIG_PATH strictly to LIBERO-Plus!
-export LIBERO_REPO="${LIBERO_PLUS_REPO}"
-export LIBERO_CONFIG_PATH="${LIBERO_PLUS_CONFIG}"
-export LIBERO_PLUS_REPO
+# Override base LIBERO_REPO / LIBERO_CONFIG_PATH strictly to the active benchmark repo!
+export LIBERO_REPO="${ACTIVE_LIBERO_REPO}"
+export LIBERO_CONFIG_PATH="${ACTIVE_LIBERO_CONFIG}"
+export LIBERO_PLUS_REPO="${LIBERO_PLUS_REPO:-${LIBERO_PLUS_ROOT}/repo}"
 export MAGICK_HOME
 export PYTHONNOUSERSITE=1
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
-export LP_NUM_THREADS="${LP_NUM_THREADS:-8}"
+export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
 
 # Mesa software EGL + ImageMagick library paths (preserving existing LD_LIBRARY_PATH)
 EXTRA_LD=""
@@ -61,7 +83,7 @@ if [ -n "${EXTRA_LD}" ]; then
   export LD_LIBRARY_PATH="${EXTRA_LD}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 
-EXTRA_PY="${LIBERO_PLUS_REPO}:${REPO_ROOT}/src"
+EXTRA_PY="${ACTIVE_LIBERO_REPO}:${REPO_ROOT}/src"
 if [ -d "${LIBERO_PLUS_EXTRA_SITE}" ]; then
   EXTRA_PY="${LIBERO_PLUS_EXTRA_SITE}:${EXTRA_PY}"
 fi

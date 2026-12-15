@@ -307,6 +307,88 @@ class TestRoboDojoAdapter(unittest.TestCase):
         pt_unproj = T_fc[:3, :3] @ pt_c + T_fc[:3, 3]
         self.assertLess(float(np.linalg.norm(pt_unproj - pt_f)), 0.008)
 
+        # Verify thin 2.1mm ceramic rim holds while 0.0mm air-close is empty; ready_pose_tcp exported
+        self.assertAlmostEqual(env.empty_grasp_width, 0.0012, places=4)
+        self.assertIn("ready_pose_tcp", obs)
+        self.assertEqual(set(obs["ready_pose_tcp"].keys()), {"left", "right"})
+        ok_hi_ik, err_hi_ik = env.check_ik_reachable([0.368, 0.215, 0.260], [math.pi, 0.0, 0.0])
+        self.assertTrue(ok_hi_ik, f"High-z IK should converge cleanly, got err={err_hi_ik}")
+
+        # Verify A1 non-target robot isolation in _LiveRoboDojoBackend.apply_joint_targets:
+        # non-target robots in rm.robot_list must NEVER have encoders read or commands issued!
+        import types
+        class _FakeRobot:
+            def __init__(self, rtype: str, aname: str, gname: str) -> None:
+                self.type = rtype
+                self.arm_name = aname
+                self.gripper_name = gname
+                self.robot_name = "x5"
+                self.default_root_pos = [0.3, -0.45, 0.765]
+                self.default_root_rot = [0.70710678, 0.0, 0.0, 0.70710678]
+                self.gripper_bias = 0.145
+                self.gripper_scale = [-0.01, 0.044]
+                self.gripper_move = {"sign": 1.0, "mimic": ["joint8", 1.0, 0.0]}
+                self.camera = []
+
+        target_r = _FakeRobot("target", "right_arm", "right_gripper")
+        foreign_r = _FakeRobot("support", "support_arm0", "support_gripper0")
+        touched_robots: List[str] = []
+        sent_keys: List[str] = []
+
+        class _FakeRM:
+            robot_list = [target_r, foreign_r]
+            def get_joint(self, robot, env_idx_list=None):
+                touched_robots.append(robot.arm_name)
+                if robot.type != "target":
+                    raise AssertionError("Non-target robot encoder was read!")
+                return [np.zeros(6, dtype=np.float64)]
+            def get_end_effector_real_val(self, robot, env_idx_list=None):
+                touched_robots.append(robot.arm_name)
+                if robot.type != "target":
+                    raise AssertionError("Non-target robot gripper encoder was read!")
+                return [np.zeros(2, dtype=np.float64)]
+            def process_name(self, name):
+                return name + "_joint_state"
+
+        class _FakeTaskEnv:
+            robot_manager = _FakeRM()
+            def step(self, metas):
+                for m in metas:
+                    sent_keys.extend(list(m.data.keys()))
+            def sim_step(self, render=False):
+                pass
+
+        # Provide lightweight stub for env.robot_manager.control_manager.MetaControl
+        fake_ctrl_mod = types.ModuleType("env.robot_manager.control_manager")
+        class _MetaControl:
+            def __init__(self, d):
+                self.data = d
+        fake_ctrl_mod.MetaControl = _MetaControl  # type: ignore[attr-defined]
+        fake_env_mod = types.ModuleType("env")
+        fake_rm_mod = types.ModuleType("env.robot_manager")
+        saved_mods = {k: sys.modules.get(k) for k in ("env", "env.robot_manager", "env.robot_manager.control_manager")}
+        sys.modules["env"] = fake_env_mod
+        sys.modules["env.robot_manager"] = fake_rm_mod
+        sys.modules["env.robot_manager.control_manager"] = fake_ctrl_mod
+        try:
+            live_stub = object.__new__(robodojo_env._LiveRoboDojoBackend)
+            live_stub.task_env = _FakeTaskEnv()
+            live_stub.collect_interval = 2
+            live_stub._owned_target_robots = []
+            arms_out = live_stub.get_target_arms()
+            self.assertEqual(len(arms_out), 1)
+            live_stub.apply_joint_targets(
+                {"right_arm": (np.zeros(6), np.zeros(2))}, interpolation_steps=1, tick_reward_tracker=False
+            )
+            self.assertTrue(all(name == "right_arm" for name in touched_robots))
+            self.assertTrue(all("support" not in k for k in sent_keys))
+        finally:
+            for k, old in saved_mods.items():
+                if old is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = old
+
         # Verify symmetric kinematic workspace bounds derived strictly from calibrated mount + URDF reach
         self.assertAlmostEqual(env.workspace_x_bounds[0], -env.workspace_x_bounds[1], places=5)
         self.assertAlmostEqual(env.workspace_y_bounds[0], -env.workspace_y_bounds[1], places=5)
@@ -382,6 +464,62 @@ class TestRoboDojoAdapter(unittest.TestCase):
         self.assertTrue(env_floor.support_plane_valid)
         self.assertAlmostEqual(env_floor.table_z_world, 0.765, places=2)
         self.assertGreater(float(env_floor.support_plane_normal[2]), 0.98)
+
+        # Verify live XY-matched support elevation rise (+20mm) immediately raises active safety floor & obs!
+        backend_rise = _SyntheticDualX5Backend(table_z_world=0.765, valid_depth=True)
+        env_rise = RoboDojoHarnessEnv(task_name="stack_bowls", backend=backend_rise)
+        env_rise.reset()
+        self.assertTrue(env_rise.support_plane_valid)
+        backend_rise.table_z_world = 0.785  # +20mm surface rise
+        obs_rise = env_rise.get_observation(render_depth=True)
+        self.assertTrue(env_rise.support_plane_valid)
+        self.assertAlmostEqual(obs_rise["support_plane_z"], 0.020, places=3)
+        self.assertGreaterEqual(obs_rise["z_table_safe"], 0.034)
+        # z_frame=0.025m would have passed fixed 0.015m, but MUST fail against live 0.020 + 0.015 = 0.035m!
+        with self.assertRaises(ValueError):
+            env_rise.step_controller([0.35, 0.0, 0.025, math.pi, 0.0, 0.0], gripper=1.0)
+
+        # Verify bounded depth freshness auto-refreshes mid-macro when live depth is healthy
+        # AND strictly fails closed with RuntimeError when live depth fails during stale refresh!
+        env_rise.max_depth_validation_age_steps = 2
+        env_rise._sim_steps_total = env_rise._support_plane_last_validated_step + 3
+        st_auto = env_rise.step_controller([0.35, 0.0, 0.15, math.pi, 0.0, 0.0], gripper=1.0)
+        self.assertTrue(env_rise.support_plane_valid)
+        self.assertEqual(env_rise._support_plane_last_validated_step, env_rise._sim_steps_total - 1)
+        self.assertTrue(np.isfinite(st_auto.pos_error))
+        # Now drop depth + expire age -> auto-refresh MUST fail closed!
+        backend_rise.valid_depth = False
+        env_rise._sim_steps_total = env_rise._support_plane_last_validated_step + 3
+        with self.assertRaises(RuntimeError):
+            env_rise.step_controller([0.35, 0.0, 0.15, math.pi, 0.0, 0.0], gripper=1.0)
+        with self.assertRaises(RuntimeError):
+            env_rise.park_arms_home()
+
+        # Verify atomic revocation: an exception during get_observation capture MUST immediately
+        # revoke support_plane_valid so subsequent step_controller refuses actuation!
+        backend_exc = _SyntheticDualX5Backend(table_z_world=0.765, valid_depth=True)
+        env_exc = RoboDojoHarnessEnv(task_name="stack_bowls", backend=backend_exc)
+        env_exc.reset()
+        self.assertTrue(env_exc.support_plane_valid)
+        def _boom_cap():
+            raise RuntimeError("simulated camera disconnect")
+        backend_exc.capture_cameras = _boom_cap  # type: ignore[method-assign]
+        with self.assertRaises(RuntimeError):
+            env_exc.get_observation(render_depth=True)
+        self.assertFalse(env_exc.support_plane_valid)
+        with self.assertRaises(RuntimeError):
+            env_exc.step_controller([0.35, 0.0, 0.15, math.pi, 0.0, 0.0], gripper=1.0)
+
+        # Verify live get_observation(render_depth=True) revalidates depth and fails closed on mid-episode depth drop!
+        backend_drop = _SyntheticDualX5Backend(table_z_world=0.765, valid_depth=True)
+        env_drop = RoboDojoHarnessEnv(task_name="stack_bowls", backend=backend_drop)
+        env_drop.reset()
+        self.assertTrue(env_drop.support_plane_valid)
+        backend_drop.valid_depth = False
+        env_drop.get_observation(render_depth=True)
+        self.assertFalse(env_drop.support_plane_valid)
+        with self.assertRaises(RuntimeError):
+            env_drop.step_controller([0.35, 0.0, 0.15, math.pi, 0.0, 0.0], gripper=1.0)
 
         # Verify tilted ramp (30 deg) fails closed (non-horizontal normal rejected by PCA!)
         backend_tilt = _SyntheticDualX5Backend(table_z_world=0.765, valid_depth=True)
@@ -609,9 +747,10 @@ class TestRoboDojoAdapter(unittest.TestCase):
             ):
                 with self.assertRaises(PermissionError):
                     getattr(env_proxy, blocked)
-            # Closure encapsulation: _env is NOT an attribute on proxy
+            # Closure encapsulation: _env is NOT an attribute and wrapped methods have NO __self__
             with self.assertRaises(AttributeError):
                 object.__getattribute__(env_proxy, "_env")
+            self.assertFalse(hasattr(env_proxy.get_tcp_pose, "__self__"))
             self.assertIsNone(getattr(env_proxy, "fast_ctrl", None))
             self.assertFalse(hasattr(env_proxy, "_get_tcp_pos_and_mat"))
             self.assertGreater(float(env_proxy.control_freq), 10.0)

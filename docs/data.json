@@ -472,6 +472,17 @@
     "perception": "纯 RGB-D + SAM 3",
     "status": "多机联调中"
   },
+  "extended_benchmarks": {
+    "libero_pro": {
+      "astra_best": { "ok": 20, "total": 32, "rate": 62.5, "avg_s": 29.59, "succ_s": 19.24 },
+      "astra_fast": { "ok": 18, "total": 32, "rate": 56.2, "avg_s": 21.61, "succ_s": 10.25 },
+      "deepseek": { "ok": 14, "total": 32, "rate": 43.8, "avg_s": 74.48, "succ_s": 33.77 }
+    },
+    "libero_plus": {
+      "astra_best": { "ok": 16, "total": 28, "rate": 57.1, "avg_s": 27.67, "p50_s": 16.51, "succ_s": 16.61 },
+      "deepseek": { "ok": 11, "total": 28, "rate": 39.3, "avg_s": 85.81, "succ_s": 39.94 }
+    }
+  },
   "intent": {
     "video": "./assets/demos/demo7_midflight_intent_override.mp4",
     "frames": [

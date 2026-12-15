@@ -47,6 +47,17 @@
 
 - GPT-6.2 Astra 严格零作弊跨轮累计独立解出 **37/40（92.5%）**；完整报告见 [`outputs/benchmark/report.md`](outputs/benchmark/report.md)。
 
+### 泛化与抗扰动新榜：LIBERO-Plus & LIBERO-Pro（严格零作弊）
+
+| 新开基准榜单 | 模型 | 完赛完成率 | 平均耗时 / 成功均耗时 | 关键分项亮点 | 报告 |
+|---|---|---:|---:|---|---|
+| **LIBERO-Pro**（4 类泛化 · 32 题） | **GPT-6.2 Astra** | **62.5% (20/32)** | 29.59 s / 19.24 s（提速轮 56.2% @ **21.61 s / 成功均 10.25 s**） | 语言泛化 **87.5% (7/8)**；`spatial` **8/8 (100% @ 6.99 s)**；swap/task 62.5% | [`outputs/libero_pro/report.md`](outputs/libero_pro/report.md) |
+| **LIBERO-Pro**（32 题） | **DeepSeek-V4.1-Flash** | **43.8% (14/32)** | 74.48 s / 33.77 s（提速轮成功均 **15.82 s**） | 4 类泛化全部跑通，语言与任务泛化均达 50% | — |
+| **LIBERO-Plus**（7 类扰动 · 28 题） | **GPT-6.2 Astra** | **57.1% (16/28)** | 27.67 s（p50 **16.51 s**） / **16.61 s** | 指令 **75%**、物体布局 **75%**、传感器噪声 **75%**；`spatial`/`object` 均 **71.4%** | [`outputs/libero_plus/report.md`](outputs/libero_plus/report.md) |
+| **LIBERO-Plus**（28 题） | **DeepSeek-V4.1-Flash** | **39.3% (11/28)** | 85.81 s / 39.94 s | 覆盖全部 7 类视觉/物理扰动基准 | — |
+
+> *其余扩展仿真器进度：**RoboTwin 2.0** 已跑通双臂 `demo_clean` 冒烟（2/2）与首轮开发测（12/32 = 37.5%），**RoboDojo（IsaacSim 5.1 RTX）** 已跑通真实双臂长轨迹，**RoboCasa** 已完成接口接通；三者适配层正在完成反作弊终审，待 `0/0/0/0 PASS` 后再发布正式榜。*
+
 ### 同任务四路受控消融（10 个匹配任务 × 4 策略）
 
 | 控制策略 | 完成率 | 平均耗时 | 轮间可见停顿 | Prompt Cache 命中 | 关键特性 |
@@ -95,7 +106,7 @@
 │   └── astra_hack_auditor.py   # 独立反作弊静态审计器
 ├── scripts/                    # 视觉服务集群与多基准启动脚本
 ├── tests/                      # 控制器、OTG、三时钟与各仿真环境单测
-├── outputs/                    # 精简保留：最新 benchmark / ablation / audit / demos
+├── outputs/                    # 精简保留：最新 benchmark / ablation / libero_plus / libero_pro / audit / demos
 └── docs/                       # 静态交互式展示站（可直接部署至 GitHub Pages）
 ```
 

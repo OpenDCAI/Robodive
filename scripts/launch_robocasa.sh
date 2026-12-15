@@ -22,8 +22,11 @@ MODEL="${SKYDIVE_MODEL:-openai/gpt-6.2-astra}"
 LOOP_MODE="${SKYDIVE_LOOP_MODE:-streaming_v4}"
 VISION_BASE_PORT="${VISION_BASE_PORT:-18900}"
 
-# Keep temporary files & caches on node-local /var/tmp, NEVER /dev/shm
-CACHE_ROOT="${ROBOCASA_CACHE_ROOT:-/var/tmp/skydive-robocasa-cache}"
+# Private per-run temporary cache under node-local /var/tmp (chmod 700, NEVER /dev/shm)
+CACHE_BASE="${ROBOCASA_CACHE_BASE:-/var/tmp}"
+CACHE_ROOT="$(mktemp -d "${CACHE_BASE}/skydive-robocasa-XXXXXX")"
+chmod 700 "$CACHE_ROOT"
+trap 'rm -rf "$CACHE_ROOT"' EXIT
 mkdir -p "$CACHE_ROOT/tmp" "$CACHE_ROOT/xdg" "$CACHE_ROOT/numba"
 
 export PYTHONNOUSERSITE=1
@@ -45,7 +48,7 @@ if [ -n "${MESA_DIR:-}" ] && [ -d "$MESA_DIR/lib" ] && [ "${ROBOCASA_USE_MESA:-1
   export EGL_PLATFORM="${EGL_PLATFORM:-surfaceless}"
   export GALLIUM_DRIVER="${GALLIUM_DRIVER:-llvmpipe}"
   export LIBGL_ALWAYS_SOFTWARE="${LIBGL_ALWAYS_SOFTWARE:-1}"
-  export LP_NUM_THREADS="${LP_NUM_THREADS:-8}"
+  export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
 else
   export MUJOCO_GL="${MUJOCO_GL:-egl}"
 fi
@@ -59,7 +62,7 @@ export PYTHONPATH="$EXTRA_PY_PATHS${PYTHONPATH:+:$PYTHONPATH}"
 cd "$ROOT"
 echo "[launch_robocasa] model=$MODEL loop=$LOOP_MODE vision_base_port=$VISION_BASE_PORT"
 
-exec "$ROBOCASA_PY" -u "$ROOT/src/eval_robocasa.py" \
+"$ROBOCASA_PY" -u "$ROOT/src/eval_robocasa.py" \
   --model "$MODEL" \
   --loop-mode "$LOOP_MODE" \
   --perception-mode visual_rgbd \
