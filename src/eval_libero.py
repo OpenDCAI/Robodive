@@ -1,16 +1,19 @@
-"""Skydive-RUA LIBERO Benchmark Runner, Controlled Ablation Harness & Report Generator.
+"""Skydive-RUA v3 (Real2Real · Zero Sim Oracle) LIBERO Benchmark & Ablation Runner.
 
 Supports:
-- Smoke & diagnostic sweeps across all 4 LIBERO suites (libero_spatial, libero_object, libero_goal, libero_10)
-- Full 4-Suite Skydive-RUA benchmark (40 tasks x multiple trials) with optional parallel subprocess workers (--workers N)
+- Strict real-robot perception mode by default: `--perception-mode visual_rgbd` (`allow_sim_oracle=False`),
+  paired with GPU visual perception servers (`src/vision_server.py` + `src/visual_perception.py`).
+- Multi-GPU parallel execution (`--gpus 0,1,2,3,4,5,6,7`, `--vision-base-port 18900`), binding each
+  worker to its dedicated GPU and vision server port (`http://127.0.0.1:<base_port + gpu_id>`).
+- Full 4-Suite LIBERO sweeps (`--suite all4`: libero_spatial, libero_object, libero_goal, libero_10;
+  single or multi-trial e.g. 40 tasks x 3-5 init states = 120-200 episodes).
 - Controlled 3-way Ablation Study on identical (suite, task_id, init_state_id, seed):
     - A0_single_move_legacy : max_phases_per_turn=1, no preview/watchdog/escalation/lookahead (low only)
     - A1_multimove_4phase   : max_phases_per_turn=4, active 3D + prompt cache, no preview/watchdog/escalation/lookahead (low only)
-    - A2_skydive_rua_full   : full Skydive-RUA (max_phases_per_turn=8 + Reachability-Aware 3D Affordance + Gateway Preview
-                              + Watchdog + Dual-Tier low/high + Lookahead Async Prefetch)
-    - Legacy aliases: A0_baseline_single_move, A1_multimove_3d, A2_full_skydive, A0_no_3d
+    - A2_skydive_rua_full   : full Skydive-RUA (max_phases_per_turn=8 + Pure Visual RGB-D 3D Affordance
+                              + Gateway Preview + Watchdog + Multi-Tier minimal/low/high Escalation + Lookahead)
 - Crash-safe atomic per-episode JSON saving + --resume + --recompute-report
-- Automated failure diagnosis + host resource health telemetry (RAM <85%, /dev/shm <85%, GPU 0 reserve intact)
+- Automated failure diagnosis + System resource guard (RAM <85%, /dev/shm <85%, GPU telemetry)
 """
 
 from __future__ import annotations
@@ -27,8 +30,9 @@ import subprocess
 import sys
 import time
 import traceback
+import urllib.request
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -63,7 +67,7 @@ def build_ablation_config(
             enable_lookahead=False,
             enable_active_3d=True,
             max_phases_per_turn=1,
-            max_tokens=min(max_tokens, 300),
+            max_tokens=min(max_tokens, 320),
             force_effort="low",
             stop_on_env_success=stop_on_env_success,
             verbose=verbose,
@@ -77,7 +81,7 @@ def build_ablation_config(
             enable_lookahead=False,
             enable_active_3d=False,
             max_phases_per_turn=1,
-            max_tokens=min(max_tokens, 300),
+            max_tokens=min(max_tokens, 320),
             force_effort="low",
             stop_on_env_success=stop_on_env_success,
             verbose=verbose,
@@ -137,15 +141,13 @@ SUITE_ORDER = ["libero_spatial", "libero_object", "libero_goal", "libero_10"]
 
 
 # ---------------------------------------------------------------------------
-# Host Resource Health Telemetry (RAM, /dev/shm, GPU 0)
+# System Resource Health Telemetry & Guard (RAM, /dev/shm, Multi-GPU)
 # ---------------------------------------------------------------------------
 
-def sample_host_resources() -> Dict[str, Any]:
-    """Capture host resource compliance snapshot: hostname, RAM %, /dev/shm %, GPU 0 util/VRAM."""
+def sample_system_resources(gpu_ids: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+    """Capture system resource snapshot: RAM %, /dev/shm %, and GPU util/VRAM."""
     info: Dict[str, Any] = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "hostname": socket.gethostname(),
-        "user": os.environ.get("USER", "root"),
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "tmux_session": os.environ.get("TMUX_SESSION_NAME", ""),
     }
@@ -178,29 +180,40 @@ def sample_host_resources() -> Dict[str, Any]:
         info["shm_error"] = str(exc)
 
     try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "-i",
-                "0",
-                "--query-gpu=name,utilization.gpu,memory.used,memory.total",
-                "--format=csv,noheader,nounits",
-            ],
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=5,
-        ).strip()
-        parts = [p.strip() for p in out.split(",")]
-        if len(parts) >= 4:
-            mem_used = float(parts[2])
-            mem_tot = float(parts[3])
-            info["gpu0_name"] = parts[0]
-            info["gpu0_util_pct"] = float(parts[1])
-            info["gpu0_mem_used_mib"] = mem_used
-            info["gpu0_mem_total_mib"] = mem_tot
-            info["gpu0_mem_pct"] = round((mem_used / mem_tot) * 100.0, 2) if mem_tot > 0 else 0.0
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader,nounits",
+        ]
+        if gpu_ids:
+            cmd.extend(["-i", ",".join(str(g) for g in gpu_ids)])
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=5).strip()
+        gpus: List[Dict[str, Any]] = []
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 5:
+                mem_used = float(parts[3])
+                mem_tot = float(parts[4])
+                gpus.append({
+                    "index": int(parts[0]),
+                    "name": parts[1],
+                    "util_pct": float(parts[2]),
+                    "mem_used_mib": mem_used,
+                    "mem_total_mib": mem_tot,
+                    "mem_pct": round((mem_used / mem_tot) * 100.0, 2) if mem_tot > 0 else 0.0,
+                })
+        info["gpus"] = gpus
+        if gpus:
+            info["gpu_count"] = len(gpus)
+            info["gpu_min_util_pct"] = min(g["util_pct"] for g in gpus)
+            info["gpu_min_mem_pct"] = min(g["mem_pct"] for g in gpus)
+            info["gpu_max_mem_mib"] = max(g["mem_used_mib"] for g in gpus)
+            info["gpu0_util_pct"] = gpus[0]["util_pct"]
+            info["gpu0_mem_used_mib"] = gpus[0]["mem_used_mib"]
+            info["gpu0_mem_total_mib"] = gpus[0]["mem_total_mib"]
+            info["gpu0_mem_pct"] = gpus[0]["mem_pct"]
     except Exception as exc:
-        info["gpu0_error"] = str(exc)
+        info["gpu_error"] = str(exc)
 
     info["compliant_ram_shm"] = (
         info.get("ram_used_pct", 0.0) < 85.0
@@ -210,13 +223,31 @@ def sample_host_resources() -> Dict[str, Any]:
 
 
 def check_resource_guard_or_abort(snapshot: Dict[str, Any]) -> None:
-    """Enforce host 85% RAM / /dev/shm soft ceiling before launching the next episode."""
+    """Enforce 85% RAM / /dev/shm soft ceiling before launching the next episode."""
     ram_pct = float(snapshot.get("ram_used_pct", 0.0))
     shm_pct = float(snapshot.get("shm_used_pct_cap", 0.0))
     if ram_pct >= 85.0 or shm_pct >= 85.0:
         raise RuntimeError(
-            f"HOST RESOURCE GUARD ABORT: RAM={ram_pct:.1f}% /dev/shm={shm_pct:.1f}% (>=85% threshold!)"
+            f"RESOURCE GUARD ABORT: RAM={ram_pct:.1f}% /dev/shm={shm_pct:.1f}% (>=85% threshold!)"
         )
+
+
+def check_vision_servers(gpu_ids: Sequence[int], base_port: int, timeout_s: float = 3.0) -> Dict[int, bool]:
+    """Ping http://127.0.0.1:<base_port + gpu_id>/health for each target GPU."""
+    status: Dict[int, bool] = {}
+    for g in gpu_ids:
+        url = f"http://127.0.0.1:{base_port + g}/health"
+        ok = False
+        try:
+            req = urllib.request.Request(url, method="GET")
+            # Bypass any external HTTP proxy for localhost health checks
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=timeout_s) as resp:
+                ok = 200 <= resp.status < 300
+        except Exception:
+            ok = False
+        status[g] = ok
+    return status
 
 
 # ---------------------------------------------------------------------------
@@ -224,7 +255,7 @@ def check_resource_guard_or_abort(snapshot: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 def parse_id_list(spec: str, n_tasks: int = 10) -> List[int]:
-    """Parse 'all', '0,1,2', or '0-4,7' into sorted unique task IDs."""
+    """Parse 'all', '0,1,2', or '0-4,7' into sorted unique IDs."""
     s = spec.strip().lower()
     if s in ("all", "*"):
         return list(range(n_tasks))
@@ -241,6 +272,15 @@ def parse_id_list(spec: str, n_tasks: int = 10) -> List[int]:
     return sorted(set(out))
 
 
+def parse_gpu_list(spec: Optional[str]) -> List[int]:
+    if not spec:
+        env_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "0").strip()
+        if not env_cvd:
+            return [0]
+        return [int(x.strip()) for x in env_cvd.split(",") if x.strip().isdigit()]
+    return parse_id_list(spec, n_tasks=8)
+
+
 def parse_suite_specs(
     mode: str,
     suite: str,
@@ -251,7 +291,6 @@ def parse_suite_specs(
     """Build ordered list of (suite_name, task_id, init_state_id) episodes."""
     episodes: List[Tuple[str, int, int]] = []
     if suite_spec:
-        # Format: "libero_spatial:0-9:2;libero_object:0,4,9:1" (use ';' between suites; ',' also works if tasks have no commas)
         sep = ";" if ";" in suite_spec else ","
         for item in suite_spec.split(sep):
             item = item.strip()
@@ -291,7 +330,14 @@ def parse_suite_specs(
     return episodes
 
 
-def _construct_env(LiberoHarnessEnv: Any, suite_name: str, task_id: int, init_state_id: int, seed: int) -> Any:
+def _construct_env(
+    LiberoHarnessEnv: Any,
+    suite_name: str,
+    task_id: int,
+    init_state_id: int,
+    seed: int,
+    allow_sim_oracle: bool,
+) -> Any:
     sig = inspect.signature(LiberoHarnessEnv.__init__)
     params = sig.parameters
     kwargs: Dict[str, Any] = {}
@@ -309,6 +355,8 @@ def _construct_env(LiberoHarnessEnv: Any, suite_name: str, task_id: int, init_st
         kwargs["init_state_idx"] = init_state_id
     if "seed" in params:
         kwargs["seed"] = seed
+    if "allow_sim_oracle" in params:
+        kwargs["allow_sim_oracle"] = allow_sim_oracle
 
     env = LiberoHarnessEnv(**kwargs)
     if hasattr(env, "reset"):
@@ -320,14 +368,53 @@ def _construct_env(LiberoHarnessEnv: Any, suite_name: str, task_id: int, init_st
     return env
 
 
-def _construct_perception(Libero3DPerception: Any, env: Any) -> Any:
-    sig = inspect.signature(Libero3DPerception.__init__)
-    params = [p for k, p in sig.parameters.items() if k != "self"]
-    if any(p.name == "env" for p in params):
-        return Libero3DPerception(env=env)
-    if params and params[0].default is inspect.Parameter.empty:
-        return Libero3DPerception(env)
-    return Libero3DPerception()
+def _construct_perception(
+    perception_mode: str,
+    env: Any,
+    task_instruction: str,
+    vision_server_url: Optional[str],
+    concepts: Optional[List[str]] = None,
+) -> Any:
+    """Build either strict real-robot VisualRGBDPerception or diagnostic oracle Libero3DPerception."""
+    if perception_mode == "visual_rgbd":
+        from visual_perception import VisualRGBDPerception
+
+        sig = inspect.signature(VisualRGBDPerception.__init__)
+        params = sig.parameters
+        kwargs: Dict[str, Any] = {}
+        if "env" in params:
+            kwargs["env"] = env
+        if "task_instruction" in params:
+            kwargs["task_instruction"] = task_instruction
+        elif "instruction" in params:
+            kwargs["instruction"] = task_instruction
+        if "concepts" in params and concepts is not None:
+            kwargs["concepts"] = concepts
+        if vision_server_url:
+            for k in ("server_url", "vision_server_url", "endpoint", "url"):
+                if k in params:
+                    kwargs[k] = vision_server_url
+                    break
+        perc = VisualRGBDPerception(**kwargs)
+        # Allow post-init task instruction / concept binding if supported
+        if hasattr(perc, "set_task_instruction"):
+            perc.set_task_instruction(task_instruction)
+        elif hasattr(perc, "set_concepts") and concepts is not None:
+            perc.set_concepts(concepts)
+        return perc
+
+    if perception_mode == "oracle_sim":
+        from perception import Libero3DPerception
+
+        sig = inspect.signature(Libero3DPerception.__init__)
+        params = [p for k, p in sig.parameters.items() if k != "self"]
+        if any(p.name == "env" for p in params):
+            return Libero3DPerception(env=env)
+        if params and params[0].default is inspect.Parameter.empty:
+            return Libero3DPerception(env)
+        return Libero3DPerception()
+
+    raise ValueError(f"Unknown perception_mode '{perception_mode}'. Use 'visual_rgbd' or 'oracle_sim'.")
 
 
 def _extract_task_instruction(env: Any, suite_name: str, task_id: int) -> str:
@@ -453,6 +540,14 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     prev_ms = [float(t.get("preview_ms", 0.0)) for t in all_turns if float(t.get("preview_ms", 0.0)) > 0]
     vlm_ms = [float(t.get("vlm_wall_ms", 0.0)) for t in all_turns if float(t.get("vlm_wall_ms", 0.0)) > 0]
     ttft_ms = [float(t.get("vlm_ttft_ms", 0.0)) for t in all_turns if float(t.get("vlm_ttft_ms", 0.0)) > 0]
+    ep_exec_s = [
+        sum(float(t.get("exec_wall_ms", 0.0)) for t in (r.get("turns") or [])) / 1000.0
+        for r in records
+    ]
+    ep_vlm_s = [
+        sum(float(t.get("visible_pause_ms", 0.0)) for t in (r.get("turns") or [])) / 1000.0
+        for r in records
+    ]
     vis_ms = [
         float(t.get("visible_pause_ms", 0.0))
         for t in all_turns
@@ -469,9 +564,14 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     total_cached = sum(int(r.get("total_cached_tokens", 0)) for r in records)
     cache_ratio = (total_cached / total_prompt) if total_prompt > 0 else 0.0
 
-    low_turns = sum(int(r.get("low_tier_turns", 0)) for r in records)
-    high_turns = sum(int(r.get("high_tier_turns", 0)) for r in records)
-    tot_routed = low_turns + high_turns
+    # Support 2-tier (low/high) and 3-tier (minimal|none / low / high) routing telemetry directly from turns
+    min_turns = sum(1 for t in all_turns if str(t.get("reasoning_effort", "")).lower() in ("minimal", "none"))
+    low_turns = sum(1 for t in all_turns if str(t.get("reasoning_effort", "")).lower() == "low")
+    high_turns = sum(1 for t in all_turns if str(t.get("reasoning_effort", "")).lower() == "high")
+    if (min_turns + low_turns + high_turns) == 0:
+        low_turns = sum(int(r.get("low_tier_turns", 0)) for r in records)
+        high_turns = sum(int(r.get("high_tier_turns", 0)) for r in records)
+    tot_routed = min_turns + low_turns + high_turns
 
     prev_rej = sum(int(r.get("preview_rejections", 0)) for r in records)
     wd_empty = sum(int(r.get("watchdog_empty_grasp_count", 0)) for r in records)
@@ -523,7 +623,10 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         by_task[(str(r.get("suite", "")), int(r.get("task_id", -1)))].append(r)
 
     per_task = []
-    for (sname, tid), items in sorted(by_task.items(), key=lambda kv: (SUITE_ORDER.index(kv[0][0]) if kv[0][0] in SUITE_ORDER else 99, kv[0][0], kv[0][1])):
+    for (sname, tid), items in sorted(
+        by_task.items(),
+        key=lambda kv: (SUITE_ORDER.index(kv[0][0]) if kv[0][0] in SUITE_ORDER else 99, kv[0][0], kv[0][1]),
+    ):
         t_env = sum(1 for x in items if x.get("env_success"))
         t_strict = sum(1 for x in items if x.get("strict_finish_success"))
         per_task.append({
@@ -561,6 +664,8 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
         "avg_success_turns": round(_mean([float(r.get("total_turns", 0)) for r in succ_records]), 2),
         "avg_sim_steps": round(_mean([float(r.get("total_sim_steps", 0)) for r in records]), 1),
         "avg_wall_s": round(_mean([float(r.get("total_wall_s", 0.0)) for r in records]), 2),
+        "avg_exec_s": round(_mean(ep_exec_s), 2),
+        "avg_visible_pause_total_s": round(_mean(ep_vlm_s), 2),
         "avg_success_wall_s": round(_mean([float(r.get("total_wall_s", 0.0)) for r in succ_records]), 2),
         "p50_wall_s": round(_pct([float(r.get("total_wall_s", 0.0)) for r in records], 0.50), 2),
         "latency_ms": {
@@ -585,8 +690,10 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             "hit_ratio": round(cache_ratio, 4),
         },
         "routing": {
+            "minimal_tier_turns": min_turns,
             "low_tier_turns": low_turns,
             "high_tier_turns": high_turns,
+            "minimal_ratio": round(min_turns / tot_routed, 4) if tot_routed > 0 else 0.0,
             "low_ratio": round(low_turns / tot_routed, 4) if tot_routed > 0 else 0.0,
             "high_ratio": round(high_turns / tot_routed, 4) if tot_routed > 0 else 0.0,
         },
@@ -614,8 +721,8 @@ def build_summary_and_report(
     all_records: List[Dict[str, Any]],
     *,
     run_meta: Optional[Dict[str, Any]] = None,
-    host_start: Optional[Dict[str, Any]] = None,
-    host_end: Optional[Dict[str, Any]] = None,
+    sys_start: Optional[Dict[str, Any]] = None,
+    sys_end: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], str]:
     by_cond: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in all_records:
@@ -643,7 +750,6 @@ def build_summary_and_report(
                 )
                 for c in ordered_conds
             }
-            # Compute speedup relative to first condition (baseline A0)
             base_c = ordered_conds[0]
             base_wall = mc_dict[base_c]["avg_wall_s"]
             base_turns = mc_dict[base_c]["avg_turns"]
@@ -655,18 +761,23 @@ def build_summary_and_report(
             matched_ablation["baseline_condition"] = base_c
             matched_ablation["conditions"] = mc_dict
 
+    perc_modes = sorted({str(r.get("perception_mode", "visual_rgbd")) for r in all_records})
+
     summary = {
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "perception_modes": perc_modes,
         "run_meta": run_meta or {},
-        "host_resources": {
-            "start": host_start,
-            "end": host_end,
+        "system_resources": {
+            "start": sys_start,
+            "end": sys_end,
         },
         "conditions": conditions_summary,
         "matched_ablation": matched_ablation,
         "episodes_index": [
             {
                 "condition": r.get("condition"),
+                "perception_mode": r.get("perception_mode", "visual_rgbd"),
+                "allow_sim_oracle": r.get("allow_sim_oracle", False),
                 "suite": r.get("suite"),
                 "task_id": r.get("task_id"),
                 "init_state_id": r.get("init_state_id"),
@@ -685,23 +796,24 @@ def build_summary_and_report(
     }
 
     md: List[str] = []
-    md.append("# Skydive-RUA — LIBERO Benchmark & Ablation Report")
+    mode_tag = "PURE VISUAL RGB-D + SAM3 (0% SIM ORACLE)" if perc_modes == ["visual_rgbd"] else ", ".join(perc_modes)
+    md.append(f"# Skydive-RUA v3 — LIBERO Benchmark & Ablation Report ({mode_tag})")
     md.append("")
     md.append(f"- **Generated (UTC)**: `{summary['generated_utc']}`")
     if run_meta:
         md.append(
-            f"- **Mode**: `{run_meta.get('mode', '')}` | **Model**: `{run_meta.get('model', 'openai/gpt-6.2-astra')}` | "
-            f"**Output Dir**: `{output_dir}`"
+            f"- **Perception**: `{mode_tag}` | **Mode**: `{run_meta.get('mode', '')}` | "
+            f"**Model**: `{run_meta.get('model', 'openai/gpt-6.2-astra')}` | "
+            f"**GPUs**: `{run_meta.get('gpus', [0])}`"
         )
     md.append("")
 
-    # 1. Top-Level Headline Table (Completion Rate + Completion Time!)
     md.append("## 1. Headline Metrics: Completion Rate & Completion Time")
     md.append("")
     md.append(
-        "| Condition | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Success Time (s) | Avg VLM Turns | "
+        "| Condition | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Exec / Pause (s) | Avg VLM Turns | "
         "Perception (ms) | Preview (ms) | VLM Wall (ms) | TTFT (ms) | Lookahead Hidden (ms) | "
-        "**Visible Pause (ms)** | Cache Hit | Low / High | Watchdog (Empty/Coll) | Preview Rej |"
+        "**Visible Pause (ms)** | Cache Hit | Min/Low/High | Watchdog (Empty/Coll) | Preview Rej |"
     )
     md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for c in ordered_conds:
@@ -710,31 +822,42 @@ def build_summary_and_report(
         pc = s["prompt_cache"]
         rt = s["routing"]
         sw = s["safety_and_watchdog"]
+        if rt["minimal_tier_turns"] > 0:
+            tier_str = (
+                f"{rt['minimal_ratio']*100:.0f}%/{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% "
+                f"({rt['minimal_tier_turns']}/{rt['low_tier_turns']}/{rt['high_tier_turns']})"
+            )
+        else:
+            tier_str = (
+                f"0%/{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% "
+                f"(0/{rt['low_tier_turns']}/{rt['high_tier_turns']})"
+            )
         md.append(
             f"| `{c}` | {s['n_episodes']} | "
             f"**{s['env_success_rate']*100:.1f}%** ({s['env_success_count']}/{s['n_episodes']}) | "
             f"**{s['avg_wall_s']:.2f}s** (p50 {s['p50_wall_s']:.1f}s) | "
-            f"{s['avg_success_wall_s']:.2f}s | "
+            f"{s['avg_exec_s']:.2f}s / {s['avg_visible_pause_total_s']:.2f}s | "
             f"{s['avg_turns']:.2f} | "
             f"{lat['perception_mean']:.1f} | {lat['preview_mean']:.1f} | "
             f"{lat['vlm_wall_mean']:.0f} | {lat['vlm_ttft_mean']:.0f} | "
             f"{lat['lookahead_hidden_mean_all_turns']:.0f} (used: {lat['lookahead_hidden_mean_when_used']:.0f}) | "
             f"**{lat['visible_pause_mean']:.0f}** (p50 {lat['visible_pause_p50']:.0f}) | "
-            f"{pc['hit_ratio']*100:.1f}% | "
-            f"{rt['low_ratio']*100:.0f}%/{rt['high_ratio']*100:.0f}% ({rt['low_tier_turns']}/{rt['high_tier_turns']}) | "
+            f"{pc['hit_ratio']*100:.1f}% | {tier_str} | "
             f"{sw['watchdog_empty_grasp_count']}/{sw['watchdog_collision_count']} | "
             f"{sw['preview_rejections']} |"
         )
     md.append("")
 
-    # 2. Per-Suite Breakdown (when >=1 condition has suites)
     md.append("## 2. Per-Suite LIBERO Breakdown (Completion Rate & Completion Time)")
     md.append("")
     for c in ordered_conds:
         s = conditions_summary[c]
         md.append(f"### Condition: `{c}`")
         md.append("")
-        md.append("| Suite | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Success Time (s) | Avg VLM Turns | VLM Wall (ms) | Visible Pause (ms) |")
+        md.append(
+            "| Suite | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Success Time (s) | "
+            "Avg VLM Turns | VLM Wall (ms) | Visible Pause (ms) |"
+        )
         md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for ps in s["per_suite"]:
             md.append(
@@ -747,11 +870,11 @@ def build_summary_and_report(
             f"| **OVERALL** | **{s['n_episodes']}** | "
             f"**{s['env_success_rate']*100:.1f}% ({s['env_success_count']}/{s['n_episodes']})** | "
             f"**{s['avg_wall_s']:.2f}s** | **{s['avg_success_wall_s']:.2f}s** | "
-            f"**{s['avg_turns']:.2f}** | **{s['latency_ms']['vlm_wall_mean']:.0f}** | **{s['latency_ms']['visible_pause_mean']:.0f}** |"
+            f"**{s['avg_turns']:.2f}** | **{s['latency_ms']['vlm_wall_mean']:.0f}** | "
+            f"**{s['latency_ms']['visible_pause_mean']:.0f}** |"
         )
         md.append("")
 
-    # 3. Controlled Matched Ablation with Speedup Ratios
     if matched_ablation.get("common_episode_count", 0) > 0:
         mc = matched_ablation["conditions"]
         base_c = matched_ablation["baseline_condition"]
@@ -778,7 +901,6 @@ def build_summary_and_report(
             )
         md.append("")
 
-    # 4. Task-by-Task Breakdown
     md.append("## 4. Task-by-Task Breakdown")
     md.append("")
     for c in ordered_conds:
@@ -800,7 +922,6 @@ def build_summary_and_report(
             )
         md.append("")
 
-    # 5. Failure Diagnostics
     failed_eps = [r for r in all_records if not r.get("env_success")]
     md.append("## 5. Failure Diagnostics")
     md.append("")
@@ -822,19 +943,20 @@ def build_summary_and_report(
                 )
         md.append("")
 
-    # 6. Host Resource Compliance
-    md.append("## 6. Host Resource Health & Compliance")
+    md.append("## 6. System Resource Telemetry & Guard Compliance")
     md.append("")
-    for label, snap in (("Start", host_start), ("End", host_end)):
+    for label, snap in (("Start", sys_start), ("End", sys_end)):
         if not snap:
             continue
+        gpu_str = (
+            f"{snap.get('gpu_count', 1)} GPUs (min util `{snap.get('gpu_min_util_pct', 'N/A')}%`, "
+            f"min VRAM `{snap.get('gpu_min_mem_pct', 'N/A')}%`, max VRAM `{snap.get('gpu_max_mem_mib', 'N/A')} MiB`)"
+        )
         md.append(
-            f"- **{label}** (`{snap.get('timestamp_utc', '')}` on `{snap.get('hostname', '')}`, user `{snap.get('user', '')}`): "
-            f"GPU0 `{snap.get('gpu0_util_pct', 'N/A')}%` util / "
-            f"`{snap.get('gpu0_mem_used_mib', 'N/A')}/{snap.get('gpu0_mem_total_mib', 'N/A')} MiB` ({snap.get('gpu0_mem_pct', 'N/A')}%) | "
+            f"- **{label}** (`{snap.get('timestamp_utc', '')}`): {gpu_str} | "
             f"RAM `{snap.get('ram_used_gib', 'N/A')}/{snap.get('ram_total_gib', 'N/A')} GiB` (`{snap.get('ram_used_pct', 'N/A')}%`) | "
             f"`/dev/shm` `{snap.get('shm_used_mib', 'N/A')} MiB` (`{snap.get('shm_used_pct_cap', 'N/A')}%` of cap) | "
-            f"Compliant: `{snap.get('compliant_ram_shm')}`"
+            f"Compliant (<85%): `{snap.get('compliant_ram_shm')}`"
         )
     md.append("")
 
@@ -846,11 +968,11 @@ def write_summary_and_report(
     all_records: List[Dict[str, Any]],
     *,
     run_meta: Optional[Dict[str, Any]] = None,
-    host_start: Optional[Dict[str, Any]] = None,
-    host_end: Optional[Dict[str, Any]] = None,
+    sys_start: Optional[Dict[str, Any]] = None,
+    sys_end: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     summary, report_md = build_summary_and_report(
-        output_dir, all_records, run_meta=run_meta, host_start=host_start, host_end=host_end
+        output_dir, all_records, run_meta=run_meta, sys_start=sys_start, sys_end=sys_end
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     tmp_s = output_dir / ".summary.json.tmp"
@@ -877,17 +999,22 @@ def load_all_saved_records(ep_root: Path) -> List[Dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Parallel Subprocess Worker Coordinator (--workers N)
+# Multi-GPU Parallel Subprocess Worker Coordinator (--gpus / --workers)
 # ---------------------------------------------------------------------------
 
-def run_parallel_coordinator(args: argparse.Namespace, conditions: List[str], episodes: List[Tuple[str, int, int]]) -> Dict[str, Any]:
-    """Fan out (condition, suite, task_id, init_state_id) jobs across isolated subprocess workers."""
+def run_parallel_coordinator(
+    args: argparse.Namespace,
+    conditions: List[str],
+    episodes: List[Tuple[str, int, int]],
+    gpu_ids: List[int],
+) -> Dict[str, Any]:
+    """Fan out (condition, suite, task_id, init_state_id) jobs across N GPU-pinned subprocess workers."""
     out_dir = Path(args.output_dir).resolve()
     ep_root = out_dir / "episodes"
     ep_root.mkdir(parents=True, exist_ok=True)
 
-    host_start = sample_host_resources()
-    check_resource_guard_or_abort(host_start)
+    sys_start = sample_system_resources(gpu_ids)
+    check_resource_guard_or_abort(sys_start)
 
     jobs: List[Tuple[str, str, int, int]] = []
     for cond in conditions:
@@ -897,35 +1024,61 @@ def run_parallel_coordinator(args: argparse.Namespace, conditions: List[str], ep
                 continue
             jobs.append((cond, sname, tid, init_id))
 
-    n_workers = max(1, min(int(args.workers), len(jobs) if jobs else 1))
-    lp_threads = max(2, 16 // n_workers)
+    requested_workers = int(args.workers) if int(args.workers) > 0 else len(gpu_ids)
+    n_workers = max(1, min(requested_workers, len(jobs) if jobs else 1))
+    lp_threads = int(os.environ.get("LP_NUM_THREADS", "8"))
+
+    # Pre-flight health check for GPU vision servers in visual_rgbd mode
+    active_gpus = sorted({gpu_ids[w % len(gpu_ids)] for w in range(n_workers)})
+    if args.perception_mode == "visual_rgbd" and not args.skip_vision_health_check:
+        vhealth = check_vision_servers(active_gpus, args.vision_base_port)
+        dead = [g for g, ok in vhealth.items() if not ok]
+        if dead:
+            print(
+                f"[eval_libero:parallel] WARNING: vision servers not reachable on GPUs {dead} "
+                f"(base_port={args.vision_base_port}); falling back to healthy GPUs if any.",
+                flush=True,
+            )
+            healthy = [g for g, ok in vhealth.items() if ok]
+            if healthy:
+                gpu_ids = healthy
+                n_workers = max(1, min(n_workers, len(gpu_ids)))
+            else:
+                print(
+                    "[eval_libero:parallel] WARNING: no HTTP vision server responded; "
+                    "proceeding assuming VisualRGBDPerception loads local GPU model directly.",
+                    flush=True,
+                )
 
     run_meta = {
         "mode": args.mode,
+        "perception_mode": args.perception_mode,
+        "allow_sim_oracle": args.perception_mode == "oracle_sim",
         "conditions": conditions,
         "num_planned_episodes_per_condition": len(episodes),
+        "gpus": gpu_ids,
         "workers": n_workers,
+        "vision_base_port": args.vision_base_port,
         "max_turns": args.max_turns,
         "max_tokens": args.max_tokens,
         "seed": args.seed,
         "model": args.model,
-        "server": socket.gethostname(),
         "tmux_session": os.environ.get("TMUX_SESSION_NAME", ""),
-        "workdir": str(ROOT_DIR),
-        "user": os.environ.get("USER", "root"),
     }
 
     print(
-        f"[eval_libero:parallel] mode={args.mode} conditions={conditions} "
-        f"remaining_jobs={len(jobs)} workers={n_workers} LP_NUM_THREADS={lp_threads} out={out_dir}",
+        f"[eval_libero:parallel] mode={args.mode} perception={args.perception_mode} "
+        f"conditions={conditions} remaining_jobs={len(jobs)} workers={n_workers} "
+        f"gpus={gpu_ids} LP_NUM_THREADS={lp_threads} out={out_dir}",
         flush=True,
     )
 
     if not jobs:
         recs = load_all_saved_records(ep_root)
-        return write_summary_and_report(out_dir, recs, run_meta=run_meta, host_start=host_start, host_end=sample_host_resources())
+        return write_summary_and_report(
+            out_dir, recs, run_meta=run_meta, sys_start=sys_start, sys_end=sample_system_resources(gpu_ids)
+        )
 
-    # Round-robin shard jobs across workers so suites/tasks balance evenly
     shards: List[List[Tuple[str, str, int, int]]] = [[] for _ in range(n_workers)]
     for i, job in enumerate(jobs):
         shards[i % n_workers].append(job)
@@ -934,23 +1087,34 @@ def run_parallel_coordinator(args: argparse.Namespace, conditions: List[str], ep
     log_dir.mkdir(parents=True, exist_ok=True)
 
     def _run_shard(wid: int, shard_jobs: List[Tuple[str, str, int, int]]) -> int:
-        job_file = log_dir / f"shard_{wid}.json"
+        gpu_id = gpu_ids[wid % len(gpu_ids)]
+        vision_url = f"http://127.0.0.1:{args.vision_base_port + gpu_id}"
+        job_file = log_dir / f"shard_{wid}_gpu{gpu_id}.json"
         job_file.write_text(json.dumps(shard_jobs), encoding="utf-8")
-        log_file = log_dir / f"worker_{wid}.log"
+        log_file = log_dir / f"worker_{wid}_gpu{gpu_id}.log"
         env = os.environ.copy()
+        # Keep EGL device index 0 for MuJoCo/Mesa inside each worker; GPU routing goes to vision_server_url (ports 18900+gpu_id)
+        env["CUDA_VISIBLE_DEVICES"] = "0" if args.perception_mode == "visual_rgbd" else str(gpu_id)
+        env["MUJOCO_EGL_DEVICE_ID"] = "0"
+        env["VISION_SERVER_URL"] = vision_url
         env["LP_NUM_THREADS"] = str(lp_threads)
-        env["OMP_NUM_THREADS"] = "2"
+        env["OMP_NUM_THREADS"] = "1"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
         cmd = [
             sys.executable,
             "-u",
             str(Path(__file__).resolve()),
             "--mode", args.mode,
+            "--perception-mode", args.perception_mode,
+            "--vision-server-url", vision_url,
             "--output-dir", str(out_dir),
             "--max-turns", str(args.max_turns),
             "--max-tokens", str(args.max_tokens),
             "--seed", str(args.seed),
             "--model", args.model,
             "--workers", "1",
+            "--gpus", str(gpu_id),
             "--worker-job-file", str(job_file),
             "--skip-report-write",
         ]
@@ -971,25 +1135,25 @@ def run_parallel_coordinator(args: argparse.Namespace, conditions: List[str], ep
             for f in done_now:
                 wid = futs.pop(f)
                 rc = f.result()
-                print(f"[eval_libero:parallel] worker {wid} exited rc={rc}", flush=True)
-            # Refresh incremental summary & check KML guard every 10s
+                print(f"[eval_libero:parallel] worker {wid} (gpu {gpu_ids[wid % len(gpu_ids)]}) exited rc={rc}", flush=True)
             recs = load_all_saved_records(ep_root)
-            host_now = sample_host_resources()
+            sys_now = sample_system_resources(gpu_ids)
             if recs:
-                write_summary_and_report(out_dir, recs, run_meta=run_meta, host_start=host_start, host_end=host_now)
+                write_summary_and_report(out_dir, recs, run_meta=run_meta, sys_start=sys_start, sys_end=sys_now)
                 succ = sum(1 for r in recs if r.get("env_success"))
                 print(
                     f"[eval_libero:parallel] progress: {len(recs)}/{len(conditions)*len(episodes)} eps "
                     f"(succ={succ}/{len(recs)}={succ/len(recs)*100:.1f}%) "
-                    f"RAM={host_now.get('ram_used_pct')}% SHM={host_now.get('shm_used_pct_cap')}%",
+                    f"RAM={sys_now.get('ram_used_pct')}% SHM={sys_now.get('shm_used_pct_cap')}% "
+                    f"GPU_min_util={sys_now.get('gpu_min_util_pct')}%",
                     flush=True,
                 )
             if futs:
                 time.sleep(10.0)
 
     all_recs = load_all_saved_records(ep_root)
-    host_end = sample_host_resources()
-    summary = write_summary_and_report(out_dir, all_recs, run_meta=run_meta, host_start=host_start, host_end=host_end)
+    sys_end = sample_system_resources(gpu_ids)
+    summary = write_summary_and_report(out_dir, all_recs, run_meta=run_meta, sys_start=sys_start, sys_end=sys_end)
     print(f"\n[eval_libero:parallel] DONE! {len(all_recs)} episodes -> {out_dir / 'summary.json'} & report.md", flush=True)
     for c, s in summary["conditions"].items():
         lat = s["latency_ms"]
@@ -1012,19 +1176,20 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
     ep_root = out_dir / "episodes"
     ep_root.mkdir(parents=True, exist_ok=True)
 
+    gpu_ids = parse_gpu_list(args.gpus)
+
     if args.recompute_report:
         records = load_all_saved_records(ep_root)
-        host_now = sample_host_resources()
+        sys_now = sample_system_resources(gpu_ids)
         summary = write_summary_and_report(
             out_dir,
             records,
-            run_meta={"mode": "recompute", "output_dir": str(out_dir)},
-            host_end=host_now,
+            run_meta={"mode": "recompute", "gpus": gpu_ids},
+            sys_end=sys_now,
         )
         print(f"[recompute] Loaded {len(records)} episode files -> {out_dir / 'summary.json'} & report.md")
         return summary
 
-    # Build job list: either from worker shard file or CLI args
     explicit_jobs: Optional[List[Tuple[str, str, int, int]]] = None
     if args.worker_job_file:
         raw_jobs = json.loads(Path(args.worker_job_file).read_text(encoding="utf-8"))
@@ -1048,9 +1213,9 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
             suite_spec=args.suite_spec,
         )
 
-        # Dispatch to parallel subprocess workers if requested
-        if int(args.workers) > 1:
-            return run_parallel_coordinator(args, conditions, episodes)
+        effective_workers = int(args.workers) if int(args.workers) > 0 else len(gpu_ids)
+        if effective_workers > 1 or len(gpu_ids) > 1:
+            return run_parallel_coordinator(args, conditions, episodes, gpu_ids)
 
         explicit_jobs = [
             (cond, sname, tid, init_id)
@@ -1059,38 +1224,39 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
         ]
 
     from libero_env import LiberoHarnessEnv
-    from perception import Libero3DPerception
     import prompts
     from vlm_client import AstraVLMClient, select_reasoning_effort
 
     system_prompt = getattr(prompts, "STATIC_SYSTEM_PROMPT", None)
     tools = getattr(prompts, "STATIC_TOOLS", None)
+    extract_concepts_fn = getattr(prompts, "extract_scene_concepts", None)
 
-    host_start = sample_host_resources()
-    check_resource_guard_or_abort(host_start)
+    allow_sim_oracle = args.perception_mode == "oracle_sim"
+    vision_url = args.vision_server_url or os.environ.get(
+        "VISION_SERVER_URL", f"http://127.0.0.1:{args.vision_base_port + gpu_ids[0]}"
+    )
+
+    sys_start = sample_system_resources(gpu_ids)
+    check_resource_guard_or_abort(sys_start)
 
     run_meta = {
         "mode": args.mode,
+        "perception_mode": args.perception_mode,
+        "allow_sim_oracle": allow_sim_oracle,
         "conditions": conditions,
         "num_planned_jobs": len(explicit_jobs),
+        "gpus": gpu_ids,
         "max_turns": args.max_turns,
         "max_tokens": args.max_tokens,
         "seed": args.seed,
         "model": args.model,
-        "server": socket.gethostname(),
         "tmux_session": os.environ.get("TMUX_SESSION_NAME", ""),
-        "workdir": str(ROOT_DIR),
-        "user": os.environ.get("USER", "root"),
     }
 
     print(
-        f"[eval_libero] mode={args.mode} jobs={len(explicit_jobs)} out={out_dir}",
-        flush=True,
-    )
-    print(
-        f"[eval_libero] Host start: GPU0={host_start.get('gpu0_util_pct')}% "
-        f"VRAM={host_start.get('gpu0_mem_used_mib')}/{host_start.get('gpu0_mem_total_mib')}MiB "
-        f"RAM={host_start.get('ram_used_pct')}% SHM={host_start.get('shm_used_pct_cap')}%",
+        f"[eval_libero] mode={args.mode} perception={args.perception_mode} "
+        f"allow_sim_oracle={allow_sim_oracle} gpu={gpu_ids[0]} vision_url={vision_url} "
+        f"jobs={len(explicit_jobs)} out={out_dir}",
         flush=True,
     )
 
@@ -1128,17 +1294,26 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 continue
 
-            host_snap = sample_host_resources()
-            check_resource_guard_or_abort(host_snap)
+            sys_snap = sample_system_resources(gpu_ids)
+            check_resource_guard_or_abort(sys_snap)
 
             ep_seed = int(args.seed) + tid * 100 + init_id
             env = None
             hud = None
             t0 = time.perf_counter()
             try:
-                env = _construct_env(LiberoHarnessEnv, sname, tid, init_id, ep_seed)
-                perception = _construct_perception(Libero3DPerception, env)
+                env = _construct_env(
+                    LiberoHarnessEnv, sname, tid, init_id, ep_seed, allow_sim_oracle=allow_sim_oracle
+                )
                 instruction = _extract_task_instruction(env, sname, tid)
+                concepts = extract_concepts_fn(instruction) if callable(extract_concepts_fn) else None
+                perception = _construct_perception(
+                    args.perception_mode,
+                    env=env,
+                    task_instruction=instruction,
+                    vision_server_url=vision_url,
+                    concepts=concepts,
+                )
 
                 if args.save_videos and (args.video_limit <= 0 or idx <= args.video_limit):
                     vid_dir = out_dir / "videos" / cond
@@ -1154,7 +1329,6 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     f"\"{instruction}\"",
                     flush=True,
                 )
-                # Condition-specific prompt & tool schema (1 / 4 / 8 phases) for clean ablations
                 cond_system_prompt = (
                     prompts.build_system_prompt(max_phases=cfg.max_phases_per_turn)
                     if hasattr(prompts, "build_system_prompt")
@@ -1180,13 +1354,17 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 rec = ep_res.to_dict()
                 rec.update({
                     "condition": cond,
+                    "perception_mode": args.perception_mode,
+                    "allow_sim_oracle": allow_sim_oracle,
+                    "gpu_id": gpu_ids[0],
                     "suite": sname,
                     "task_id": tid,
                     "init_state_id": init_id,
                     "seed": ep_seed,
+                    "concepts": concepts,
                     "diagnosis": diag,
                     "episode_file": str(ep_file),
-                    "host_snapshot": sample_host_resources(),
+                    "resource_snapshot": sample_system_resources(gpu_ids),
                 })
             except Exception as exc:
                 wall_s = time.perf_counter() - t0
@@ -1194,6 +1372,9 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 print(f"  [ERROR {cond}] {sname} task={tid} init={init_id}: {exc}\n{tb}", flush=True)
                 rec = {
                     "condition": cond,
+                    "perception_mode": args.perception_mode,
+                    "allow_sim_oracle": allow_sim_oracle,
+                    "gpu_id": gpu_ids[0],
                     "suite": sname,
                     "task_id": tid,
                     "init_state_id": init_id,
@@ -1235,7 +1416,6 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     except Exception:
                         pass
 
-            # Atomic write so parallel coordinator never reads partial JSON
             tmp_ep = ep_file.with_suffix(".json.tmp")
             tmp_ep.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
             tmp_ep.replace(ep_file)
@@ -1255,8 +1435,8 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     out_dir,
                     all_records,
                     run_meta=run_meta,
-                    host_start=host_start,
-                    host_end=sample_host_resources(),
+                    sys_start=sys_start,
+                    sys_end=sample_system_resources(gpu_ids),
                 )
     finally:
         if hasattr(vlm_client, "aclose"):
@@ -1273,13 +1453,13 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
     if args.skip_report_write:
         return {"n_completed_in_worker": len(all_records)}
 
-    host_end = sample_host_resources()
+    sys_end = sample_system_resources(gpu_ids)
     summary = write_summary_and_report(
         out_dir,
         all_records,
         run_meta=run_meta,
-        host_start=host_start,
-        host_end=host_end,
+        sys_start=sys_start,
+        sys_end=sys_end,
     )
     print(f"\n[eval_libero] DONE! Wrote {out_dir / 'summary.json'} and {out_dir / 'report.md'}", flush=True)
     for c, s in summary["conditions"].items():
@@ -1295,15 +1475,21 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Skydive-RUA LIBERO Benchmark & Ablation Runner")
+    p = argparse.ArgumentParser(description="Skydive-RUA v3 Real2Real LIBERO Benchmark & Ablation Runner")
     p.add_argument("--mode", choices=["smoke", "benchmark", "ablation", "single"], default="smoke")
+    p.add_argument(
+        "--perception-mode",
+        choices=["visual_rgbd", "oracle_sim"],
+        default="visual_rgbd",
+        help="Perception pipeline: 'visual_rgbd' (0%% sim oracle, default) or 'oracle_sim' (diagnostic upper bound)",
+    )
     p.add_argument("--suite", default="libero_spatial", help="LIBERO suite name or 'all4'")
     p.add_argument("--tasks", default="auto", help="Task IDs: 'auto', 'all', '0,1,2', or '0-4'")
     p.add_argument("--trials", type=int, default=1, help="Number of init states per task")
     p.add_argument(
         "--suite-spec",
         default=None,
-        help="Multi-suite spec, e.g. 'libero_spatial:0-9:2,libero_object:0-9:2,libero_goal:0-9:2,libero_10:0-9:2'",
+        help="Multi-suite spec, e.g. 'libero_spatial:0-9:3;libero_object:0-9:3;libero_goal:0-9:3;libero_10:0-9:3'",
     )
     p.add_argument("--condition", default="A2_skydive_rua_full", help="Condition for smoke/benchmark/single modes")
     p.add_argument(
@@ -1319,7 +1505,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-tokens", type=int, default=700)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--model", default="openai/gpt-6.2-astra")
-    p.add_argument("--workers", type=int, default=1, help="Number of parallel subprocess workers")
+    p.add_argument(
+        "--gpus",
+        default=None,
+        help="Comma-separated GPU IDs (e.g. '0,1,2,3,4,5,6,7' or '0-7'); defaults to CUDA_VISIBLE_DEVICES",
+    )
+    p.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Number of parallel subprocess workers (0 = auto match len(--gpus))",
+    )
+    p.add_argument("--vision-base-port", type=int, default=18900, help="Base port for GPU vision servers (port = base + gpu_id)")
+    p.add_argument("--vision-server-url", default=None, help="Explicit single-worker vision server URL override")
+    p.add_argument("--skip-vision-health-check", action="store_true")
     p.add_argument("--worker-job-file", default=None, help=argparse.SUPPRESS)
     p.add_argument("--skip-report-write", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--save-videos", action="store_true", help="Export HUD MP4 videos")

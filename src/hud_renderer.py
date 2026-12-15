@@ -64,15 +64,23 @@ PHASE_COLORS: Dict[str, Tuple[int, int, int]] = {
 
 @dataclass
 class HUDState:
-    """Snapshot of Skydive harness telemetry for rendering a single HUD frame."""
+    """Snapshot of Skydive-RUA telemetry for rendering a single Canopy HUD frame."""
 
     task_instruction: str = ""
     turn: int = 0
     sim_step: int = 0
     elapsed_wall_s: float = 0.0
 
+    # Perception provenance & optional real SAM3 segmentation masks / 3D affordance vectors
+    perception_mode: str = "visual_rgbd"  # "visual_rgbd" | "oracle"
+    sim_oracle_allowed: bool = False
+    sam_masks: Optional[List[Dict[str, Any]]] = None
+    affordance_vectors: Optional[List[Dict[str, Any]]] = None  # [{origin_3d, dir_3d, label, color}]
+
     # Routing & Gateway
-    reasoning_effort: str = "low"  # "low" | "high"
+    reasoning_effort: str = "low"  # "minimal" | "low" | "high"
+    vlm_thinking: bool = False
+    vlm_thinking_elapsed_s: float = 0.0
     gateway_status: str = "INIT"
     # e.g. "PREVIEW OK (<15ms)", "PREVIEW REJECTED", "EXECUTING",
     # "WATCHDOG: EARLY_STOP_EMPTY_GRASP", "WATCHDOG: EARLY_STOP_COLLISION",
@@ -292,6 +300,7 @@ class HUDRecorder:
         self.frame_count = 0
         self.last_frame_rgb: Optional[np.ndarray] = None
         self.saved_snapshots: List[str] = []
+        self._tcp_trail_3d: List[List[float]] = []
 
         # Load fonts once
         self.f_title = _load_font(17, bold=True)
@@ -490,14 +499,14 @@ class HUDRecorder:
         draw.line([(0, 46), (self.WIDTH, 46)], fill=CARD_BORDER_HI, width=1)
 
         # Brand pill
-        _draw_rounded_rect(draw, (16, 10, 224, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
-        draw.text((25, 16), "SKYDIVE-RUA · CANOPY", font=self.f_h2, fill=TEXT_PRIMARY)
+        _draw_rounded_rect(draw, (16, 10, 240, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
+        draw.text((25, 16), "SKYDIVE-RUA v3 · CANOPY", font=self.f_h2, fill=TEXT_PRIMARY)
 
         # Task instruction
         task_txt = state.task_instruction.strip() or "LIBERO 7-DoF Manipulation"
-        if len(task_txt) > 64:
-            task_txt = task_txt[:61] + "..."
-        draw.text((236, 14), f"TASK: {task_txt}", font=self.f_title, fill=TEXT_PRIMARY)
+        if len(task_txt) > 61:
+            task_txt = task_txt[:58] + "..."
+        draw.text((252, 14), f"TASK: {task_txt}", font=self.f_title, fill=TEXT_PRIMARY)
 
         # Right-side turn/step/completion timer + status pill
         status_map = {
@@ -510,8 +519,12 @@ class HUDRecorder:
         _draw_rounded_rect(draw, (1178, 10, 1266, 36), radius=12, fill=s_bg, outline=s_fg, width=2)
         draw.text((1194, 15), s_lbl, font=self.f_h2, fill=TEXT_PRIMARY)
 
-        meta_str = f"T{state.turn:02d} | STEP {state.sim_step:04d} | TIME {state.elapsed_wall_s:5.1f}s"
-        draw.text((926, 16), meta_str, font=self.f_mono_bold, fill=CYAN)
+        # Prominent real-time stopwatch & turn/step indicator
+        sw_mins = int(state.elapsed_wall_s // 60)
+        sw_secs = state.elapsed_wall_s - sw_mins * 60
+        meta_str = f"T{state.turn:02d} | STEP {state.sim_step:04d} | {sw_mins:02d}:{sw_secs:05.2f}s"
+        _draw_rounded_rect(draw, (910, 10, 1168, 36), radius=6, fill=(15, 23, 42), outline=CARD_BORDER_HI, width=1)
+        draw.text((922, 15), meta_str, font=self.f_mono_bold, fill=CYAN)
 
         # ------------------------------------------------------------------
         # 2. Left Main Pane: Global Camera + 3D Waypoints + Wrist PiP
@@ -528,23 +541,37 @@ class HUDRecorder:
             width=2,
         )
 
-        # Overlay 3D planned multi-phase waypoints & vectors
-        self._draw_3d_waypoints(draw, state, project_fn)
+        # Overlay real SAM3 segmentation mask contours (if supplied separately from camera image)
+        self._draw_sam3_masks(canvas, draw, state)
 
-        # Top-left camera badge
+        # Overlay RGB-D depth-normal affordance vectors (e.g. drawer pull_axis / stove knob)
+        self._draw_affordance_vectors(draw, state, project_fn)
+
+        # Overlay glowing 3D planned multi-phase waypoints, vectors & live TCP motion trail
+        self._draw_3d_waypoints(canvas, draw, state, project_fn)
+
+        # Top-left camera perception provenance badge
+        if not state.sim_oracle_allowed:
+            badge_txt = "PURE RGB-D + SAM3 · 0% SIM ORACLE"
+            badge_bg, badge_bd, badge_fg = (6, 46, 40), EMERALD, (110, 255, 210)
+            badge_w = 308
+        else:
+            badge_txt = "GLOBAL CAM · ORACLE CEILING + 3D"
+            badge_bg, badge_bd, badge_fg = (50, 34, 12), AMBER, AMBER
+            badge_w = 298
         _draw_rounded_rect(
             draw,
-            (self.CAM_X + 10, self.CAM_Y + 10, self.CAM_X + 298, self.CAM_Y + 34),
+            (self.CAM_X + 10, self.CAM_Y + 10, self.CAM_X + 10 + badge_w, self.CAM_Y + 34),
             radius=5,
-            fill=(11, 17, 32),
-            outline=CARD_BORDER_HI,
+            fill=badge_bg,
+            outline=badge_bd,
             width=1,
         )
         draw.text(
             (self.CAM_X + 18, self.CAM_Y + 16),
-            "GLOBAL CAM · SoM + 3D TRAJECTORY",
+            badge_txt,
             font=self.f_small_bold,
-            fill=CYAN,
+            fill=badge_fg,
         )
 
         # Wrist Camera Picture-in-Picture (top-right corner of global view)
@@ -594,8 +621,113 @@ class HUDRecorder:
         self.last_frame_rgb = arr
         return arr
 
+    def _draw_sam3_masks(
+        self,
+        canvas: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: HUDState,
+    ) -> None:
+        """Overlay translucent SAM3 mask fills + crisp neon contours on the left camera pane."""
+        if not state.sam_masks:
+            return
+        palette = [CYAN, EMERALD, AMBER, VIOLET, SKY, ORANGE, ROSE]
+        sx = self.CAM_W / float(self.src_cam_w)
+        sy = self.CAM_H / float(self.src_cam_h)
+
+        try:
+            import cv2  # type: ignore
+        except Exception:
+            cv2 = None
+
+        extracted: List[Tuple[Tuple[int, int, int], List[List[Tuple[float, float]]]]] = []
+        for i, m_item in enumerate(state.sam_masks):
+            if not isinstance(m_item, dict):
+                continue
+            obj_id = int(m_item.get("id", i + 1))
+            is_fix = bool(m_item.get("is_fixture", False))
+            col = SKY if is_fix else palette[(obj_id - 1) % len(palette)]
+
+            polygons: List[List[Tuple[float, float]]] = []
+            if m_item.get("contours"):
+                for poly in m_item["contours"]:
+                    if len(poly) >= 3:
+                        polygons.append([(self.CAM_X + float(p[0]) * sx, self.CAM_Y + float(p[1]) * sy) for p in poly])
+            elif m_item.get("contour") and len(m_item["contour"]) >= 3:
+                polygons.append([
+                    (self.CAM_X + float(p[0]) * sx, self.CAM_Y + float(p[1]) * sy)
+                    for p in m_item["contour"]
+                ])
+            elif m_item.get("mask") is not None and cv2 is not None:
+                mask_arr = (np.asarray(m_item["mask"]) > 0).astype(np.uint8)
+                if mask_arr.ndim == 2 and mask_arr.any():
+                    mh, mw = mask_arr.shape
+                    msx = self.CAM_W / float(mw)
+                    msy = self.CAM_H / float(mh)
+                    cnts, _ = cv2.findContours(mask_arr, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                    for cnt in cnts:
+                        if cv2.contourArea(cnt) < 25.0:
+                            continue
+                        pts = cnt.reshape(-1, 2)
+                        if len(pts) >= 3:
+                            polygons.append([
+                                (self.CAM_X + float(p[0]) * msx, self.CAM_Y + float(p[1]) * msy)
+                                for p in pts
+                            ])
+            if polygons:
+                extracted.append((col, polygons))
+
+        if not extracted:
+            return
+
+        overlay_rgba = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
+        ov_draw = ImageDraw.Draw(overlay_rgba)
+        for col, polygons in extracted:
+            fill_rgba = (col[0], col[1], col[2], 36)
+            for poly in polygons:
+                ov_draw.polygon(poly, fill=fill_rgba)
+
+        blended = Image.alpha_composite(canvas.convert("RGBA"), overlay_rgba).convert("RGB")
+        canvas.paste(blended)
+
+        for col, polygons in extracted:
+            for poly in polygons:
+                draw.line(poly + [poly[0]], fill=col, width=2)
+
+    def _draw_affordance_vectors(
+        self,
+        draw: ImageDraw.ImageDraw,
+        state: HUDState,
+        project_fn: Optional[Callable[[Any], Any]],
+    ) -> None:
+        """Render 3D RGB-D surface-normal pull/push axis arrows on articulated handles."""
+        if project_fn is None or not state.affordance_vectors:
+            return
+        for vec in state.affordance_vectors:
+            origin = vec.get("origin_3d")
+            direction = vec.get("dir_3d")
+            if origin is None or direction is None or len(origin) < 3 or len(direction) < 3:
+                continue
+            p0 = np.asarray(origin[:3], dtype=np.float64)
+            d = np.asarray(direction[:3], dtype=np.float64)
+            norm = float(np.linalg.norm(d))
+            if norm < 1e-6:
+                continue
+            scale = float(vec.get("length_m", 0.14))
+            p1 = p0 + (d / norm) * scale
+            pts_px = self._project_points([p0.tolist(), p1.tolist()], project_fn)
+            if self._in_cam_bounds(pts_px[0]) and self._in_cam_bounds(pts_px[1]):
+                assert pts_px[0] is not None and pts_px[1] is not None
+                col = tuple(vec.get("color", (34, 211, 238)))
+                _draw_arrow(draw, pts_px[0], pts_px[1], col, width=4, head_len=13.0)
+                lbl = str(vec.get("label", "PULL AXIS"))[:20]
+                lx = int(np.clip(pts_px[1][0] + 6, self.CAM_X + 6, self.CAM_X + self.CAM_W - 140))
+                ly = int(np.clip(pts_px[1][1] - 12, self.CAM_Y + 38, self.CAM_Y + self.CAM_H - 22))
+                _draw_rounded_rect(draw, (lx, ly, lx + 128, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
+                draw.text((lx + 6, ly + 2), lbl, font=self.f_small_bold, fill=col)
+
     def _draw_3d_waypoints(
         self,
+        canvas: Image.Image,
         draw: ImageDraw.ImageDraw,
         state: HUDState,
         project_fn: Optional[Callable[[Any], Any]],
@@ -605,7 +737,31 @@ class HUDRecorder:
         pts_3d: List[List[float]] = []
         has_tcp = len(state.robot_tcp) >= 3
         if has_tcp:
-            pts_3d.append([float(state.robot_tcp[0]), float(state.robot_tcp[1]), float(state.robot_tcp[2])])
+            cur_xyz = [float(state.robot_tcp[0]), float(state.robot_tcp[1]), float(state.robot_tcp[2])]
+            pts_3d.append(cur_xyz)
+            if not self._tcp_trail_3d or float(np.linalg.norm(np.asarray(cur_xyz) - np.asarray(self._tcp_trail_3d[-1]))) > 0.003:
+                self._tcp_trail_3d.append(cur_xyz)
+                if len(self._tcp_trail_3d) > 48:
+                    self._tcp_trail_3d = self._tcp_trail_3d[-48:]
+
+        # Draw luminous fading TCP trail ribbon in 3D space
+        if len(self._tcp_trail_3d) >= 2:
+            trail_px = self._project_points(self._tcp_trail_3d, project_fn)
+            glow_ov = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
+            g_draw = ImageDraw.Draw(glow_ov)
+            n_tr = len(trail_px)
+            for ti in range(n_tr - 1):
+                pa, pb = trail_px[ti], trail_px[ti + 1]
+                if self._in_cam_bounds(pa) and self._in_cam_bounds(pb):
+                    assert pa is not None and pb is not None
+                    frac = (ti + 1) / float(n_tr)
+                    alpha_outer = int(20 + 90 * frac)
+                    alpha_core = int(40 + 185 * frac)
+                    g_draw.line([pa, pb], fill=(34, 211, 238, alpha_outer), width=max(2, int(6 * frac)))
+                    g_draw.line([pa, pb], fill=(186, 248, 255, alpha_core), width=max(1, int(2 * frac)))
+            blended = Image.alpha_composite(canvas.convert("RGBA"), glow_ov).convert("RGB")
+            canvas.paste(blended)
+
         phase_pts_indices: List[int] = []
         for ph in state.phases:
             pose = ph.get("tcp_pose")
@@ -620,6 +776,28 @@ class HUDRecorder:
 
         projected = self._project_points(pts_3d, project_fn)
         tcp_px = projected[0] if has_tcp else None
+
+        # Draw soft neon glow halo underneath planned trajectory segments
+        halo_ov = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
+        h_draw = ImageDraw.Draw(halo_ov)
+        h_prev = tcp_px
+        has_halo = False
+        for idx, ph in enumerate(state.phases):
+            p_i = phase_pts_indices[idx]
+            if p_i < 0:
+                continue
+            cur_px = projected[p_i]
+            if h_prev is not None and self._in_cam_bounds(h_prev) and self._in_cam_bounds(cur_px):
+                assert cur_px is not None
+                pname = str(ph.get("name", "move")).lower()
+                col = PHASE_COLORS.get(pname, SKY)
+                if idx >= state.active_phase_idx:
+                    h_draw.line([h_prev, cur_px], fill=(col[0], col[1], col[2], 95), width=7)
+                    has_halo = True
+            h_prev = cur_px
+        if has_halo:
+            blended_h = Image.alpha_composite(canvas.convert("RGBA"), halo_ov).convert("RGB")
+            canvas.paste(blended_h)
 
         # Draw live TCP crosshair
         if self._in_cam_bounds(tcp_px):
@@ -743,10 +921,12 @@ class HUDRecorder:
         _draw_rounded_rect(draw, (x0, y0, x1, y1), radius=8, fill=CARD_BG, outline=CARD_BORDER, width=1)
         draw.text((x0 + 12, y0 + 8), "ROUTING & ADMISSION GATEWAY", font=self.f_small_bold, fill=TEXT_MUTED)
 
-        # Routing badge
-        is_high = str(state.reasoning_effort).lower() == "high"
-        if is_high:
+        # Routing badge (3-tier: minimal/none -> low -> high)
+        eff = str(state.reasoning_effort).lower()
+        if eff == "high":
             r_bg, r_fg, r_txt = AMBER_DARK, AMBER, "ESCALATE · Astra-high"
+        elif eff in ("minimal", "none"):
+            r_bg, r_fg, r_txt = CYAN_DARK, CYAN, f"TURBO · Astra-{eff}"
         else:
             r_bg, r_fg, r_txt = EMERALD_DARK, EMERALD, "FAST · Astra-low"
         _draw_rounded_rect(draw, (x0 + 12, y0 + 28, x0 + 236, y0 + 60), radius=7, fill=r_bg, outline=r_fg, width=2)
@@ -1063,3 +1243,57 @@ class HUDRecorder:
             "snapshots": list(self.saved_snapshots),
             "ffmpeg_stderr": stderr_txt.strip(),
         }
+
+
+def export_preview_gif(
+    mp4_path: Union[str, Path],
+    gif_path: Union[str, Path],
+    *,
+    width: int = 720,
+    fps: int = 12,
+    max_mb: float = 7.5,
+) -> Dict[str, Any]:
+    """Export a high-quality, lightweight (<= max_mb) GitHub README preview GIF via 2-pass ffmpeg."""
+    src = Path(mp4_path)
+    dst = Path(gif_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_exe = _find_ffmpeg()
+    if not ffmpeg_exe or not src.exists():
+        return {"ok": False, "error": "ffmpeg or source MP4 not found", "gif_path": str(dst)}
+
+    # Adaptive downscale/fps loop to guarantee size <= max_mb
+    trials = [
+        (width, fps, 128),
+        (min(width, 640), min(fps, 10), 96),
+        (min(width, 540), min(fps, 8), 64),
+    ]
+    last_err = ""
+    for w, f, max_colors in trials:
+        vf = (
+            f"fps={f},scale={w}:-1:flags=lanczos,"
+            f"split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];"
+            f"[s1][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+        )
+        cmd = [ffmpeg_exe, "-y", "-loglevel", "error", "-i", str(src), "-vf", vf, "-loop", "0", str(dst)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            last_err = proc.stderr.strip()
+            continue
+        size_mb = dst.stat().st_size / (1024.0 * 1024.0)
+        if size_mb <= max_mb:
+            return {
+                "ok": True,
+                "gif_path": str(dst),
+                "width": w,
+                "fps": f,
+                "size_bytes": dst.stat().st_size,
+                "size_mb": round(size_mb, 2),
+            }
+    size_bytes = dst.stat().st_size if dst.exists() else 0
+    return {
+        "ok": dst.exists() and size_bytes > 0,
+        "gif_path": str(dst),
+        "size_bytes": size_bytes,
+        "size_mb": round(size_bytes / (1024.0 * 1024.0), 2),
+        "stderr": last_err,
+    }

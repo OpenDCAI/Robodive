@@ -132,6 +132,9 @@ class EpisodeResult:
     lookahead_hits: int
     lookahead_cancels: int
 
+    minimal_tier_turns: int = 0
+    perception_mode: str = "visual_rgbd"
+    sim_oracle_allowed: bool = False
     config: Dict[str, Any] = field(default_factory=dict)
     turns: List[Dict[str, Any]] = field(default_factory=list)
     hud_info: Optional[Dict[str, Any]] = None
@@ -212,18 +215,24 @@ def _get_fast_hud_obs(env: Any) -> Any:
 
 
 def _render_hud_views(obs: Any, perception: Any = None, annotated_imgs: Any = None) -> Tuple[Any, Any]:
-    """Return (agentview_with_som, wrist) for crisp live HUD rendering."""
+    """Return (agentview_with_som_and_sam3, wrist) for crisp live HUD rendering."""
     ag_img, wr_img = _extract_camera_views(obs, annotated_imgs)
     if (
         annotated_imgs is None
         and ag_img is not None
         and isinstance(ag_img, np.ndarray)
         and perception is not None
-        and hasattr(perception, "_render_som_overlay")
         and getattr(perception, "last_scene_3d", None)
     ):
         try:
-            ag_img = perception._render_som_overlay(ag_img, perception.last_scene_3d)
+            if hasattr(perception, "_render_som_and_contours"):
+                ag_img = perception._render_som_and_contours(
+                    ag_img,
+                    perception.last_scene_3d,
+                    getattr(perception, "last_masks", None) or [],
+                )
+            elif hasattr(perception, "_render_som_overlay"):
+                ag_img = perception._render_som_overlay(ag_img, perception.last_scene_3d)
         except Exception:
             pass
     return ag_img, wr_img
@@ -296,35 +305,72 @@ def _strip_som_for_ablation(obs: Any, annotated_imgs: Any) -> Dict[str, Any]:
     return annotated_imgs
 
 
+def _extract_affordance_vectors(scene_3d: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Extract pure-visual 3D affordance vectors (e.g. RGB-D drawer pull_axis) for Canopy HUD."""
+    vecs: List[Dict[str, Any]] = []
+    for obj in scene_3d:
+        if not isinstance(obj, dict):
+            continue
+        hp = obj.get("handle_point")
+        pa = obj.get("pull_axis")
+        if hp is not None and pa is not None and len(hp) >= 3 and len(pa) >= 3:
+            vecs.append({
+                "origin_3d": [float(hp[0]), float(hp[1]), float(hp[2])],
+                "dir_3d": [float(pa[0]), float(pa[1]), float(pa[2])],
+                "label": f"PULL AXIS #{obj.get('id', '')}".strip(),
+                "color": (34, 211, 238),
+                "length_m": 0.14,
+            })
+    return vecs
+
+
 def _run_perception(
     perception: Any,
     obs: Any,
     enable_active_3d: bool,
+    task_instruction: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Any, float]:
     """Run local 3D perception & SoM rendering, returning (scene_3d, images, elapsed_ms)."""
     t0 = time.perf_counter()
+    fn = perception.extract_3d_and_som
+    kwargs: Dict[str, Any] = {}
+    if task_instruction is not None:
+        try:
+            sig = inspect.signature(fn)
+            if "task_instruction" in sig.parameters:
+                kwargs["task_instruction"] = task_instruction
+        except Exception:
+            pass
+
     if enable_active_3d:
-        res = perception.extract_3d_and_som(obs)
+        res = fn(obs, **kwargs)
         scene_3d, imgs = res[0], res[1]
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return list(scene_3d), imgs, elapsed_ms
 
     # Baseline ablation without active 3D scene table / SoM overlay
-    res = perception.extract_3d_and_som(obs)
+    res = fn(obs, **kwargs)
     _, imgs = res[0], res[1]
     clean_imgs = _strip_som_for_ablation(obs, imgs)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return [], clean_imgs, elapsed_ms
 
 
-def _run_gateway_preview(env: Any, phases: List[Dict[str, Any]], z_min: float) -> Tuple[Optional[str], float]:
+def _run_gateway_preview(
+    env: Any,
+    phases: List[Dict[str, Any]],
+    z_min: float,
+    max_phases: int = 8,
+) -> Tuple[Optional[str], float]:
     """Invoke env.gateway_preview and normalize return convention to (err_str_or_none, elapsed_ms)."""
     t0 = time.perf_counter()
     sig = inspect.signature(env.gateway_preview)
+    kwargs: Dict[str, Any] = {}
     if "z_min" in sig.parameters:
-        res = env.gateway_preview(phases, z_min=z_min)
-    else:
-        res = env.gateway_preview(phases)
+        kwargs["z_min"] = z_min
+    if "max_phases" in sig.parameters:
+        kwargs["max_phases"] = max_phases
+    res = env.gateway_preview(phases, **kwargs)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     if res is None or res is True or res == "":
@@ -355,6 +401,7 @@ async def _invoke_vlm(
     reasoning_effort: str,
     max_tokens: int,
     prev_key_image: Any = None,
+    turn: int = 0,
 ) -> Any:
     """Call vlm_client.call_with_cache while adapting gracefully to optional keyword args."""
     candidate_kwargs: Dict[str, Any] = {
@@ -366,6 +413,7 @@ async def _invoke_vlm(
         "robot_tcp": list(robot_tcp),
         "gripper_width_m": float(gripper_width_m),
         "step": int(step),
+        "turn": int(turn),
         "task_instruction": task_instruction,
         "images": images,
         "reasoning_effort": reasoning_effort,
@@ -401,10 +449,12 @@ def _get_step_attr(state: Any, name: str, default: Any) -> Any:
 def _interpolate_phase(env: Any, phase: Dict[str, Any]) -> List[Any]:
     fn = env.interpolate_40hz
     sig = inspect.signature(fn)
+    kwargs: Dict[str, Any] = {}
     if "speed" in sig.parameters:
-        traj = fn(phase["tcp_pose"], speed=phase.get("speed", "normal"))
-    else:
-        traj = fn(phase["tcp_pose"])
+        kwargs["speed"] = phase.get("speed", "normal")
+    if "gripper" in sig.parameters and "gripper" in phase:
+        kwargs["gripper"] = float(phase["gripper"])
+    traj = fn(phase["tcp_pose"], **kwargs)
     return list(traj)
 
 
@@ -421,6 +471,7 @@ async def execute_with_watchdog_and_prefetch(
     config: HarnessConfig,
     system_prompt: Optional[str],
     tools: Optional[List[Dict[str, Any]]],
+    select_effort_fn: Optional[Callable[[int, int, Dict[str, Any]], str]],
     hud: Optional[HUDRecorder],
     hud_state: HUDState,
     ep_start_ts: float,
@@ -454,28 +505,34 @@ async def execute_with_watchdog_and_prefetch(
         is_last_phase = idx == len(phases) - 1
 
         # Decide whether this final phase qualifies for async Lookahead prefetch:
-        # - Never waste a speculative call on a terminal `release` phase of a pick-and-place macro.
-        # - Post-grasp `lift` (after grasp watchdog passed!): trigger early (15%) to hide ~1.0-1.5s of motion!
+        # - Never waste a speculative call on a terminal `release` phase of a single-stage macro.
+        # - Post-grasp `lift` (after grasp watchdog passed!): trigger early (15%) to hide ~1.0-1.5s!
+        # - Post-release `lift`: trigger early (15%) with a neutral scene-inspection prompt
+        #   (100% real-robot valid — never reads simulator ground-truth success to gate control!).
         # - Long final `move`/`approach`/other phase (>15cm or >=40 steps): trigger at 75%!
         pname_l = pname.lower()
-        prev_was_verified_grasp = (
-            idx > 0
-            and str(phases[idx - 1].get("name", "")).lower() == "grasp"
-            and "grasp" in completed
-        )
+        prev_name_l = str(phases[idx - 1].get("name", "")).lower() if idx > 0 else ""
+        prev_was_verified_grasp = idx > 0 and prev_name_l == "grasp" and "grasp" in completed
+        prev_was_release = idx > 0 and prev_name_l == "release" and "release" in completed
         is_post_grasp_lift = is_last_phase and pname_l == "lift" and prev_was_verified_grasp
+        is_post_release_lift = is_last_phase and pname_l == "lift" and prev_was_release
         should_prefetch = (
             config.enable_lookahead
             and is_last_phase
             and pname_l != "release"
-            and n_steps >= 12
+            and n_steps >= 8
             and (
                 is_post_grasp_lift
+                or is_post_release_lift
                 or n_steps >= config.lookahead_min_steps
                 or move_dist_m >= config.lookahead_min_dist_m
             )
         )
-        eff_trigger_frac = config.lookahead_lift_trigger_frac if is_post_grasp_lift else config.lookahead_trigger_frac
+        eff_trigger_frac = (
+            config.lookahead_lift_trigger_frac
+            if (is_post_grasp_lift or is_post_release_lift)
+            else config.lookahead_trigger_frac
+        )
         trigger_step = max(1, min(n_steps - 2, int(n_steps * eff_trigger_frac)))
 
         hud_state.active_phase_idx = idx
@@ -486,6 +543,12 @@ async def execute_with_watchdog_and_prefetch(
             hud_state.gateway_detail = f"dist={move_dist_m*100:.1f}cm, steps={n_steps}, speed={phase.get('speed', 'normal')}"
             hud_state.gateway_level = "info"
 
+        fast_ctrl = getattr(env, "fast_ctrl", None)
+        conv_tracker = (
+            fast_ctrl.create_convergence_tracker(phase)
+            if (fast_ctrl is not None and hasattr(fast_ctrl, "create_convergence_tracker"))
+            else None
+        )
         consec_tracking_err = 0
         for step_i, target in enumerate(traj):
             # Optional user/demo hook (e.g. disturbance injection right before grasp!)
@@ -572,16 +635,17 @@ async def execute_with_watchdog_and_prefetch(
                     turn_sim_steps,
                 )
 
-            # 2) 75% Progress Async Lookahead Prefetch (only on long final phase)
+            # 2) Async Lookahead Prefetch (15% on post-grasp/post-release lift; 75% on long final moves)
             if should_prefetch and step_i == trigger_step and prefetch_handle is None:
                 obs_mid = env.get_observation()
                 scene_3d_mid, imgs_mid, perc_ms_mid = _run_perception(
-                    perception, obs_mid, enable_active_3d=config.enable_active_3d
+                    perception,
+                    obs_mid,
+                    enable_active_3d=config.enable_active_3d,
+                    task_instruction=task_instruction,
                 )
                 mid_tcp = _get_robot_tcp(obs_mid, env)
                 mid_gw = _get_gripper_width(obs_mid, env)
-                prefetch_effort = config.force_effort or "low"
-                dispatch_ts = time.perf_counter()
                 prefetch_receipt: Dict[str, Any] = {
                     "status": "IN_FLIGHT_PREFETCH",
                     "completed_phases": list(completed),
@@ -592,6 +656,17 @@ async def execute_with_watchdog_and_prefetch(
                     prefetch_receipt["note"] = (
                         "Grasp verified; lifting object to target_tcp. Plan next transport & placement from target_tcp."
                     )
+                elif is_post_release_lift:
+                    prefetch_receipt["note"] = (
+                        "Object released; lifting clear to target_tcp. Inspect scene: call finish_task if all task goals are satisfied, otherwise plan the next subgoal from target_tcp."
+                    )
+                if config.force_effort in ("minimal", "none", "low", "high"):
+                    prefetch_effort = config.force_effort
+                elif select_effort_fn is not None:
+                    prefetch_effort = select_effort_fn(turn, 0, prefetch_receipt)
+                else:
+                    prefetch_effort = "low"
+                dispatch_ts = time.perf_counter()
                 prefetch_task = asyncio.create_task(
                     _invoke_vlm(
                         vlm_client,
@@ -603,6 +678,7 @@ async def execute_with_watchdog_and_prefetch(
                         robot_tcp=mid_tcp,
                         gripper_width_m=mid_gw,
                         step=step_counter[0],
+                        turn=turn,
                         task_instruction=task_instruction,
                         images=imgs_mid,
                         reasoning_effort=prefetch_effort,
@@ -643,8 +719,8 @@ async def execute_with_watchdog_and_prefetch(
             # Fast completion exit during terminal placement/articulation steps (saves dwell wall-time)
             if (
                 config.stop_on_env_success
-                and pname_l in ("release", "descend", "push", "align", "lift")
-                and (step_i % 4 == 3)
+                and pname_l in ("release", "descend", "push", "align", "lift", "move")
+                and (step_i % 2 == 1 or step_i == n_steps - 1)
                 and _check_env_success(env)
             ):
                 completed.append(pname)
@@ -661,6 +737,19 @@ async def execute_with_watchdog_and_prefetch(
                     prefetch_handle,
                     turn_sim_steps,
                 )
+
+            # FastReflexController closed-loop convergence early-exit (pure robot proprioception FK)
+            if (
+                conv_tracker is not None
+                and (not should_prefetch or prefetch_handle is not None)
+                and hasattr(env, "_get_tcp_pos_and_mat")
+            ):
+                try:
+                    p_now, R_now = env._get_tcp_pos_and_mat()
+                    if conv_tracker.check_converged(p_now, R_now, cur_gw, step_i):
+                        break
+                except Exception:
+                    pass
 
         # End-of-phase hard verification: Empty-Grasp / Slip Watchdog!
         cur_gw = _get_gripper_width(None, env)
@@ -790,8 +879,14 @@ async def run_episode(
     lookahead_triggers = 0
     lookahead_hits = 0
     lookahead_cancels = 0
+    minimal_tier_turns = 0
     low_tier_turns = 0
     high_tier_turns = 0
+
+    sim_oracle_allowed = bool(getattr(env, "allow_sim_oracle", False))
+    perception_mode = str(
+        getattr(perception, "perception_mode", "oracle" if sim_oracle_allowed else "visual_rgbd")
+    )
 
     env_success = _check_env_success(env)
     strict_finish_success = False
@@ -800,6 +895,8 @@ async def run_episode(
 
     hud_state = HUDState(
         task_instruction=task_instruction,
+        perception_mode=perception_mode,
+        sim_oracle_allowed=sim_oracle_allowed,
         empty_grasp_threshold_m=empty_grasp_w,
         belief=belief,
     )
@@ -867,16 +964,25 @@ async def run_episode(
             else:
                 obs_cur = env.get_observation()
                 scene_3d, annotated_imgs, perc_ms = _run_perception(
-                    perception, obs_cur, enable_active_3d=cfg.enable_active_3d
+                    perception,
+                    obs_cur,
+                    enable_active_3d=cfg.enable_active_3d,
+                    task_instruction=task_instruction,
                 )
                 annotated_imgs_for_hud = annotated_imgs
+                hud_state.sam_masks = (
+                    None
+                    if hasattr(perception, "_render_som_and_contours")
+                    else (getattr(perception, "last_masks", None) or getattr(perception, "last_sam_masks", None))
+                )
+                hud_state.affordance_vectors = _extract_affordance_vectors(scene_3d)
 
-                if cfg.force_effort in ("low", "high"):
+                if cfg.force_effort in ("minimal", "none", "low", "high"):
                     effort = cfg.force_effort
                 elif cfg.enable_escalation:
                     effort = effort_selector(turn, consecutive_failures, last_receipt)
                 else:
-                    effort = "low"
+                    effort = effort_selector(turn, 0, {"status": "INIT"})
 
                 hud_state.reasoning_effort = effort
                 hud_state.perception_ms = perc_ms
@@ -893,6 +999,7 @@ async def run_episode(
                     robot_tcp=_get_robot_tcp(obs_cur, env),
                     gripper_width_m=_get_gripper_width(obs_cur, env),
                     step=step_counter[0],
+                    turn=turn,
                     task_instruction=task_instruction,
                     images=annotated_imgs,
                     reasoning_effort=effort,
@@ -917,6 +1024,8 @@ async def run_episode(
             t_rec.reasoning_effort = effort
             if effort == "high":
                 high_tier_turns += 1
+            elif effort in ("minimal", "none"):
+                minimal_tier_turns += 1
             else:
                 low_tier_turns += 1
 
@@ -1025,7 +1134,9 @@ async def run_episode(
             preview_err: Optional[str] = None
             preview_ms = 0.0
             if cfg.enable_preview and hasattr(env, "gateway_preview"):
-                preview_err, preview_ms = _run_gateway_preview(env, phases, z_min=z_min)
+                preview_err, preview_ms = _run_gateway_preview(
+                    env, phases, z_min=z_min, max_phases=cfg.max_phases_per_turn
+                )
 
             t_rec.preview_ms = round(preview_ms, 2)
             t_rec.visible_pause_ms = round(base_pause_ms + preview_ms, 2)
@@ -1082,6 +1193,7 @@ async def run_episode(
                 config=cfg,
                 system_prompt=system_prompt,
                 tools=tools,
+                select_effort_fn=effort_selector if cfg.enable_escalation else None,
                 hud=hud,
                 hud_state=hud_state,
                 ep_start_ts=ep_start_ts,
@@ -1200,6 +1312,9 @@ async def run_episode(
         prompt_cache_hit_ratio=round(cache_ratio, 4),
         low_tier_turns=low_tier_turns,
         high_tier_turns=high_tier_turns,
+        minimal_tier_turns=minimal_tier_turns,
+        perception_mode=perception_mode,
+        sim_oracle_allowed=sim_oracle_allowed,
         preview_rejections=preview_rejections,
         watchdog_empty_grasp_count=watchdog_empty_grasp_count,
         watchdog_collision_count=watchdog_collision_count,

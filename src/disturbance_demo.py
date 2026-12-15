@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -27,23 +29,82 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 SRC_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SRC_DIR.parent
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from harness_loop import HarnessConfig, _extract_camera_views, _get_gripper_width, _get_robot_tcp, run_episode
-from hud_renderer import HUDRecorder, HUDState
+from hud_renderer import HUDRecorder, HUDState, export_preview_gif
 
 
-def _import_live_components() -> Tuple[Any, Any, Any, Any, Any, Any]:
-    """Import @env-3d and @infra-api modules dynamically with clear diagnostics."""
+def _import_live_components(perception_mode: str = "visual_rgbd") -> Tuple[Any, Any, Any, Any, Any, Any]:
+    """Import env, perception (pure visual RGB-D default or oracle ceiling), and VLM client."""
     from libero_env import LiberoHarnessEnv
-    from perception import Libero3DPerception
     import prompts
     from vlm_client import AstraVLMClient, select_reasoning_effort
 
+    if perception_mode == "visual_rgbd":
+        from visual_perception import VisualRGBDPerception as PerceptionCls
+    else:
+        from perception import Libero3DPerception as PerceptionCls
+
     system_prompt = getattr(prompts, "STATIC_SYSTEM_PROMPT", None)
     tools = getattr(prompts, "STATIC_TOOLS", None)
-    return LiberoHarnessEnv, Libero3DPerception, AstraVLMClient, select_reasoning_effort, system_prompt, tools
+    return LiberoHarnessEnv, PerceptionCls, AstraVLMClient, select_reasoning_effort, system_prompt, tools
+
+
+def _make_env(
+    env_cls: Any,
+    *,
+    suite: str,
+    task_id: int,
+    init_idx: int,
+    allow_sim_oracle: bool,
+) -> Any:
+    kwargs: Dict[str, Any] = {
+        "suite_name": suite,
+        "task_id": task_id,
+        "init_state_idx": init_idx,
+    }
+    try:
+        sig = inspect.signature(env_cls.__init__)
+        if "allow_sim_oracle" in sig.parameters:
+            kwargs["allow_sim_oracle"] = allow_sim_oracle
+    except Exception:
+        pass
+    return env_cls(**kwargs)
+
+
+def _make_perception(
+    perc_cls: Any,
+    env: Any,
+    *,
+    vision_url: Optional[str] = None,
+    task_instruction: Optional[str] = None,
+) -> Any:
+    kwargs: Dict[str, Any] = {}
+    try:
+        sig = inspect.signature(perc_cls.__init__)
+        if vision_url and "vision_url" in sig.parameters:
+            kwargs["vision_url"] = vision_url
+        elif vision_url and "server_url" in sig.parameters:
+            kwargs["server_url"] = vision_url
+        if task_instruction and "task_instruction" in sig.parameters:
+            kwargs["task_instruction"] = task_instruction
+    except Exception:
+        pass
+    return perc_cls(env, **kwargs)
+
+
+def _extract_scene(perception: Any, obs: Any, task_instruction: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Any]:
+    fn = perception.extract_3d_and_som
+    try:
+        sig = inspect.signature(fn)
+        if task_instruction is not None and "task_instruction" in sig.parameters:
+            return fn(obs, task_instruction=task_instruction)
+    except Exception:
+        pass
+    return fn(obs)
 
 
 def _choose_disturbance_target(
@@ -51,17 +112,20 @@ def _choose_disturbance_target(
     perception: Any,
     grasp_xyz: np.ndarray,
     preferred_object: Optional[str] = None,
+    task_instruction: Optional[str] = None,
 ) -> Tuple[str, np.ndarray, int]:
     """Pick the movable (non-fixture) object closest to the planned grasp waypoint."""
     obs = env.get_observation(render_depth=True)
-    scene_3d, _ = perception.extract_3d_and_som(obs)
+    scene_3d, _ = _extract_scene(perception, obs, task_instruction=task_instruction)
 
     def _resolve(obj: Dict[str, Any]) -> str:
-        if hasattr(perception, "resolve_mujoco_name") and "id" in obj:
+        # In pure visual RGB-D mode, pass clean visual label directly; env.inject_disturbance
+        # resolves the closest matching movable body to the gripper (simulating a human nudge).
+        if getattr(env, "allow_sim_oracle", False) and hasattr(perception, "resolve_mujoco_name") and "id" in obj:
             mj = perception.resolve_mujoco_name(int(obj["id"]))
             if mj:
                 return str(mj)
-        return str(obj.get("sim_name") or obj.get("body_name") or obj.get("name") or obj.get("label"))
+        return str(obj.get("label") or obj.get("name") or obj.get("sim_name") or obj.get("body_name"))
 
     if preferred_object:
         for obj in scene_3d:
@@ -150,23 +214,37 @@ async def run_clean_demo(
     init_idx: int,
     out_dir: Path,
     max_turns: int = 15,
-    fps: int = 20,
+    fps: int = 24,
+    perception_mode: str = "visual_rgbd",
+    vision_url: Optional[str] = None,
+    mp4_name: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Run a clean LIBERO episode with full Skydive harness & export HUD MP4."""
-    LiberoHarnessEnv, Libero3DPerception, AstraVLMClient, select_reasoning_effort, system_prompt, tools = (
-        _import_live_components()
+    """Run a clean LIBERO episode with full Skydive-RUA harness & export H.264 Canopy HUD MP4."""
+    LiberoHarnessEnv, PerceptionCls, AstraVLMClient, select_reasoning_effort, system_prompt, tools = (
+        _import_live_components(perception_mode)
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    snap_dir = out_dir / "clean_snapshots"
-    mp4_path = out_dir / f"clean_{suite}_task{task_id}_hud.mp4"
+    snap_dir = out_dir / f"clean_snapshots_{suite}_t{task_id}"
+    mp4_path = out_dir / (mp4_name or f"clean_{suite}_task{task_id}_hud.mp4")
 
-    env = LiberoHarnessEnv(suite_name=suite, task_id=task_id, init_state_idx=init_idx)
+    env = _make_env(
+        LiberoHarnessEnv,
+        suite=suite,
+        task_id=task_id,
+        init_idx=init_idx,
+        allow_sim_oracle=(perception_mode == "oracle"),
+    )
     vlm_client = AstraVLMClient()
     try:
-        obs0 = env.reset()
+        env.reset()
         task_instruction = getattr(env, "task_instruction", None) or getattr(env, "language_instruction", f"{suite} task {task_id}")
-        perception = Libero3DPerception(env)
+        perception = _make_perception(
+            PerceptionCls,
+            env,
+            vision_url=vision_url,
+            task_instruction=task_instruction,
+        )
         hud = HUDRecorder(output_mp4=mp4_path, fps=fps, snapshot_dir=snap_dir)
 
         cfg = HarnessConfig(
@@ -177,8 +255,8 @@ async def run_clean_demo(
             enable_lookahead=True,
             enable_active_3d=True,
             max_phases_per_turn=8,
-            hud_stride=3,
-            hud_hold_key_frames=12,
+            hud_stride=2,
+            hud_hold_key_frames=14,
         )
         res = await run_episode(
             task_instruction,
@@ -198,15 +276,17 @@ async def run_clean_demo(
             env.close()
 
     res_dict = res.to_dict()
-    log_path = out_dir / f"clean_{suite}_task{task_id}_telemetry.json"
+    log_path = out_dir / f"{mp4_path.stem}_telemetry.json"
     log_path.write_text(json.dumps(res_dict, indent=2), encoding="utf-8")
     return {
         "mode": "clean",
+        "perception_mode": perception_mode,
         "suite": suite,
         "task_id": task_id,
         "env_success": res.env_success,
         "strict_finish_success": res.strict_finish_success,
         "total_turns": res.total_turns,
+        "total_wall_s": res.total_wall_s,
         "avg_vlm_wall_ms": res.avg_vlm_wall_ms,
         "avg_lookahead_hidden_ms": res.avg_lookahead_hidden_ms,
         "avg_visible_pause_ms": res.avg_visible_pause_ms,
@@ -223,21 +303,30 @@ async def run_disturbance_recovery_demo(
     init_idx: int,
     out_dir: Path,
     max_turns: int = 18,
-    fps: int = 20,
+    fps: int = 24,
     target_object: Optional[str] = None,
     delta_xyz: Optional[List[float]] = None,
     nudge_m: float = 0.06,
+    perception_mode: str = "visual_rgbd",
+    vision_url: Optional[str] = None,
+    mp4_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Run the live disturbance self-recovery demo with real GPT-6.2 Astra."""
-    LiberoHarnessEnv, Libero3DPerception, AstraVLMClient, select_reasoning_effort, system_prompt, tools = (
-        _import_live_components()
+    LiberoHarnessEnv, PerceptionCls, AstraVLMClient, select_reasoning_effort, system_prompt, tools = (
+        _import_live_components(perception_mode)
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     snap_dir = out_dir / "recovery_snapshots"
-    mp4_path = out_dir / "disturbance_recovery_hud.mp4"
+    mp4_path = out_dir / (mp4_name or "demo2_disturbance_recovery.mp4")
 
-    env = LiberoHarnessEnv(suite_name=suite, task_id=task_id, init_state_idx=init_idx)
+    env = _make_env(
+        LiberoHarnessEnv,
+        suite=suite,
+        task_id=task_id,
+        init_idx=init_idx,
+        allow_sim_oracle=(perception_mode == "oracle"),
+    )
     vlm_client = AstraVLMClient()
     disturbance_log: Dict[str, Any] = {
         "injected": False,
@@ -255,7 +344,12 @@ async def run_disturbance_recovery_demo(
     try:
         env.reset()
         task_instruction = getattr(env, "task_instruction", None) or getattr(env, "language_instruction", f"{suite} task {task_id}")
-        perception = Libero3DPerception(env)
+        perception = _make_perception(
+            PerceptionCls,
+            env,
+            vision_url=vision_url,
+            task_instruction=task_instruction,
+        )
         hud = HUDRecorder(output_mp4=mp4_path, fps=fps, snapshot_dir=snap_dir)
         project_fn = getattr(env, "project_3d_to_agentview", None)
 
@@ -277,22 +371,26 @@ async def run_disturbance_recovery_demo(
                 return
 
             obs_pre = env.get_observation(render_depth=True)
-            scene_pre, _ = perception.extract_3d_and_som(obs_pre)
+            scene_pre, _ = _extract_scene(perception, obs_pre, task_instruction=task_instruction)
             grasp_xyz = np.asarray(phase["tcp_pose"][:3], dtype=np.float64)
             obj_name, obj_center, obj_id = _choose_disturbance_target(
-                env, perception, grasp_xyz, preferred_object=target_object
+                env, perception, grasp_xyz, preferred_object=target_object, task_instruction=task_instruction
             )
             chosen_delta = _pick_safe_nudge_delta(
                 obj_center, scene_pre, obj_id, requested_delta=delta_xyz, magnitude_m=nudge_m
             )
 
-            # Inject real physical disturbance in MuJoCo!
+            # Inject real physical disturbance in MuJoCo (simulating external human perturbation)!
             inj_res = env.inject_disturbance(obj_name, chosen_delta)
             inject_wall_s = time.perf_counter() - demo_t0
 
             obs_post = env.get_observation(render_depth=True)
-            scene_post, imgs_post = perception.extract_3d_and_som(obs_post)
-            post_center = inj_res.get("post_frame") if isinstance(inj_res, dict) else None
+            scene_post, imgs_post = _extract_scene(perception, obs_post, task_instruction=task_instruction)
+            hud_state.sam_masks = (
+                getattr(perception, "last_masks", None)
+                or getattr(perception, "last_sam_masks", None)
+            )
+            post_center = inj_res.get("post_center") or inj_res.get("post_frame") if isinstance(inj_res, dict) else None
             if post_center is None:
                 for o in scene_post:
                     if int(o.get("id", -2)) == obj_id:
@@ -403,20 +501,21 @@ async def run_disturbance_recovery_demo(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Skydive HUD & Live Disturbance Self-Recovery Demo")
+    parser = argparse.ArgumentParser(description="Skydive-RUA v3 Canopy HUD & Live Disturbance Self-Recovery Demo")
     parser.add_argument("--mode", choices=["clean", "disturbance", "both"], default="both")
+    parser.add_argument("--perception-mode", choices=["visual_rgbd", "oracle"], default="visual_rgbd")
+    parser.add_argument("--vision-url", default=os.getenv("VISION_SERVER_URL", "http://127.0.0.1:18900"))
     parser.add_argument("--suite", default="libero_spatial")
     parser.add_argument("--task-id", type=int, default=0)
     parser.add_argument("--init-idx", type=int, default=0)
-    parser.add_argument(
-        "--out-dir",
-        default="outputs/disturbance_demo",
-    )
+    parser.add_argument("--out-dir", default="outputs/demos_v3")
+    parser.add_argument("--mp4-name", default=None)
     parser.add_argument("--max-turns", type=int, default=16)
-    parser.add_argument("--fps", type=int, default=20)
+    parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--target-object", default=None)
     parser.add_argument("--nudge-m", type=float, default=0.06)
     parser.add_argument("--delta-xyz", type=float, nargs=3, default=None)
+    parser.add_argument("--export-gif", action="store_true", help="Also export <=7.5MB README preview GIF")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -431,8 +530,14 @@ def main() -> None:
                 out_dir=out_dir,
                 max_turns=args.max_turns,
                 fps=args.fps,
+                perception_mode=args.perception_mode,
+                vision_url=args.vision_url,
+                mp4_name=args.mp4_name if args.mode == "clean" else None,
             )
         )
+        if args.export_gif and results["clean"].get("mp4_path"):
+            mp4_p = Path(results["clean"]["mp4_path"])
+            results["clean"]["gif"] = export_preview_gif(mp4_p, out_dir / f"{mp4_p.stem}_preview.gif")
 
     if args.mode in ("disturbance", "both"):
         results["disturbance"] = asyncio.run(
@@ -446,8 +551,14 @@ def main() -> None:
                 target_object=args.target_object,
                 delta_xyz=args.delta_xyz,
                 nudge_m=args.nudge_m,
+                perception_mode=args.perception_mode,
+                vision_url=args.vision_url,
+                mp4_name=args.mp4_name if args.mode == "disturbance" else None,
             )
         )
+        if args.export_gif and results["disturbance"].get("mp4_path"):
+            mp4_p = Path(results["disturbance"]["mp4_path"])
+            results["disturbance"]["gif"] = export_preview_gif(mp4_p, out_dir / f"{mp4_p.stem}_preview.gif")
 
     print(json.dumps(results, indent=2))
 
