@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.env
+.env.local
+*.enc
+*.key
+*.log
+outputs/*/episodes/
+outputs/*/worker_logs/
+outputs/smoke*/
+outputs/env3d_verify/
+outputs/v2_smoke*/
+outputs/disturbance_demo/*.mp4
+outputs/disturbance_demo/*_snapshots/
