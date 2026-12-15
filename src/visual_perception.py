@@ -31,21 +31,21 @@ import numpy as np
 from scipy.spatial.transform import Rotation as R
 
 _SHOULDER_POS = np.array([0.0, 0.0, 0.333], dtype=np.float64)
+# Franka Panda parallel-jaw hardware opening aperture (URDF physical constant)
+_FRANKA_MAX_APERTURE_M = 0.0795
+_MAX_WHOLE_GRASP_WIDTH_M = 0.072  # 90.5% of Panda aperture; wider objects require rim grasps
 
-# Categories whose visual geometry is hollow/wide (rim-grasped when obb_width > 0.072m)
-_HOLLOW_WORDS = ("bowl", "ramekin", "mug", "cup", "plate", "pan")
-# Categories that are solid / narrow-waist (always grasp centered along PCA minor axis!)
-_SOLID_NARROW_WORDS = (
-    "book", "moka", "coffee pot", "kettle", "bottle", "can", "soup", "sauce",
-    "ketchup", "milk", "juice", "butter", "cheese", "pudding", "cookie", "box", "carton",
-)
-# Fixtures / containers (not picked up directly)
-_FIXTURE_WORDS = (
-    "cabinet", "stove", "burner", "microwave", "rack", "organizer", "caddy",
-    "drawer", "handle", "knob", "switch", "basket",
-)
-# Specific interactive parts take priority over enclosing parent fixtures during mask NMS
-_PART_PRIORITY_WORDS = ("handle", "knob", "switch")
+# Universal mechanical affordance keywords (domain-independent across any robot environment)
+_ARTICULATED_PART_WORDS = ("handle", "knob", "switch", "button", "lever", "dial")
+_ENCLOSURE_FIXTURE_WORDS = ("cabinet", "drawer", "stove", "oven", "microwave", "fridge", "shelf", "rack", "basket", "tray", "organizer", "caddy")
+
+# General English stop-words for domain-agnostic noun-phrase concept extraction
+_NLP_STOPWORDS = frozenset({
+    "pick", "up", "place", "put", "set", "move", "push", "pull", "open", "close", "turn", "on", "off",
+    "in", "into", "onto", "to", "from", "of", "the", "a", "an", "and", "both", "it", "them", "that",
+    "this", "next", "between", "left", "right", "front", "back", "top", "middle", "bottom", "center",
+    "inside", "outside", "above", "below", "near", "beside", "table", "tabletop", "compartment", "side",
+})
 
 
 def _round_vec(vec: Sequence[float], digits: int = 4) -> List[float]:
@@ -61,80 +61,50 @@ def _encode_jpeg_rgb(rgb: np.ndarray, quality: int = 85) -> bytes:
 
 
 def default_extract_scene_concepts(task_instruction: str) -> List[str]:
-    """Pure linguistic open-vocabulary concept extractor from natural language (zero task-ID hardcoding)."""
-    text = (task_instruction or "").lower()
+    """Domain-agnostic English noun-phrase extractor from natural language (zero benchmark dicts)."""
+    text = re.sub(r"[^a-z0-9\s-]", " ", (task_instruction or "").lower())
+    tokens = [t for t in text.split() if t]
+    phrases: List[str] = []
+    cur: List[str] = []
+    for tok in tokens:
+        if tok in _NLP_STOPWORDS:
+            if cur:
+                phrases.append(" ".join(cur))
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        phrases.append(" ".join(cur))
+
     concepts: List[str] = []
 
     def add(c: str) -> None:
-        if c not in concepts:
+        c = c.strip()
+        if c and c not in concepts:
             concepts.append(c)
 
-    # Common tabletop object & part vocabulary triggers (general English -> SAM 3 visual terms)
-    rules = [
-        (("black bowl",), ["black bowl"]),
-        (("bowl",), ["black bowl", "bowl"]),
-        (("ramekin",), ["small white bowl", "ramekin"]),
-        (("plate",), ["plate"]),
-        (("cookie",), ["cookie box", "box"]),
-        (("cabinet",), ["wooden cabinet", "cabinet"]),
-        (("drawer",), ["drawer handle", "drawer", "wooden cabinet"]),
-        (("stove",), ["stove burner", "stove knob", "switch"]),
-        (("basket",), ["basket"]),
-        (("soup",), ["soup can"]),
-        (("tomato",), ["tomato sauce can", "can"]),
-        (("cream cheese",), ["cream cheese box", "box"]),
-        (("butter",), ["butter box", "box"]),
-        (("salad dressing",), ["salad dressing bottle", "bottle"]),
-        (("bbq",), ["sauce bottle", "bottle"]),
-        (("ketchup",), ["ketchup bottle", "bottle"]),
-        (("milk",), ["milk carton", "carton"]),
-        (("orange juice",), ["juice carton", "carton"]),
-        (("pudding",), ["pudding box", "box"]),
-        (("wine bottle",), ["wine bottle"]),
-        (("rack",), ["wine rack"]),
-        (("moka",), ["coffee pot", "moka pot"]),
-        (("mug",), ["mug"]),
-        (("book",), ["book"]),
-        (("caddy",), ["desk organizer"]),
-        (("microwave",), ["microwave", "microwave handle", "door handle"]),
-        (("pan",), ["frying pan"]),
-    ]
-    for triggers, mapped in rules:
-        if any(t in text for t in triggers):
-            for m in mapped:
-                add(m)
+    for ph in phrases:
+        add(ph)
 
-    # Ensure concise concept budget (<= 7 concepts keeps SAM 3 shared-vision fast & high-precision)
+    # Universal mechanical affordance expansion (applies to any articulated household/lab fixture)
+    joined = " ".join(tokens)
+    if "drawer" in joined:
+        add("drawer handle")
+    if "stove" in joined or "burner" in joined:
+        add("stove knob")
+        add("switch")
+    if any(w in joined for w in ("microwave", "oven", "fridge", "door")):
+        add("door handle")
+
     if not concepts:
-        concepts = ["bowl", "plate", "mug", "bottle", "box", "cabinet"]
+        concepts = ["object", "container"]
     return concepts[:7]
 
 
 def _normalize_visual_label(raw_label: str) -> str:
-    """Clean open-vocabulary visual query into canonical compact label."""
-    s = raw_label.strip().lower()
-    alias = {
-        "small white bowl": "ramekin",
-        "coffee pot": "moka_pot",
-        "desk organizer": "desk_caddy",
-        "stove burner": "flat_stove",
-        "stove knob": "stove_knob",
-        "switch": "stove_knob",
-        "door handle": "microwave_handle",
-        "microwave handle": "microwave_handle",
-        "drawer handle": "drawer_handle",
-        "wooden cabinet": "wooden_cabinet",
-        "soup can": "soup_can",
-        "sauce bottle": "sauce_bottle",
-        "ketchup bottle": "ketchup_bottle",
-        "milk carton": "milk_carton",
-        "juice carton": "orange_juice_carton",
-        "cream cheese box": "cream_cheese",
-        "butter box": "butter",
-        "pudding box": "chocolate_pudding",
-        "cookie box": "cookie_box",
-    }
-    return alias.get(s, re.sub(r"\s+", "_", s))
+    """Normalize an open-vocabulary visual query into a clean snake_case identifier."""
+    s = re.sub(r"[^a-z0-9\s_-]", "", raw_label.strip().lower())
+    return re.sub(r"[\s-]+", "_", s).strip("_") or "object"
 
 
 class VisualRGBDPerception:
@@ -209,16 +179,13 @@ class VisualRGBDPerception:
             if not resolved:
                 resolved = default_extract_scene_concepts(inst)
 
-        # General open-vocabulary synonym enrichment for articulated stove controls & small bowls
+        # Universal mechanical affordance expansion (domain-agnostic)
         lower_set = {c.strip().lower() for c in resolved}
-        if any("stove" in c or "knob" in c for c in lower_set) and "switch" not in lower_set:
+        if any("stove" in c or "knob" in c or "burner" in c for c in lower_set) and "switch" not in lower_set:
             if len(resolved) < 7:
                 resolved.append("switch")
             else:
                 resolved[-1] = "switch"
-        if "ramekin" in lower_set and "small white bowl" not in lower_set:
-            if len(resolved) < 7:
-                resolved.append("small white bowl")
         return resolved
 
     # ------------------------------------------------------------------
@@ -389,7 +356,7 @@ class VisualRGBDPerception:
     ) -> List[Dict[str, Any]]:
         """Cross-class Mask IoU NMS (`IoU > 0.65` / `0.50`) preserving small articulated parts."""
         decoded = []
-        min_std_score = max(self.score_threshold, 0.35)
+        min_std_score = max(self.score_threshold, 0.33)
         for d in raw_dets:
             mask = self._decode_detection_mask(d, shape_hw)
             if mask is None:
@@ -399,10 +366,10 @@ class VisualRGBDPerception:
                 continue
             lbl = _normalize_visual_label(d["label"])
             sc = float(d["score"])
-            is_part = any(w in lbl for w in _PART_PRIORITY_WORDS)
-            is_low_contrast_fixture = any(w in lbl for w in ("cabinet", "microwave", "drawer", "bowl", "ramekin"))
-            # Filter low-confidence cross-class ghost masks (e.g. 0.28-0.33 burner->plate / gripper->caddy)
-            if not is_part and not is_low_contrast_fixture and sc < min_std_score:
+            is_part = any(w in lbl for w in _ARTICULATED_PART_WORDS)
+            is_large_enclosure = (area > 4500) or any(w in lbl for w in _ENCLOSURE_FIXTURE_WORDS)
+            # Filter low-confidence cross-class ghost masks while keeping small articulated parts & large enclosures
+            if not is_part and not is_large_enclosure and sc < min_std_score:
                 continue
             decoded.append(
                 {
@@ -581,9 +548,8 @@ class VisualRGBDPerception:
         all_items: List[Dict[str, Any]],
         cam_pos_f: Optional[np.ndarray] = None,
     ) -> None:
-        """Synthesize grasp_point / grasp_yaw / rim_offset_xy purely from RGB-D point cloud + Franka IK."""
-        lbl = item["label"]
-        if item["is_fixture"] or lbl == "basket":
+        """Synthesize grasp_point / grasp_yaw / rim_offset_xy purely from RGB-D point cloud + Franka URDF IK."""
+        if item["is_fixture"]:
             return
 
         ctr = item["_center"]
@@ -596,12 +562,11 @@ class VisualRGBDPerception:
         pts = item["_pts"]
         z_safe = float(getattr(self.env, "z_table_safe", 0.015))
 
-        is_forced_solid = any(w in lbl for w in _SOLID_NARROW_WORDS)
-        is_hollow_wide = (not is_forced_solid) and (
-            (any(w in lbl for w in _HOLLOW_WORDS) and obb_w > 0.072) or obb_w > 0.076
-        )
+        # Pure hardware aperture criterion: objects wider than 90.5% of Franka Panda's 79.5mm
+        # finger opening cannot be straddled whole and are grasped along their top rim perimeter.
+        is_wide_rim_object = obb_w > _MAX_WHOLE_GRASP_WIDTH_M
 
-        if is_hollow_wide:
+        if is_wide_rim_object:
             # Extract rim ring directly from top 1.8cm of RGB-D point cloud!
             top_pts = pts[pts[:, 2] >= z_top - 0.018]
             if top_pts.shape[0] >= 12:
@@ -613,16 +578,14 @@ class VisualRGBDPerception:
                 rx_est, ry_est = 0.5 * dx, 0.5 * dy
                 cx_r, cy_r = float(ctr[0]), float(ctr[1])
 
-            # Inset slightly deeper into tapered ceramic/plastic wall centerline so fingers
-            # pinch firmly instead of grazing the outer lip on first-try grasps!
-            rx = max(0.022, min(rx_est - 0.009, 0.044))
-            ry = max(0.022, min(ry_est - 0.009, 0.044))
-            # For thin flat hollow objects (e.g., plates with z_top < 2.5cm), descend to z_safe (1.5cm)
-            # so finger pads actually straddle the rim instead of closing in empty air above z_top!
-            if z_top < 0.025:
-                z_grasp = max(z_safe, z_top - 0.004)
-            else:
-                z_grasp = max(z_safe + 0.004, z_top - min(0.024, 0.50 * max(dz, 0.03)))
+            # Continuous height-proportional wall setback: shallow platters stay on outer lip,
+            # taller tapered vessels inset smoothly toward the vessel wall centerline.
+            t_height = max(0.0, min(1.0, (dz - 0.012) / 0.030))
+            rim_inset = 0.0055 + 0.0035 * t_height
+            r_cap = 0.052 - 0.008 * t_height
+            rx = max(0.022, min(rx_est - rim_inset, r_cap))
+            ry = max(0.022, min(ry_est - rim_inset, r_cap))
+            z_grasp = max(z_safe, z_top - min(0.024, max(0.004, 0.50 * dz)))
 
             candidates = [
                 (np.array([0.0, +ry, 0.0]), 0.0, 0.016),
@@ -701,10 +664,16 @@ class VisualRGBDPerception:
                 z_grasp = best_z
                 yaw = best_yaw
 
-        # 2) Pure single-view RGB-D self-occlusion inward ray shift for thick tall solid bodies:
-        # A single depth camera only observes the front surface; when lateral span exceeds
-        # visible depth span along the viewing ray, shift XY into the solid interior along cam->obj ray.
-        if cam_pos_f is not None and z_top >= 0.115 and obb_w >= 0.040 and pts.shape[0] >= 40:
+        # 2) Single-view RGB-D camera-ray geometry for upright solid objects (z_top >= 11cm):
+        #    - Compact upright cartons/bottles (lat_span <= 7.2cm, e.g. milk/OJ/bottles):
+        #      single-view depth truncates ray_span (~2.5-3.5cm), tricking 2D PCA into pinching along
+        #      the occluded depth ray. Instead, pinch across the 100%-observed lateral camera axis
+        #      `u_perp` (yaw ~ 0.0, zero depth bias!) and shift inward along `u_ray` into the carton center.
+        #    - Wide-handled tall objects (lat_span > 7.2cm, obb_w >= 4.0cm, e.g. moka pot):
+        #      keep narrow-waist yaw & self-occlusion inward shift (up to 16mm) along `u_ray`.
+        #    - Wide flat/rotated slabs (e.g. 45-deg book, lat_span > 7.2cm, obb_w < 4.0cm):
+        #      keep exact 2D PCA minor-axis `obb_yaw` untouched!
+        if cam_pos_f is not None and z_top >= 0.110 and pts.shape[0] >= 40:
             ray_xy = grasp_xy - np.asarray(cam_pos_f, dtype=np.float64)[:2]
             rn = float(np.linalg.norm(ray_xy))
             if rn > 1e-4:
@@ -714,7 +683,18 @@ class VisualRGBDPerception:
                 proj_lat = pts[:, :2] @ u_perp
                 ray_span = float(np.percentile(proj_ray, 95) - np.percentile(proj_ray, 5))
                 lat_span = float(np.percentile(proj_lat, 95) - np.percentile(proj_lat, 5))
-                if lat_span > ray_span + 0.008:
+                if lat_span <= 0.072:
+                    # Align finger opening axis [-sin(yaw), cos(yaw)] with observed lateral axis u_perp!
+                    lat_yaw = math.atan2(-float(u_perp[0]), float(u_perp[1]))
+                    while lat_yaw > math.pi * 0.5:
+                        lat_yaw -= math.pi
+                    while lat_yaw < -math.pi * 0.5:
+                        lat_yaw += math.pi
+                    yaw = round(float(lat_yaw), 4)
+                    if lat_span > ray_span + 0.005:
+                        inward_shift = min(0.014, max(0.0, 0.50 * (lat_span - ray_span)))
+                        grasp_xy = grasp_xy + inward_shift * u_ray
+                elif obb_w >= 0.040 and lat_span > ray_span + 0.008:
                     inward_shift = min(0.016, max(0.0, 0.35 * (lat_span - ray_span)))
                     grasp_xy = grasp_xy + inward_shift * u_ray
 
@@ -1022,7 +1002,11 @@ class VisualRGBDPerception:
 
             obb_w, obb_l, obb_yaw = self._pca_obb_2d(pts_c[:, :2])
             lbl = det["label"]
-            is_fixture = any(w in lbl for w in _FIXTURE_WORDS)
+            is_fixture = (
+                any(w in lbl for w in _ARTICULATED_PART_WORDS)
+                or any(w in lbl for w in _ENCLOSURE_FIXTURE_WORDS)
+                or (obb_w > 0.135 and obb_l > 0.135)
+            )
             color_hint = self._estimate_mask_color(av_rgb, use_mask)
 
             item: Dict[str, Any] = {
@@ -1058,10 +1042,10 @@ class VisualRGBDPerception:
                 item["handle_rpy"] = handle_rpy
                 item["pull_axis"] = _round_vec(pull_ax, 4)
                 item["push_axis"] = _round_vec(-pull_ax, 4)
-            elif "knob" in lbl or "switch" in lbl:
+            elif any(w in lbl for w in ("knob", "switch", "dial", "button")):
                 z_safe = float(getattr(self.env, "z_table_safe", 0.015))
                 item["knob_point"] = _round_vec([ctr[0], ctr[1], max(z_safe + 0.015, z_top - 0.010)], 4)
-                item["knob_turn_yaw"] = 1.4
+                item["rotary_affordance"] = True
 
             items.append(item)
 
@@ -1110,3 +1094,133 @@ class VisualRGBDPerception:
         if crop_rgb is not None:
             annotated_imgs["candidate_crops"] = _encode_jpeg_rgb(crop_rgb, quality=90)
         return scene_3d, annotated_imgs
+
+    # ------------------------------------------------------------------
+    # Skydive Streaming Mid-Flight Visual Target Tracker (~200ms via GPU SAM 3)
+    # ------------------------------------------------------------------
+    def track_target_midflight(
+        self,
+        obs: Optional[Dict[str, Any]],
+        concept: str,
+        prev_center: Sequence[float],
+        max_jump_m: float = 0.40,
+    ) -> Dict[str, Any]:
+        """Track a single target object mid-flight using calibrated RGB-D + 1-concept GPU SAM 3.
+
+        Designed for real-time C^2 OTG hot-swap (`SharedControlState.target_tcp` override) when
+        a target object moves or is displaced while the robot arm is flying in mid-air.
+        Returns updated 3D center, grasp_point, grasp_yaw, rim_offset_xy, delta_xyz, and shift_m.
+        """
+        import time as _time
+
+        t0 = _time.perf_counter()
+        cur_obs = obs if obs is not None else self.env.get_observation(render_depth=True, render_wrist=False)
+        av_rgb = cur_obs["agentview_rgb"]
+        av_depth = cur_obs["agentview_depth"]
+        cam_av = cur_obs["cameras"]["third_person"]
+        cam_pos_f = np.asarray(cam_av["T_frame_cam"], dtype=np.float64)[:3, 3]
+        robot_tcp = np.asarray(cur_obs.get("robot_tcp", [0.45, 0.0, 0.27]), dtype=np.float64)[:3]
+        prev_c = np.asarray(prev_center, dtype=np.float64)[:3]
+
+        query = str(concept or "object").replace("_", " ").strip()
+        raw_dets, vision_ms = self._call_vision_server(av_rgb, [query])
+        self._last_vision_ms = vision_ms
+
+        h, w = int(av_rgb.shape[0]), int(av_rgb.shape[1])
+        deduped = self._deduplicate_masks(raw_dets, (h, w))
+        pts_map = self._unproject_depth_image(av_depth, cam_av)
+        erode_k = np.ones((3, 3), dtype=np.uint8)
+
+        candidates: List[Dict[str, Any]] = []
+        for det in deduped:
+            mask = det["mask"]
+            if det["area"] > 120:
+                eroded = cv2.erode(mask.astype(np.uint8), erode_k, iterations=1) > 0
+                use_mask = eroded if int(np.count_nonzero(eroded)) >= 15 else mask
+            else:
+                use_mask = mask
+            pts = pts_map[use_mask]
+            valid = (
+                np.all(np.isfinite(pts), axis=1)
+                & (pts[:, 0] >= 0.12)
+                & (pts[:, 0] <= 1.05)
+                & (pts[:, 1] >= -0.65)
+                & (pts[:, 1] <= 0.65)
+                & (pts[:, 2] >= -0.015)
+                & (pts[:, 2] <= 0.65)
+            )
+            pts = pts[valid]
+            if pts.shape[0] < 10:
+                continue
+            q_lo = np.percentile(pts, 5, axis=0)
+            q_hi = np.percentile(pts, 95, axis=0)
+            inlier = np.all((pts >= q_lo - 0.01) & (pts <= q_hi + 0.01), axis=1)
+            pts_c = pts[inlier] if int(np.count_nonzero(inlier)) >= 8 else pts
+            mn = np.percentile(pts_c, 3, axis=0)
+            mx = np.percentile(pts_c, 98, axis=0)
+            ctr = 0.5 * (mn + mx)
+            sz = np.maximum(mx - mn, 0.008)
+            z_top = float(mx[2])
+            if z_top < 0.006:
+                continue
+            # Exclude robot gripper/wrist self-mask
+            if (float(np.linalg.norm(ctr - robot_tcp)) < 0.095 and float(ctr[2]) > 0.22) or float(ctr[2]) > 0.42:
+                continue
+            dist_prev = float(np.linalg.norm(ctr[:2] - prev_c[:2]))
+            if dist_prev > float(max_jump_m):
+                continue
+            obb_w, obb_l, obb_yaw = self._pca_obb_2d(pts_c[:, :2])
+            cand: Dict[str, Any] = {
+                "label": det["label"],
+                "score": round(float(det["score"]), 3),
+                "center": _round_vec(ctr, 4),
+                "bbox_size": _round_vec(sz, 4),
+                "z_top": round(z_top, 4),
+                "obb_width": round(obb_w, 4),
+                "obb_yaw": round(obb_yaw, 4),
+                "is_fixture": False,
+                "_center": ctr,
+                "_bbox_size": sz,
+                "_aabb_min": mn,
+                "_aabb_max": mx,
+                "_z_min": float(max(0.0, mn[2])),
+                "_obb_width": obb_w,
+                "_obb_yaw": obb_yaw,
+                "_pts": pts_c,
+                "_mask": mask,
+                "_bbox_xyxy": det["bbox_xyxy"],
+                "_dist_prev": dist_prev,
+            }
+            candidates.append(cand)
+
+        total_ms = ( _time.perf_counter() - t0 ) * 1000.0
+        if not candidates:
+            return {
+                "found": False,
+                "concept": query,
+                "vision_ms": round(vision_ms, 1),
+                "latency_ms": round(total_ms, 1),
+            }
+
+        # Associate with the instance closest in 3D to previous tracked position
+        best_idx = min(range(len(candidates)), key=lambda i: candidates[i]["_dist_prev"])
+        self._synthesize_grasp_from_pointcloud(candidates[best_idx], best_idx, candidates, cam_pos_f=cam_pos_f)
+        best = candidates[best_idx]
+        delta_xyz = best["_center"] - prev_c
+        return {
+            "found": True,
+            "concept": query,
+            "label": best["label"],
+            "score": best["score"],
+            "center": best["center"],
+            "z_top": best["z_top"],
+            "grasp_point": best.get("grasp_point"),
+            "grasp_yaw": best.get("grasp_yaw"),
+            "rim_offset_xy": best.get("rim_offset_xy", [0.0, 0.0]),
+            "delta_xyz": _round_vec(delta_xyz, 4),
+            "shift_m": round(float(np.linalg.norm(delta_xyz[:2])), 4),
+            "bbox_xyxy": best["_bbox_xyxy"],
+            "mask": best["_mask"],
+            "vision_ms": round(vision_ms, 1),
+            "latency_ms": round(total_ms, 1),
+        }

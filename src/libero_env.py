@@ -101,46 +101,9 @@ class ControllerStepState:
 
 
 def _clean_object_label(raw_name: str) -> str:
-    """Strip instance indices (`_1`, `_2`) for diagnostic oracle mode only."""
-    s = re.sub(r"_\d+$", "", raw_name.strip().lower())
-    exact_map = {
-        "akita_black_bowl": "black_bowl",
-        "glazed_rim_porcelain_ramekin": "ramekin",
-        "cookies": "cookie_box",
-        "plate": "plate",
-        "wooden_cabinet": "wooden_cabinet",
-        "white_cabinet": "white_cabinet",
-        "flat_stove": "flat_stove",
-        "alphabet_soup": "alphabet_soup_can",
-        "bbq_sauce": "bbq_sauce_bottle",
-        "butter": "butter",
-        "chocolate_pudding": "chocolate_pudding",
-        "cream_cheese": "cream_cheese",
-        "ketchup": "ketchup_bottle",
-        "milk": "milk_carton",
-        "orange_juice": "orange_juice_carton",
-        "salad_dressing": "salad_dressing_bottle",
-        "tomato_sauce": "tomato_sauce_can",
-        "basket": "basket",
-        "wine_bottle": "wine_bottle",
-        "wine_rack": "wine_rack",
-        "wooden_tray": "wooden_tray",
-        "porcelain_mug": "white_mug",
-        "white_yellow_mug": "yellow_white_mug",
-        "red_coffee_mug": "red_mug",
-        "black_book": "black_book",
-        "yellow_book": "yellow_book",
-        "caddy": "desk_caddy",
-        "desk_caddy": "desk_caddy",
-        "microwave": "microwave",
-        "moka_pot": "moka_pot",
-        "frying_pan": "frying_pan",
-        "chefmate_8_frypan": "frying_pan",
-    }
-    if s in exact_map:
-        return exact_map[s]
-    s = re.sub(r"_main$", "", s)
-    return exact_map.get(s, s)
+    """Strip instance suffixes (`_1`, `_main`) for diagnostic oracle mode only."""
+    s = re.sub(r"(_\d+|_main)+$", "", raw_name.strip().lower())
+    return s or raw_name.strip().lower()
 
 
 class LiberoHarnessEnv:

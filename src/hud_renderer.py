@@ -81,6 +81,14 @@ class HUDState:
     reasoning_effort: str = "low"  # "minimal" | "low" | "high"
     vlm_thinking: bool = False
     vlm_thinking_elapsed_s: float = 0.0
+    streaming_liftoff_active: bool = False
+
+    # Mid-Flight C2 OTG Hot-Swap AR Overlay
+    hotswap_count: int = 0
+    hotswap_old_pt_3d: Optional[List[float]] = None
+    hotswap_new_pt_3d: Optional[List[float]] = None
+    hotswap_label: str = ""
+    otg_arc_3d: Optional[List[List[float]]] = None  # live SmoothHotSwapOTG.preview_arc() 3D curve!
     gateway_status: str = "INIT"
     # e.g. "PREVIEW OK (<15ms)", "PREVIEW REJECTED", "EXECUTING",
     # "WATCHDOG: EARLY_STOP_EMPTY_GRASP", "WATCHDOG: EARLY_STOP_COLLISION",
@@ -93,6 +101,8 @@ class HUDState:
     preview_ms: float = 0.0
     vlm_wall_ms: float = 0.0
     vlm_ttft_ms: float = 0.0
+    ttfa_ms: float = 0.0
+    decode_hidden_ms: float = 0.0
     lookahead_hidden_ms: float = 0.0
     visible_pause_ms: float = 0.0
     lookahead_active: bool = False
@@ -499,14 +509,14 @@ class HUDRecorder:
         draw.line([(0, 46), (self.WIDTH, 46)], fill=CARD_BORDER_HI, width=1)
 
         # Brand pill
-        _draw_rounded_rect(draw, (16, 10, 240, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
-        draw.text((25, 16), "SKYDIVE-RUA v3 · CANOPY", font=self.f_h2, fill=TEXT_PRIMARY)
+        _draw_rounded_rect(draw, (16, 10, 244, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
+        draw.text((25, 16), "SKYDIVE-RUA v4 | STREAM", font=self.f_h2, fill=TEXT_PRIMARY)
 
         # Task instruction
         task_txt = state.task_instruction.strip() or "LIBERO 7-DoF Manipulation"
-        if len(task_txt) > 61:
-            task_txt = task_txt[:58] + "..."
-        draw.text((252, 14), f"TASK: {task_txt}", font=self.f_title, fill=TEXT_PRIMARY)
+        if len(task_txt) > 60:
+            task_txt = task_txt[:57] + "..."
+        draw.text((256, 14), f"TASK: {task_txt}", font=self.f_title, fill=TEXT_PRIMARY)
 
         # Right-side turn/step/completion timer + status pill
         status_map = {
@@ -546,6 +556,10 @@ class HUDRecorder:
 
         # Overlay RGB-D depth-normal affordance vectors (e.g. drawer pull_axis / stove knob)
         self._draw_affordance_vectors(draw, state, project_fn)
+
+        # Overlay Mid-Flight Hot-Swap AR target reticles & live bending C2 OTG arc
+        self._draw_otg_arc(canvas, draw, state, project_fn)
+        self._draw_hotswap_ar_reticle(canvas, draw, state, project_fn)
 
         # Overlay glowing 3D planned multi-phase waypoints, vectors & live TCP motion trail
         self._draw_3d_waypoints(canvas, draw, state, project_fn)
@@ -724,6 +738,96 @@ class HUDRecorder:
                 ly = int(np.clip(pts_px[1][1] - 12, self.CAM_Y + 38, self.CAM_Y + self.CAM_H - 22))
                 _draw_rounded_rect(draw, (lx, ly, lx + 128, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
                 draw.text((lx + 6, ly + 2), lbl, font=self.f_small_bold, fill=col)
+
+    def _draw_otg_arc(
+        self,
+        canvas: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: HUDState,
+        project_fn: Optional[Callable[[Any], Any]],
+    ) -> None:
+        """Render the live bending C2 velocity-continuous OTG future curve (`otg.preview_arc`)."""
+        if project_fn is None or not state.otg_arc_3d or len(state.otg_arc_3d) < 2:
+            return
+        pts_3d = [[float(p[0]), float(p[1]), float(p[2])] for p in state.otg_arc_3d if len(p) >= 3]
+        if len(pts_3d) < 2:
+            return
+        proj = self._project_points(pts_3d, project_fn)
+        valid_px = [p for p in proj if self._in_cam_bounds(p)]
+        if len(valid_px) < 2:
+            return
+
+        glow = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow)
+        for i in range(len(valid_px) - 1):
+            p0, p1 = valid_px[i], valid_px[i + 1]
+            assert p0 is not None and p1 is not None
+            gd.line([p0, p1], fill=(34, 211, 238, 125), width=8)
+            gd.line([p0, p1], fill=(224, 252, 255, 220), width=3)
+        blended = Image.alpha_composite(canvas.convert("RGBA"), glow).convert("RGB")
+        canvas.paste(blended)
+        if len(valid_px) >= 2 and valid_px[-2] is not None and valid_px[-1] is not None:
+            _draw_arrow(draw, valid_px[-2], valid_px[-1], CYAN, width=3, head_len=11.0)
+
+    def _draw_hotswap_ar_reticle(
+        self,
+        canvas: Image.Image,
+        draw: ImageDraw.ImageDraw,
+        state: HUDState,
+        project_fn: Optional[Callable[[Any], Any]],
+    ) -> None:
+        """Render Skydive-style Mid-Flight Hot-Swap AR reticles (ghost old target -> glowing cyan lock)."""
+        if project_fn is None or (state.hotswap_old_pt_3d is None and state.hotswap_new_pt_3d is None):
+            return
+        pts: List[List[float]] = []
+        idx_old = -1
+        idx_new = -1
+        if state.hotswap_old_pt_3d is not None and len(state.hotswap_old_pt_3d) >= 3:
+            idx_old = len(pts)
+            pts.append([float(state.hotswap_old_pt_3d[0]), float(state.hotswap_old_pt_3d[1]), float(state.hotswap_old_pt_3d[2])])
+        if state.hotswap_new_pt_3d is not None and len(state.hotswap_new_pt_3d) >= 3:
+            idx_new = len(pts)
+            pts.append([float(state.hotswap_new_pt_3d[0]), float(state.hotswap_new_pt_3d[1]), float(state.hotswap_new_pt_3d[2])])
+        if not pts:
+            return
+
+        proj = self._project_points(pts, project_fn)
+        p_old = proj[idx_old] if idx_old >= 0 else None
+        p_new = proj[idx_new] if idx_new >= 0 else None
+
+        if self._in_cam_bounds(p_old):
+            assert p_old is not None
+            ox, oy = p_old
+            draw.ellipse([ox - 16, oy - 16, ox + 16, oy + 16], outline=AMBER, width=2)
+            draw.line([(ox - 8, oy - 8), (ox + 8, oy + 8)], fill=AMBER, width=2)
+            draw.line([(ox - 8, oy + 8), (ox + 8, oy - 8)], fill=AMBER, width=2)
+
+        if self._in_cam_bounds(p_old) and self._in_cam_bounds(p_new):
+            assert p_old is not None and p_new is not None
+            _draw_dashed_line(draw, p_old, p_new, CYAN, width=3, dash_len=7.0, gap_len=4.0)
+            _draw_arrow(draw, p_old, p_new, CYAN, width=2, head_len=12.0)
+
+        if self._in_cam_bounds(p_new):
+            assert p_new is not None
+            nx, ny = p_new
+            # Glowing double AR lock ring
+            glow = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
+            gd = ImageDraw.Draw(glow)
+            gd.ellipse([nx - 24, ny - 24, nx + 24, ny + 24], fill=(34, 211, 238, 38), outline=(34, 211, 238, 180), width=3)
+            blended = Image.alpha_composite(canvas.convert("RGBA"), glow).convert("RGB")
+            canvas.paste(blended)
+            draw.ellipse([nx - 17, ny - 17, nx + 17, ny + 17], outline=CYAN, width=2)
+            draw.line([(nx - 24, ny), (nx - 10, ny)], fill=TEXT_PRIMARY, width=2)
+            draw.line([(nx + 10, ny), (nx + 24, ny)], fill=TEXT_PRIMARY, width=2)
+            draw.line([(nx, ny - 24), (nx, ny - 10)], fill=TEXT_PRIMARY, width=2)
+            draw.line([(nx, ny + 10), (nx, ny + 24)], fill=TEXT_PRIMARY, width=2)
+
+            if state.hotswap_label:
+                lbl = state.hotswap_label[:30]
+                lx = int(np.clip(nx + 22, self.CAM_X + 8, self.CAM_X + self.CAM_W - 210))
+                ly = int(np.clip(ny - 24, self.CAM_Y + 40, self.CAM_Y + self.CAM_H - 26))
+                _draw_rounded_rect(draw, (lx, ly, lx + 200, ly + 20), radius=5, fill=CYAN_DARK, outline=CYAN, width=2)
+                draw.text((lx + 7, ly + 3), lbl, font=self.f_small_bold, fill=TEXT_PRIMARY)
 
     def _draw_3d_waypoints(
         self,
@@ -905,7 +1009,10 @@ class HUDRecorder:
             lx += 76
 
         # Counters at bottom-right of footer
-        cnt_txt = f"WD Saves: {state.watchdog_saves} | Prefetch Hits: {state.lookahead_hits} | Preview Rej: {state.preview_rejects}"
+        cnt_txt = (
+            f"WD Saves: {state.watchdog_saves} | Prefetch: {state.lookahead_hits} "
+            f"| HotSwaps: {state.hotswap_count} | Preview Rej: {state.preview_rejects}"
+        )
         draw.text((x0 + 12, y0 + 91), cnt_txt, font=self.f_mono, fill=TEXT_MUTED)
 
     def _draw_routing_gateway_card(
@@ -988,12 +1095,15 @@ class HUDRecorder:
             fill=vp_col,
         )
 
+        total_overlap_ms = state.lookahead_hidden_ms + state.decode_hidden_ms
+        overlap_lbl = "Stream+LA Saved" if state.decode_hidden_ms > 0 else "Lookahead Saved"
+        vlm_lbl = f"{state.vlm_wall_ms:5.0f} ms  (TTFA {state.ttfa_ms:.0f})" if state.ttfa_ms > 0 else f"{state.vlm_wall_ms:5.0f} ms  (TTFT {state.vlm_ttft_ms:.0f})"
         rows = [
-            ("Perception 3D", state.perception_ms, 100.0, SKY, f"{state.perception_ms:5.1f} ms  (<=80)"),
+            ("Perception 3D", state.perception_ms, 350.0, SKY, f"{state.perception_ms:5.1f} ms"),
             ("GW Preview", state.preview_ms, 25.0, EMERALD, f"{state.preview_ms:5.1f} ms  (<=15)"),
-            ("VLM Wall", state.vlm_wall_ms, 2500.0, BLUE, f"{state.vlm_wall_ms:5.0f} ms  (TTFT {state.vlm_ttft_ms:.0f})"),
-            ("Lookahead Saved", state.lookahead_hidden_ms, 1500.0, CYAN, f"-{state.lookahead_hidden_ms:4.0f} ms  overlap"),
-            ("Visible Pause", state.visible_pause_ms, 2500.0, vp_col, f"{state.visible_pause_ms:5.0f} ms  net"),
+            ("VLM Wall", state.vlm_wall_ms, 5000.0, BLUE, vlm_lbl),
+            (overlap_lbl, total_overlap_ms, 2500.0, CYAN, f"-{total_overlap_ms:4.0f} ms  overlap"),
+            ("Visible Pause", state.visible_pause_ms, 4000.0, vp_col, f"{state.visible_pause_ms:5.0f} ms  net"),
         ]
 
         ry = y0 + 34
