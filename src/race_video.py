@@ -114,12 +114,13 @@ async def record_policy_timeline(
     system_prompt: Optional[str],
     tools: Optional[List[Dict[str, Any]]],
     select_effort_fn: Optional[Callable[..., str]] = None,
-    sample_stride: int = 2,
+    sample_stride: int = 4,
     frame_size: Tuple[int, int] = (608, 456),
 ) -> Tuple[List[RaceSample], Dict[str, Any]]:
     """Run one episode with unmodified `run_episode()` while capturing 1x wall-clock RaceSamples."""
     samples: List[RaceSample] = []
     t0 = time.perf_counter()
+    capture_overhead_s = [0.0]
     state_box = {
         "turn": 1,
         "sim_step": 0,
@@ -128,7 +129,11 @@ async def record_policy_timeline(
         "last_rgb": None,
     }
 
+    def _policy_now() -> float:
+        return max(0.0, time.perf_counter() - t0 - capture_overhead_s[0])
+
     def _capture_rgb() -> np.ndarray:
+        _c0 = time.perf_counter()
         obs = _get_fast_hud_obs(env)
         ag, _ = _extract_camera_views(obs)
         if (
@@ -152,6 +157,7 @@ async def record_policy_timeline(
             pil = pil.resize(frame_size, Image.Resampling.BILINEAR)
         arr = np.asarray(pil, dtype=np.uint8)
         state_box["last_rgb"] = arr
+        capture_overhead_s[0] += time.perf_counter() - _c0
         return arr
 
     # Capture t=0 initial frame
@@ -172,10 +178,11 @@ async def record_policy_timeline(
 
     def _on_vlm_start() -> None:
         state_box["vlm_calls"] += 1
+        ts = _policy_now()
         rgb = state_box["last_rgb"] if state_box["last_rgb"] is not None else _capture_rgb()
         samples.append(
             RaceSample(
-                wall_s=time.perf_counter() - t0,
+                wall_s=ts,
                 rgb=rgb,
                 turn=state_box["vlm_calls"],
                 sim_step=state_box["sim_step"],
@@ -188,10 +195,11 @@ async def record_policy_timeline(
         )
 
     def _on_vlm_end() -> None:
+        ts = _policy_now()
         rgb = state_box["last_rgb"] if state_box["last_rgb"] is not None else _capture_rgb()
         samples.append(
             RaceSample(
-                wall_s=time.perf_counter() - t0,
+                wall_s=ts,
                 rgb=rgb,
                 turn=state_box["vlm_calls"],
                 sim_step=state_box["sim_step"],
@@ -216,10 +224,11 @@ async def record_policy_timeline(
         state_box["sim_step"] += 1
         state_box["phase"] = str(phase.get("name", "move"))
         if step_i == 0 or step_i == n_steps - 1 or (step_i % max(1, sample_stride) == 0):
+            ts = _policy_now()
             rgb = _capture_rgb()
             samples.append(
                 RaceSample(
-                    wall_s=time.perf_counter() - t0,
+                    wall_s=ts,
                     rgb=rgb,
                     turn=turn,
                     sim_step=state_box["sim_step"],
@@ -243,7 +252,7 @@ async def record_policy_timeline(
         select_effort_fn=select_effort_fn,
         step_hook=_hook,
     )
-    end_wall = time.perf_counter() - t0
+    end_wall = _policy_now()
     final_rgb = _capture_rgb()
     samples.append(
         RaceSample(
@@ -258,7 +267,10 @@ async def record_policy_timeline(
             vlm_calls=res.total_turns,
         )
     )
-    return samples, res.to_dict()
+    meta = res.to_dict()
+    meta["total_wall_s"] = round(end_wall, 3)
+    meta["capture_overhead_s"] = round(capture_overhead_s[0], 3)
+    return samples, meta
 
 
 def _sample_at(samples: List[RaceSample], t_s: float) -> RaceSample:
@@ -357,14 +369,14 @@ def render_race_video(
             draw.rectangle([0, 0, W, 52], fill=HEADER_BG)
             draw.line([(0, 52), (W, 52)], fill=CARD_BORDER_HI, width=1)
             _draw_rounded_rect(draw, (20, 11, 290, 41), radius=7, fill=BLUE_DARK, outline=CYAN, width=1)
-            draw.text((32, 18), "SKYDIVE-RUA v3 · 1× REAL-TIME RACE", font=f_h2, fill=TEXT_PRIMARY)
+            draw.text((32, 18), "SKYDIVE-RUA v3 | 1x REAL-TIME RACE", font=f_h2, fill=TEXT_PRIMARY)
 
             t_lbl = task_instruction if len(task_instruction) <= 62 else task_instruction[:59] + "..."
             draw.text((304, 16), f"TASK: {t_lbl}", font=f_title, fill=TEXT_PRIMARY)
 
             # Master 1x stopwatch
             _draw_rounded_rect(draw, (1096, 11, 1260, 41), radius=7, fill=(15, 23, 42), outline=CYAN, width=2)
-            draw.text((1114, 17), f"1× TIME {t_s:05.2f}s", font=f_mono, fill=CYAN)
+            draw.text((1114, 17), f"1x TIME {t_s:05.2f}s", font=f_mono, fill=CYAN)
 
             # Sub-headers for Left vs Right panes
             _draw_rounded_rect(draw, (lx0, 64, lx0 + pane_w, 104), radius=7, fill=CARD_BG, outline=ROSE, width=2)
@@ -422,10 +434,10 @@ def render_race_video(
                     outline=EMERALD,
                     width=3,
                 )
-                draw.text((rx0 + 74, py0 + pane_h // 2 - 42), f"DONE ✓  {right_dur:.1f}s", font=f_big, fill=TEXT_PRIMARY)
+                draw.text((rx0 + 74, py0 + pane_h // 2 - 42), f"SOLVED!  {right_dur:.1f}s", font=f_big, fill=TEXT_PRIMARY)
                 draw.text(
                     (rx0 + 74, py0 + pane_h // 2 + 6),
-                    f"{speedup:.1f}× FASTER  |  {right_meta.get('total_turns', rs.turn)} VLM TURN(S)  |  0% SIM ORACLE",
+                    f"{speedup:.1f}x FASTER  |  {right_meta.get('total_turns', rs.turn)} VLM TURN(S)  |  0% SIM ORACLE",
                     font=f_h2,
                     fill=(167, 243, 208),
                 )
@@ -450,7 +462,7 @@ def render_race_video(
 
             _draw_rounded_rect(draw, (rx0, by0, rx0 + pane_w, by1), radius=8, fill=CARD_BG, outline=EMERALD if rs.done else CARD_BORDER, width=1)
             r_el = min(t_s, right_dur)
-            draw.text((rx0 + 16, by0 + 12), f"ELAPSED: {r_el:5.1f}s   |   VLM TURNS: {rs.turn}   |   SPEEDUP: {speedup:.1f}×", font=f_mono, fill=EMERALD)
+            draw.text((rx0 + 16, by0 + 12), f"ELAPSED: {r_el:5.1f}s   |   VLM TURNS: {rs.turn}   |   SPEEDUP: {speedup:.1f}x", font=f_mono, fill=EMERALD)
             _draw_rounded_rect(draw, (rx0 + 16, by0 + 44, rx0 + pane_w - 16, by0 + 62), radius=4, fill=(30, 41, 59))
             r_frac = min(1.0, r_el / max(right_dur, 0.1))
             _draw_rounded_rect(draw, (rx0 + 16, by0 + 44, rx0 + 16 + max(4, int((pane_w - 32) * r_frac)), by0 + 62), radius=4, fill=EMERALD)

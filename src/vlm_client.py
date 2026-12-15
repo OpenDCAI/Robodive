@@ -278,7 +278,7 @@ def _normalize_phase_item(ph: Any, idx: int) -> Tuple[Optional[Dict[str, Any]], 
 
 
 def _validate_and_normalize_tool_call(
-    tool_name: str, raw_args: Any, *, max_phases: int = 8
+    tool_name: str, raw_args: Any, *, max_phases: int = 16
 ) -> Tuple[str, Dict[str, Any], bool, str]:
     """Parse and validate tool arguments against the strict 3-tool contract."""
     if isinstance(raw_args, str):
@@ -296,7 +296,7 @@ def _validate_and_normalize_tool_call(
 
     if tool_name == "execute_trajectory":
         phases = args.get("phases")
-        cap = max(1, min(8, int(max_phases)))
+        cap = max(1, min(16, int(max_phases)))
         if not isinstance(phases, list) or not (1 <= len(phases) <= cap):
             return tool_name, {"error": f"execute_trajectory requires 1..{cap} phases"}, False, "bad_phases_len"
         norm_phases: List[Dict[str, Any]] = []
@@ -345,13 +345,14 @@ class AstraVLMClient:
         stream: bool = True,
         timeout_s: float = 60.0,
         max_retries: int = 3,
-        prompt_cache_key: str = "skydive-rua-v3",
+        prompt_cache_key: str = "skydive-rua-v3-4",
         image_detail: str = "auto",
         third_person_max_side: Optional[int] = 512,
         wrist_max_side: Optional[int] = 320,
+        crops_max_side: Optional[int] = 384,
         omit_wrist_on_init: bool = True,
         include_prev_key_image: str = "never",
-        low_effort_min_tokens: int = 450,
+        low_effort_min_tokens: int = 950,
         high_effort_min_tokens: int = 2048,
     ) -> None:
         self._api_key = (api_key or "").strip() or load_novita_api_key(config_dir=config_dir)
@@ -365,6 +366,7 @@ class AstraVLMClient:
         self.image_detail = str(image_detail)
         self.third_person_max_side = third_person_max_side
         self.wrist_max_side = wrist_max_side
+        self.crops_max_side = crops_max_side
         self.omit_wrist_on_init = bool(omit_wrist_on_init)
         self.include_prev_key_image = str(include_prev_key_image)
         self.low_effort_min_tokens = int(low_effort_min_tokens)
@@ -411,6 +413,21 @@ class AstraVLMClient:
         if step == 0 and status == "INIT" and tcp_z >= 0.20:
             return False
         return True
+
+    def _should_include_crops(
+        self,
+        step: int,
+        receipt: Optional[Mapping[str, Any]],
+        gripper_width_m: float,
+    ) -> bool:
+        status = str((receipt or {}).get("status", ""))
+        # Include zoomed candidate crop sheet on Turn 1 (free 2nd slot!), on any open-gripper pick turn
+        # (including Turn 2+ of multi-object tasks), or on failure/recovery turns.
+        if step == 0 or status == "INIT" or status in FAILURE_RECEIPT_STATUSES:
+            return True
+        if gripper_width_m > 0.035:
+            return True
+        return False
 
     def _effective_max_tokens(self, effort: str, requested_max_tokens: int) -> int:
         req = max(64, int(requested_max_tokens))
@@ -616,6 +633,7 @@ class AstraVLMClient:
         images: Mapping[str, Any],
         prev_key_image: Any,
         include_wrist: bool,
+        include_crops: bool,
         reasoning_effort: str,
         max_tokens: int,
     ) -> VLMPlan:
@@ -629,7 +647,9 @@ class AstraVLMClient:
             image_detail=self.image_detail,
             third_person_max_side=self.third_person_max_side,
             wrist_max_side=self.wrist_max_side,
+            crops_max_side=self.crops_max_side,
             include_wrist=include_wrist,
+            include_crops=include_crops,
         )
         # Put immutable system prompt in input[0] with role="developer" (verified Prompt Cache hit on Novita)
         payload: Dict[str, Any] = {
@@ -710,6 +730,7 @@ class AstraVLMClient:
         )
         attach_prev = prev_key_image if self._should_attach_prev_image(receipt, prev_key_image) else None
         include_wrist = self._should_include_wrist(step, receipt, tcp_list)
+        include_crops = self._should_include_crops(step, receipt, gripper_width_m)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             self._executor,
@@ -720,6 +741,7 @@ class AstraVLMClient:
                 images=images or {},
                 prev_key_image=attach_prev,
                 include_wrist=include_wrist,
+                include_crops=include_crops,
                 reasoning_effort=reasoning_effort,
                 max_tokens=max_tokens,
             ),

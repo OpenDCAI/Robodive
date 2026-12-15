@@ -366,7 +366,7 @@ class HUDRecorder:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
-                self._writer_backend = f"ffmpeg:{ffmpeg_exe}"
+                self._writer_backend = "ffmpeg:libx264"
                 return
             except Exception:
                 self._ffmpeg_proc = None
@@ -1070,11 +1070,17 @@ class HUDRecorder:
                 draw.text((x0 + 178, py + 5), f"{pose_str}  G:{g_str}{wd_str}", font=self.f_mono, fill=TEXT_SECONDARY)
                 py += 28
         else:
-            # Compact 2-column x 4-row grid for 5..8 phase Skydive-RUA macros!
+            # Compact 2-column x 4-row grid (shows active 8-phase window for 9..16 phase multi-object macros!)
             col_w = (x1 - x0 - 30) // 2
-            for idx, ph in enumerate(state.phases[:8]):
-                c_i = idx // 4
-                r_i = idx % 4
+            n_tot = len(state.phases)
+            win_start = 0
+            if n_tot > 8 and state.active_phase_idx >= 8:
+                win_start = min(n_tot - 8, (state.active_phase_idx // 8) * 8)
+            visible_slice = state.phases[win_start : win_start + 8]
+            for local_i, ph in enumerate(visible_slice):
+                idx = win_start + local_i
+                c_i = local_i // 4
+                r_i = local_i % 4
                 cx0 = x0 + 12 + c_i * (col_w + 6)
                 cx1 = cx0 + col_w
                 ry = y0 + 50 + r_i * 28

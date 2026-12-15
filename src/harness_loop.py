@@ -34,7 +34,7 @@ class HarnessConfig:
     enable_escalation: bool = True
     enable_lookahead: bool = True
     enable_active_3d: bool = True
-    max_phases_per_turn: int = 8
+    max_phases_per_turn: int = 16
 
     # Safety & watchdog thresholds (synced with env calibration when available)
     z_table_safe: Optional[float] = None
@@ -47,8 +47,8 @@ class HarnessConfig:
     lookahead_trigger_frac: float = 0.75
     lookahead_lift_trigger_frac: float = 0.15
 
-    # VLM settings (650 tokens prevents truncation on 8-phase Skydive-RUA macros)
-    max_tokens: int = 650
+    # VLM settings (950 tokens prevents truncation on 10-16 phase multi-object Skydive-RUA macros)
+    max_tokens: int = 950
     force_effort: Optional[str] = None  # optional override ("low" or "high")
 
     # Termination & HUD
@@ -200,6 +200,18 @@ def _check_env_success(env: Any) -> bool:
         except Exception:
             return False
     return False
+
+
+def _get_planning_obs(env: Any, *, render_wrist: bool = True) -> Any:
+    """Fetch RGB-D observation for planning, optionally skipping unused wrist render (-100ms on Turn 1)."""
+    fn = env.get_observation
+    try:
+        sig = inspect.signature(fn)
+        if "render_wrist" in sig.parameters:
+            return fn(render_wrist=render_wrist)
+    except Exception:
+        pass
+    return fn()
 
 
 def _get_fast_hud_obs(env: Any) -> Any:
@@ -477,6 +489,7 @@ async def execute_with_watchdog_and_prefetch(
     ep_start_ts: float,
     step_hook: Optional[Callable[..., Any]] = None,
     events: Optional[List[Dict[str, Any]]] = None,
+    hud_overhead_ref: Optional[List[float]] = None,
 ) -> Tuple[Dict[str, Any], Optional[_PrefetchHandle], int]:
     """Execute 1..4 sequential phases with 40Hz servoing, Watchdog early-stop, and 75% lookahead prefetch.
 
@@ -529,11 +542,15 @@ async def execute_with_watchdog_and_prefetch(
             )
         )
         eff_trigger_frac = (
-            config.lookahead_lift_trigger_frac
-            if (is_post_grasp_lift or is_post_release_lift)
-            else config.lookahead_trigger_frac
+            0.0
+            if is_post_release_lift
+            else (config.lookahead_lift_trigger_frac if is_post_grasp_lift else config.lookahead_trigger_frac)
         )
-        trigger_step = max(1, min(n_steps - 2, int(n_steps * eff_trigger_frac)))
+        trigger_step = (
+            0
+            if is_post_release_lift
+            else max(1, min(n_steps - 2, int(n_steps * eff_trigger_frac)))
+        )
 
         hud_state.active_phase_idx = idx
         hud_state.active_phase_progress = 0.0
@@ -549,7 +566,8 @@ async def execute_with_watchdog_and_prefetch(
             if (fast_ctrl is not None and hasattr(fast_ctrl, "create_convergence_tracker"))
             else None
         )
-        consec_tracking_err = 0
+        consec_stall_ticks = 0
+        prev_tcp_pos: Optional[np.ndarray] = None
         for step_i, target in enumerate(traj):
             # Optional user/demo hook (e.g. disturbance injection right before grasp!)
             if step_hook is not None:
@@ -577,31 +595,42 @@ async def execute_with_watchdog_and_prefetch(
                 cur_tcp = _get_robot_tcp(None, env)
             cur_gw = float(_get_step_attr(state, "gripper_width_m", _get_gripper_width(None, env)))
 
-            if pos_error > config.tracking_err_max:
-                consec_tracking_err += 1
+            # Distinguish real physical stall (|delta_tcp| < 2.5mm while pos_error > tracking_err_max)
+            # from smooth free-space fast-transit tracking lag!
+            cur_tcp_xyz = np.asarray(cur_tcp[:3], dtype=np.float64)
+            step_disp = float(np.linalg.norm(cur_tcp_xyz - prev_tcp_pos)) if prev_tcp_pos is not None else 1.0
+            prev_tcp_pos = cur_tcp_xyz
+            if pos_error > config.tracking_err_max and step_disp < 0.0025:
+                consec_stall_ticks += 1
             else:
-                consec_tracking_err = 0
+                consec_stall_ticks = 0
 
-            # Update HUD periodically or on key steps
+            # Update HUD periodically or on key steps (exclude offline video render time from policy stopwatch)
             if hud is not None and (
                 step_i == 0
                 or step_i == n_steps - 1
                 or (step_i % max(1, config.hud_stride) == 0)
             ):
+                _h0 = time.perf_counter()
                 obs_hud = _get_fast_hud_obs(env)
                 ag_img, wr_img = _render_hud_views(obs_hud, perception=perception)
                 hud_state.sim_step = step_counter[0]
-                hud_state.elapsed_wall_s = time.perf_counter() - ep_start_ts
+                _ov = hud_overhead_ref[0] if hud_overhead_ref is not None else 0.0
+                hud_state.elapsed_wall_s = max(0.0, _h0 - ep_start_ts - _ov)
                 hud_state.active_phase_progress = (step_i + 1) / max(n_steps, 1)
                 hud_state.robot_tcp = list(cur_tcp)
                 hud_state.gripper_width_m = cur_gw
                 hud_state.pos_error_m = pos_error
                 hud.add_frame(ag_img, wr_img, hud_state, project_fn=project_fn)
+                if hud_overhead_ref is not None:
+                    hud_overhead_ref[0] += time.perf_counter() - _h0
 
-            # 1) Hardware-level Watchdog Early-Stop (collision / force spike / persistent tracking stall)
-            tracking_abort = (consec_tracking_err >= 3) or (pos_error > config.tracking_err_max * 1.6)
+            # 1) Hardware-level Watchdog Early-Stop:
+            #    - Instant 1-tick abort on severe force spike (`force_exceeded=True`)
+            #    - 5-tick physical stall abort (`pos_error > tracking_err_max` AND `step_disp < 2.5mm`)
+            tracking_abort = consec_stall_ticks >= 5
             if config.enable_watchdog and (force_exceeded or tracking_abort):
-                reason = f"pos_err={pos_error:.3f}m, force_spike={force_exceeded}"
+                reason = f"pos_err={pos_error:.3f}m, stall_ticks={consec_stall_ticks}, force_spike={force_exceeded}"
                 hud_state.aborted_phase = pname
                 hud_state.gateway_status = "WATCHDOG: EARLY_STOP_COLLISION"
                 hud_state.gateway_detail = reason
@@ -609,12 +638,15 @@ async def execute_with_watchdog_and_prefetch(
                 hud_state.watchdog_saves += 1
                 hud_state.episode_status = "RECOVERY"
                 if hud is not None:
+                    _h0 = time.perf_counter()
                     obs_hud = _get_fast_hud_obs(env)
                     ag_img, wr_img = _render_hud_views(obs_hud, perception=perception)
                     hud_state.alert_banner = f"WATCHDOG EARLY_STOP_COLLISION ({pname})"
                     hud_state.alert_banner_level = "alert"
                     hud.add_frame(ag_img, wr_img, hud_state, project_fn=project_fn, repeat=config.hud_hold_key_frames)
                     hud_state.alert_banner = ""
+                    if hud_overhead_ref is not None:
+                        hud_overhead_ref[0] += time.perf_counter() - _h0
                 if events is not None:
                     events.append({
                         "event": "EARLY_STOP_COLLISION",
@@ -774,6 +806,7 @@ async def execute_with_watchdog_and_prefetch(
             hud_state.watchdog_saves += 1
             hud_state.episode_status = "RECOVERY"
             if hud is not None:
+                _h0 = time.perf_counter()
                 obs_hud = _get_fast_hud_obs(env)
                 ag_img, wr_img = _render_hud_views(obs_hud, perception=perception)
                 hud_state.alert_banner = f"PARACHUTE WATCHDOG: EARLY_STOP_EMPTY_GRASP -> ABORTED '{aborted_name.upper()}'"
@@ -781,6 +814,8 @@ async def execute_with_watchdog_and_prefetch(
                 hud.add_frame(ag_img, wr_img, hud_state, project_fn=project_fn, repeat=config.hud_hold_key_frames)
                 hud.save_snapshot(f"watchdog_empty_grasp_t{turn:02d}")
                 hud_state.alert_banner = ""
+                if hud_overhead_ref is not None:
+                    hud_overhead_ref[0] += time.perf_counter() - _h0
             if events is not None:
                 events.append({
                     "event": "EARLY_STOP_EMPTY_GRASP",
@@ -869,6 +904,7 @@ async def run_episode(
     prev_key_image: Any = None
 
     step_counter = [0]
+    hud_overhead_ref = [0.0]
     ep_start_ts = time.perf_counter()
     turn_records: List[TurnTelemetry] = []
     events: List[Dict[str, Any]] = []
@@ -905,7 +941,7 @@ async def run_episode(
         for turn in range(cfg.max_turns):
             hud_state.turn = turn + 1
             hud_state.sim_step = step_counter[0]
-            hud_state.elapsed_wall_s = time.perf_counter() - ep_start_ts
+            hud_state.elapsed_wall_s = max(0.0, time.perf_counter() - ep_start_ts - hud_overhead_ref[0])
             hud_state.consecutive_failures = consecutive_failures
             hud_state.last_receipt_status = str(last_receipt.get("status", "INIT"))
             hud_state.last_receipt_reason = str(last_receipt.get("reason", ""))
@@ -962,7 +998,8 @@ async def run_episode(
                 prefetched = None
                 obs_cur = env.get_observation()
             else:
-                obs_cur = env.get_observation()
+                want_wrist = (turn > 0) or (hud is not None) or (last_receipt.get("status", "INIT") != "INIT")
+                obs_cur = _get_planning_obs(env, render_wrist=want_wrist)
                 scene_3d, annotated_imgs, perc_ms = _run_perception(
                     perception,
                     obs_cur,
@@ -1168,19 +1205,23 @@ async def run_episode(
                 hud_state.gateway_detail = f"Admitted {len(phases)} phase(s) -> 40Hz servo"
                 hud_state.gateway_level = "ok"
             if hud is not None:
+                _h0 = time.perf_counter()
                 ag_img, wr_img = _extract_camera_views(obs_cur, annotated_imgs_for_hud)
                 hud_state.robot_tcp = _get_robot_tcp(obs_cur, env)
                 hud_state.gripper_width_m = _get_gripper_width(obs_cur, env)
                 hud_state.active_phase_idx = 0
                 hud_state.active_phase_progress = 0.0
+                hud_state.elapsed_wall_s = max(0.0, _h0 - ep_start_ts - hud_overhead_ref[0])
                 hud.add_frame(ag_img, wr_img, hud_state, project_fn=project_fn, repeat=2)
                 if turn == 0:
                     hud.save_snapshot("01_initial_plan")
+                hud_overhead_ref[0] += time.perf_counter() - _h0
 
             # --------------------------------------------------------------
             # 4. Gateway Execute + Watchdog Early-Stop + 75% Lookahead Prefetch
             # --------------------------------------------------------------
             exec_t0 = time.perf_counter()
+            hud_ov_before_exec = hud_overhead_ref[0]
             receipt, next_prefetch, turn_steps = await execute_with_watchdog_and_prefetch(
                 env=env,
                 phases=phases,
@@ -1199,8 +1240,10 @@ async def run_episode(
                 ep_start_ts=ep_start_ts,
                 step_hook=step_hook,
                 events=events,
+                hud_overhead_ref=hud_overhead_ref,
             )
-            t_rec.exec_wall_ms = round((time.perf_counter() - exec_t0) * 1000.0, 2)
+            exec_hud_ov = hud_overhead_ref[0] - hud_ov_before_exec
+            t_rec.exec_wall_ms = round(max(0.0, (time.perf_counter() - exec_t0 - exec_hud_ov) * 1000.0), 2)
             t_rec.sim_steps = turn_steps
             t_rec.receipt_status = str(receipt.get("status", "OK"))
             t_rec.completed_phases = list(receipt.get("completed_phases") or [])
@@ -1256,8 +1299,8 @@ async def run_episode(
                 pass
             lookahead_cancels += 1
 
-    # Final HUD celebration / closing frames
-    total_wall_s = time.perf_counter() - ep_start_ts
+    # Final HUD celebration / closing frames (policy wall time excludes offline HUD rendering overhead)
+    total_wall_s = max(0.0, time.perf_counter() - ep_start_ts - hud_overhead_ref[0])
     hud_info: Optional[Dict[str, Any]] = None
     if hud is not None:
         obs_end = _get_fast_hud_obs(env)
@@ -1283,6 +1326,7 @@ async def run_episode(
         hud.add_frame(ag_img, wr_img, hud_state, project_fn=project_fn, repeat=max(15, hud.fps))
         hud.save_snapshot("final_episode_state")
         hud_info = hud.close()
+        hud_info["hud_render_overhead_s"] = round(hud_overhead_ref[0], 3)
 
     # Compute aggregate metrics
     n_t = max(len(turn_records), 1)

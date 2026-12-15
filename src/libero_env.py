@@ -479,14 +479,19 @@ class LiberoHarnessEnv:
             }
         raise ValueError(f"Unknown camera_id: {camera_id}")
 
-    def get_observation(self, render_depth: bool = True) -> Dict[str, Any]:
+    def get_observation(
+        self, render_depth: bool = True, render_wrist: bool = True
+    ) -> Dict[str, Any]:
         """Return ONLY real-robot sensor modalities (calibrated RGB-D + robot proprioception)."""
         av_rgb, av_depth = self._render_camera_rgbd(
             "agentview", self.agentview_w, self.agentview_h, render_depth=render_depth
         )
-        wr_rgb, wr_depth = self._render_camera_rgbd(
-            "robot0_eye_in_hand", self.wrist_w, self.wrist_h, render_depth=render_depth
-        )
+        if render_wrist:
+            wr_rgb, wr_depth = self._render_camera_rgbd(
+                "robot0_eye_in_hand", self.wrist_w, self.wrist_h, render_depth=render_depth
+            )
+        else:
+            wr_rgb, wr_depth = None, None
         cam_av = self.get_camera_matrices("third_person")
         cam_wr = self.get_camera_matrices("wrist")
         tcp = self.get_tcp_pose()
@@ -639,12 +644,12 @@ class LiberoHarnessEnv:
         self,
         phases: Sequence[Dict[str, Any]],
         z_min: Optional[float] = None,
-        max_phases: int = 8,
+        max_phases: int = 16,
     ) -> Optional[str]:
-        """Validate 1..8 planned phases in <= 15ms using pure Franka URDF kinematics & workspace safety."""
+        """Validate 1..16 planned phases in <= 15ms using pure Franka URDF kinematics & workspace safety."""
         z_floor = float(self.z_table_safe if z_min is None else z_min)
         if not isinstance(phases, (list, tuple)) or len(phases) == 0:
-            return "Empty phases list: expected 1 to 8 trajectory phases."
+            return "Empty phases list: expected 1 to 16 trajectory phases."
         if len(phases) > int(max_phases):
             return f"Too many phases ({len(phases)} > {int(max_phases)})."
 
@@ -715,6 +720,27 @@ class LiberoHarnessEnv:
     # ------------------------------------------------------------------
     # Fast Real-Robot Reflex Controller (v3: Bit-Exact FastOSCStepper + L_inf Waypoints)
     # ------------------------------------------------------------------
+    def _wrap_topdown_yaw_symmetry(self, target_pose: Sequence[float]) -> np.ndarray:
+        """Exploit 180-deg parallel-jaw symmetry for top-down poses when |delta_yaw| > 2.0 rad.
+
+        Prevents Franka joint-7 wrist-stop stalls on unnecessary >115-deg twists while leaving
+        intentional 80-deg stove-knob turns and 90-deg object realignments completely untouched.
+        """
+        tgt = np.asarray(target_pose, dtype=np.float64).copy()
+        if abs(tgt[3]) < 2.75 or abs(tgt[4]) > 0.25:
+            return tgt
+        cur_pose = self.get_tcp_pose()
+        if abs(cur_pose[3]) < 2.75 or abs(cur_pose[4]) > 0.25:
+            return tgt
+        cur_yaw = float(cur_pose[5])
+        dy = (float(tgt[5]) - cur_yaw + math.pi) % (2.0 * math.pi) - math.pi
+        if abs(dy) > 2.0:
+            # Flip by pi (equivalent parallel-jaw finger alignment) to take short wrist path
+            alt_yaw = float(tgt[5]) - math.pi if dy > 0.0 else float(tgt[5]) + math.pi
+            alt_yaw = (alt_yaw + math.pi) % (2.0 * math.pi) - math.pi
+            tgt[5] = alt_yaw
+        return tgt
+
     def interpolate_40hz(
         self,
         target_pose: Sequence[float],
@@ -726,11 +752,11 @@ class LiberoHarnessEnv:
         Delegates to `FastReflexController.interpolate_40hz` when enabled (axis-aware `L_inf`
         step sizing matching Franka OSC_POSE bounds), with pure-Python fallback.
         """
+        tgt = self._wrap_topdown_yaw_symmetry(target_pose)
         if self._fast_ctrl is not None:
-            wps = self._fast_ctrl.interpolate_40hz(target_pose, speed=speed, gripper=gripper)
+            wps = self._fast_ctrl.interpolate_40hz(tgt, speed=speed, gripper=gripper)
             # Guarantee full gripper close/open dwell even if preceding phase left 6-22mm lag
             cur_pos, R_cur = self._get_tcp_pos_and_mat()
-            tgt = np.asarray(target_pose, dtype=np.float64)
             pos_dist = float(np.linalg.norm(tgt[:3] - cur_pos))
             rot_dist = float(np.linalg.norm(R.from_matrix(R.from_euler("xyz", tgt[3:6]).as_matrix() @ R_cur.T).as_rotvec()))
             if pos_dist < 0.025 and rot_dist < 0.15:
@@ -740,7 +766,6 @@ class LiberoHarnessEnv:
             return wps
 
         cur_pos, R_cur = self._get_tcp_pos_and_mat()
-        tgt = np.asarray(target_pose, dtype=np.float64)
         tgt_pos = tgt[:3]
         R_tgt = R.from_euler("xyz", tgt[3:6]).as_matrix()
 
@@ -837,7 +862,7 @@ class LiberoHarnessEnv:
         gw = self.get_gripper_width()
         max_f = self._compute_arm_external_force()
         force_exceeded = bool((max_f > 350.0 and pos_error > 0.015) or max_f > 600.0)
-        holding_hint = bool(grip_cmd > 0.0 and gw >= self.empty_grasp_width and gw < 0.072)
+        holding_hint = bool(grip_cmd > 0.0 and gw >= self.empty_grasp_width and gw < 0.078)
 
         euler_new = R.from_matrix(new_R).as_euler("xyz")
         if euler_new[0] < -2.8:

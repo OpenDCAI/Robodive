@@ -53,7 +53,7 @@ def build_ablation_config(
     name: str,
     *,
     max_turns: int = 25,
-    max_tokens: int = 700,
+    max_tokens: int = 1000,
     stop_on_env_success: bool = True,
     verbose: bool = False,
 ) -> HarnessConfig:
@@ -108,7 +108,7 @@ def build_ablation_config(
             enable_escalation=True,
             enable_lookahead=True,
             enable_active_3d=True,
-            max_phases_per_turn=8,
+            max_phases_per_turn=16,
             max_tokens=max_tokens,
             force_effort=None,
             stop_on_env_success=stop_on_env_success,
@@ -789,7 +789,11 @@ def build_summary_and_report(
                 "avg_visible_pause_ms": round(float(r.get("avg_visible_pause_ms", 0.0)), 1),
                 "avg_vlm_wall_ms": round(float(r.get("avg_vlm_wall_ms", 0.0)), 1),
                 "diagnosis": (r.get("diagnosis") or {}).get("summary", ""),
-                "file": r.get("episode_file", ""),
+                "file": (
+                    os.path.relpath(str(r.get("episode_file", "")), str(output_dir))
+                    if r.get("episode_file") and os.path.isabs(str(r.get("episode_file")))
+                    else str(r.get("episode_file", ""))
+                ),
             }
             for r in all_records
         ],
@@ -1363,7 +1367,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     "seed": ep_seed,
                     "concepts": concepts,
                     "diagnosis": diag,
-                    "episode_file": str(ep_file),
+                    "episode_file": str(ep_file.relative_to(out_dir)),
                     "resource_snapshot": sample_system_resources(gpu_ids),
                 })
             except Exception as exc:
@@ -1407,7 +1411,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     "lookahead_cancels": 0,
                     "turns": [],
                     "diagnosis": {"summary": f"EXCEPTION: {type(exc).__name__}: {exc}", "traceback": tb[-1500:]},
-                    "episode_file": str(ep_file),
+                    "episode_file": str(ep_file.relative_to(out_dir)),
                 }
             finally:
                 if env is not None and hasattr(env, "close"):
@@ -1502,7 +1506,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=str(ROOT_DIR / "outputs" / f"eval_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"),
     )
     p.add_argument("--max-turns", type=int, default=25)
-    p.add_argument("--max-tokens", type=int, default=700)
+    p.add_argument("--max-tokens", type=int, default=1000)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--model", default="openai/gpt-6.2-astra")
     p.add_argument(

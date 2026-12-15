@@ -1,0 +1,438 @@
+{
+  "recovery_summary": {
+    "disturbance": {
+      "injected": true,
+      "target_object": "black_bowl",
+      "delta_xyz": [
+        0.0,
+        -0.06,
+        0.0
+      ],
+      "inject_turn": 1,
+      "inject_phase": "grasp",
+      "inject_step_i": 0,
+      "inject_wall_s": 29.2993,
+      "pre_center": [
+        0.5996,
+        0.2012,
+        0.0287
+      ],
+      "post_center": [
+        0.5965,
+        0.142,
+        -0.0016
+      ],
+      "inject_receipt": {
+        "object_name": "akita_black_bowl_1",
+        "clean_label": "black_bowl",
+        "pre_center": [
+          0.5965,
+          0.202,
+          -0.0016
+        ],
+        "post_center": [
+          0.5965,
+          0.142,
+          -0.0016
+        ],
+        "delta_applied": [
+          0.0,
+          -0.06,
+          0.0
+        ]
+      }
+    },
+    "early_stop_empty_grasp_triggered": true,
+    "watchdog_empty_grasp_count": 1,
+    "env_success": true,
+    "strict_finish_success": false,
+    "total_turns": 2,
+    "total_wall_s": 42.852,
+    "abort_turn": 1,
+    "aborted_phase": "lift",
+    "abort_reason": "expect_holding=true but gripper closed to 0.0012m (< 0.0030m threshold)",
+    "recovery_replan_turn": 2,
+    "recovery_effort": "low",
+    "recovery_perception_ms": 254.04,
+    "recovery_vlm_wall_ms": 5385.17,
+    "recovery_preview_ms": 3.53,
+    "recovery_total_replan_ms": 5642.74
+  },
+  "episode": {
+    "task_instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+    "env_success": true,
+    "strict_finish_success": false,
+    "finish_status": "env_success",
+    "finish_reason": "LIBERO env.check_success() became True on turn 2.",
+    "total_turns": 2,
+    "total_sim_steps": 172,
+    "total_wall_s": 42.852,
+    "avg_perception_ms": 277.76,
+    "avg_preview_ms": 3.96,
+    "avg_vlm_wall_ms": 10717.19,
+    "avg_vlm_ttft_ms": 8848.43,
+    "avg_lookahead_hidden_ms": 0.0,
+    "avg_visible_pause_ms": 10998.9,
+    "total_lookahead_hidden_ms": 0.0,
+    "total_prompt_tokens": 6833,
+    "total_cached_tokens": 2383,
+    "prompt_cache_hit_ratio": 0.3487,
+    "low_tier_turns": 2,
+    "high_tier_turns": 0,
+    "preview_rejections": 0,
+    "watchdog_empty_grasp_count": 1,
+    "watchdog_collision_count": 0,
+    "lookahead_triggers": 0,
+    "lookahead_hits": 0,
+    "lookahead_cancels": 0,
+    "minimal_tier_turns": 0,
+    "perception_mode": "visual_rgbd",
+    "sim_oracle_allowed": false,
+    "config": {
+      "max_turns": 16,
+      "enable_preview": true,
+      "enable_watchdog": true,
+      "enable_escalation": true,
+      "enable_lookahead": true,
+      "enable_active_3d": true,
+      "max_phases_per_turn": 8,
+      "z_table_safe": null,
+      "empty_grasp_width": null,
+      "tracking_err_max": 0.06,
+      "lookahead_min_steps": 40,
+      "lookahead_min_dist_m": 0.15,
+      "lookahead_trigger_frac": 0.75,
+      "lookahead_lift_trigger_frac": 0.15,
+      "max_tokens": 650,
+      "force_effort": null,
+      "stop_on_env_success": true,
+      "hud_stride": 3,
+      "hud_hold_key_frames": 14,
+      "verbose": false
+    },
+    "turns": [
+      {
+        "turn": 1,
+        "reasoning_effort": "low",
+        "tool": "execute_trajectory",
+        "subgoal_summary": "Place bowl on plate",
+        "num_phases_planned": 8,
+        "perception_ms": 301.48,
+        "preview_ms": 4.39,
+        "vlm_wall_ms": 16049.2,
+        "vlm_ttft_ms": 14397.49,
+        "exec_wall_ms": 11163.79,
+        "lookahead_triggered": false,
+        "lookahead_used": false,
+        "lookahead_cancelled": false,
+        "lookahead_motion_tail_ms": 0.0,
+        "lookahead_hidden_ms": 0.0,
+        "visible_pause_ms": 16355.07,
+        "prompt_tokens": 3333,
+        "cached_tokens": 0,
+        "completion_tokens": 242,
+        "receipt_status": "EARLY_STOP_EMPTY_GRASP",
+        "completed_phases": [
+          "approach",
+          "descend",
+          "grasp"
+        ],
+        "aborted_phase": "lift",
+        "receipt_reason": "expect_holding=true but gripper closed to 0.0012m (< 0.0030m threshold)",
+        "sim_steps": 90,
+        "task_success": false,
+        "belief": "Bowl 3 between ramekin and plate 4; target plate 4.",
+        "phases": [
+          {
+            "name": "approach",
+            "tcp_pose": [
+              0.551,
+              0.203,
+              0.274,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "fast",
+            "expect_holding": false
+          },
+          {
+            "name": "descend",
+            "tcp_pose": [
+              0.551,
+              0.203,
+              0.032,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "precise",
+            "expect_holding": false
+          },
+          {
+            "name": "grasp",
+            "tcp_pose": [
+              0.551,
+              0.203,
+              0.032,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "precise",
+            "expect_holding": true
+          },
+          {
+            "name": "lift",
+            "tcp_pose": [
+              0.551,
+              0.203,
+              0.2,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "normal",
+            "expect_holding": true
+          },
+          {
+            "name": "move",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.2,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "fast",
+            "expect_holding": true
+          },
+          {
+            "name": "descend",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.053,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "precise",
+            "expect_holding": true
+          },
+          {
+            "name": "release",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.053,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "normal",
+            "expect_holding": false
+          },
+          {
+            "name": "lift",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.158,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "fast",
+            "expect_holding": false
+          }
+        ]
+      },
+      {
+        "turn": 2,
+        "reasoning_effort": "low",
+        "tool": "execute_trajectory",
+        "subgoal_summary": "Place bowl three on plate",
+        "num_phases_planned": 8,
+        "perception_ms": 254.04,
+        "preview_ms": 3.53,
+        "vlm_wall_ms": 5385.17,
+        "vlm_ttft_ms": 3299.38,
+        "exec_wall_ms": 9047.86,
+        "lookahead_triggered": false,
+        "lookahead_used": false,
+        "lookahead_cancelled": false,
+        "lookahead_motion_tail_ms": 0.0,
+        "lookahead_hidden_ms": 0.0,
+        "visible_pause_ms": 5642.74,
+        "prompt_tokens": 3500,
+        "cached_tokens": 2383,
+        "completion_tokens": 238,
+        "receipt_status": "OK",
+        "completed_phases": [
+          "approach",
+          "descend",
+          "grasp",
+          "lift",
+          "move",
+          "descend"
+        ],
+        "aborted_phase": null,
+        "receipt_reason": "",
+        "sim_steps": 82,
+        "task_success": true,
+        "belief": "Retry bowl 3 updated rim; destination plate 4.",
+        "phases": [
+          {
+            "name": "approach",
+            "tcp_pose": [
+              0.551,
+              0.142,
+              0.15,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "fast",
+            "expect_holding": false
+          },
+          {
+            "name": "descend",
+            "tcp_pose": [
+              0.551,
+              0.142,
+              0.032,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "precise",
+            "expect_holding": false
+          },
+          {
+            "name": "grasp",
+            "tcp_pose": [
+              0.551,
+              0.142,
+              0.032,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "precise",
+            "expect_holding": true
+          },
+          {
+            "name": "lift",
+            "tcp_pose": [
+              0.551,
+              0.142,
+              0.2,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "normal",
+            "expect_holding": true
+          },
+          {
+            "name": "move",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.2,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "fast",
+            "expect_holding": true
+          },
+          {
+            "name": "descend",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.053,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 0.0,
+            "speed": "precise",
+            "expect_holding": true
+          },
+          {
+            "name": "release",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.053,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "normal",
+            "expect_holding": false
+          },
+          {
+            "name": "lift",
+            "tcp_pose": [
+              0.666,
+              0.206,
+              0.158,
+              3.1416,
+              0.0,
+              1.571
+            ],
+            "gripper": 1.0,
+            "speed": "fast",
+            "expect_holding": false
+          }
+        ]
+      }
+    ],
+    "hud_info": {
+      "output_mp4": "outputs/demos_v3/demo2_disturbance_recovery.mp4",
+      "backend": "ffmpeg:libx264",
+      "frame_count": 123,
+      "fps": 24,
+      "duration_s": 5.12,
+      "file_bytes": 603468,
+      "snapshots": [
+        "outputs/demos_v3/recovery_snapshots/01_initial_plan.png",
+        "outputs/demos_v3/recovery_snapshots/02_disturbance_injected.png",
+        "outputs/demos_v3/recovery_snapshots/watchdog_empty_grasp_t01.png",
+        "outputs/demos_v3/recovery_snapshots/final_episode_state.png"
+      ],
+      "ffmpeg_stderr": ""
+    },
+    "events": [
+      {
+        "event": "EARLY_STOP_EMPTY_GRASP",
+        "turn": 1,
+        "phase": "lift",
+        "aborted_phase": "lift",
+        "gripper_width_m": 0.00116,
+        "threshold_m": 0.003,
+        "step": 90,
+        "wall_s": 27.8949
+      }
+    ]
+  }
+}

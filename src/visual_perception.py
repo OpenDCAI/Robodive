@@ -209,13 +209,16 @@ class VisualRGBDPerception:
             if not resolved:
                 resolved = default_extract_scene_concepts(inst)
 
-        # General open-vocabulary synonym enrichment for articulated stove controls
+        # General open-vocabulary synonym enrichment for articulated stove controls & small bowls
         lower_set = {c.strip().lower() for c in resolved}
         if any("stove" in c or "knob" in c for c in lower_set) and "switch" not in lower_set:
             if len(resolved) < 7:
                 resolved.append("switch")
             else:
                 resolved[-1] = "switch"
+        if "ramekin" in lower_set and "small white bowl" not in lower_set:
+            if len(resolved) < 7:
+                resolved.append("small white bowl")
         return resolved
 
     # ------------------------------------------------------------------
@@ -397,7 +400,7 @@ class VisualRGBDPerception:
             lbl = _normalize_visual_label(d["label"])
             sc = float(d["score"])
             is_part = any(w in lbl for w in _PART_PRIORITY_WORDS)
-            is_low_contrast_fixture = any(w in lbl for w in ("cabinet", "microwave", "drawer"))
+            is_low_contrast_fixture = any(w in lbl for w in ("cabinet", "microwave", "drawer", "bowl", "ramekin"))
             # Filter low-confidence cross-class ghost masks (e.g. 0.28-0.33 burner->plate / gripper->caddy)
             if not is_part and not is_low_contrast_fixture and sc < min_std_score:
                 continue
@@ -576,6 +579,7 @@ class VisualRGBDPerception:
         item: Dict[str, Any],
         idx: int,
         all_items: List[Dict[str, Any]],
+        cam_pos_f: Optional[np.ndarray] = None,
     ) -> None:
         """Synthesize grasp_point / grasp_yaw / rim_offset_xy purely from RGB-D point cloud + Franka IK."""
         lbl = item["label"]
@@ -609,9 +613,16 @@ class VisualRGBDPerception:
                 rx_est, ry_est = 0.5 * dx, 0.5 * dy
                 cx_r, cy_r = float(ctr[0]), float(ctr[1])
 
-            rx = max(0.025, min(rx_est - 0.005, 0.056))
-            ry = max(0.025, min(ry_est - 0.005, 0.056))
-            z_grasp = max(z_safe + 0.004, z_top - min(0.020, 0.42 * max(dz, 0.03)))
+            # Inset slightly deeper into tapered ceramic/plastic wall centerline so fingers
+            # pinch firmly instead of grazing the outer lip on first-try grasps!
+            rx = max(0.022, min(rx_est - 0.009, 0.044))
+            ry = max(0.022, min(ry_est - 0.009, 0.044))
+            # For thin flat hollow objects (e.g., plates with z_top < 2.5cm), descend to z_safe (1.5cm)
+            # so finger pads actually straddle the rim instead of closing in empty air above z_top!
+            if z_top < 0.025:
+                z_grasp = max(z_safe, z_top - 0.004)
+            else:
+                z_grasp = max(z_safe + 0.004, z_top - min(0.024, 0.50 * max(dz, 0.03)))
 
             candidates = [
                 (np.array([0.0, +ry, 0.0]), 0.0, 0.016),
@@ -645,7 +656,7 @@ class VisualRGBDPerception:
                     reach_pen -= 10.0 + ik_err * 20.0
                 if not app_ok:
                     reach_pen -= 5.0 + app_err * 10.0
-                reach_pen -= 0.85 * max(0.0, r_sh - 0.72)
+                reach_pen -= 2.2 * max(0.0, r_sh - 0.70) + 2.5 * max(0.0, float(pt[0]) - 0.70) + 4.0 * ik_err
 
                 score = reach_pen + min(clear, outer_clear, 0.12) + bonus
                 if score > best_score:
@@ -659,15 +670,55 @@ class VisualRGBDPerception:
             item["rim_offset_xy"] = _round_vec(best_off, 4)
             return
 
-        # Narrow solid object (bottles, cans, books, moka pots, boxes, butter):
-        # Grasp centered using true 2D PCA minor axis `obb_yaw`!
-        if dz > 0.10:
-            z_grasp = max(z_safe + 0.008, z_min + 0.56 * dz)
-        else:
-            z_grasp = max(z_safe + 0.004, min(float(ctr[2]) + 0.005, z_top - min(0.018, 0.35 * max(dz, 0.02))))
-
-        pt = np.array([float(ctr[0]), float(ctr[1]), z_grasp], dtype=np.float64)
+        # Narrow solid object (bottles, cans, books, moka pots, cartons, boxes, butter):
+        # 1) Pure RGB-D vertical Z-band narrow-waist search for tall non-hollow objects
+        z_grasp = max(z_safe + 0.004, min(float(ctr[2]) + 0.005, z_top - min(0.018, 0.35 * max(dz, 0.02))))
         yaw = obb_yaw
+        grasp_xy = np.array([float(ctr[0]), float(ctr[1])], dtype=np.float64)
+
+        if dz > 0.10:
+            z_grasp = max(z_safe + 0.008, z_min + 0.54 * dz)
+            if obb_w >= 0.040 and pts.shape[0] >= 80:
+                best_band_cost = 1e9
+                best_z = z_grasp
+                best_yaw = yaw
+                z_lo_scan = z_min + 0.32 * dz
+                z_hi_scan = z_min + 0.70 * dz
+                z_cur = z_lo_scan
+                while z_cur <= z_hi_scan:
+                    sl = pts[(pts[:, 2] >= z_cur) & (pts[:, 2] < z_cur + 0.026)]
+                    if sl.shape[0] >= 25:
+                        bw, _, byaw = self._pca_obb_2d(sl[:, :2])
+                        if bw <= 0.072:
+                            z_mid = float(np.median(sl[:, 2]))
+                            frac = (z_mid - z_min) / max(dz, 1e-4)
+                            cost = bw + 0.045 * abs(frac - 0.50)
+                            if cost < best_band_cost:
+                                best_band_cost = cost
+                                best_z = max(z_safe + 0.012, z_mid)
+                                best_yaw = byaw
+                    z_cur += 0.015
+                z_grasp = best_z
+                yaw = best_yaw
+
+        # 2) Pure single-view RGB-D self-occlusion inward ray shift for thick tall solid bodies:
+        # A single depth camera only observes the front surface; when lateral span exceeds
+        # visible depth span along the viewing ray, shift XY into the solid interior along cam->obj ray.
+        if cam_pos_f is not None and z_top >= 0.115 and obb_w >= 0.040 and pts.shape[0] >= 40:
+            ray_xy = grasp_xy - np.asarray(cam_pos_f, dtype=np.float64)[:2]
+            rn = float(np.linalg.norm(ray_xy))
+            if rn > 1e-4:
+                u_ray = ray_xy / rn
+                u_perp = np.array([-u_ray[1], u_ray[0]], dtype=np.float64)
+                proj_ray = pts[:, :2] @ u_ray
+                proj_lat = pts[:, :2] @ u_perp
+                ray_span = float(np.percentile(proj_ray, 95) - np.percentile(proj_ray, 5))
+                lat_span = float(np.percentile(proj_lat, 95) - np.percentile(proj_lat, 5))
+                if lat_span > ray_span + 0.008:
+                    inward_shift = min(0.016, max(0.0, 0.35 * (lat_span - ray_span)))
+                    grasp_xy = grasp_xy + inward_shift * u_ray
+
+        pt = np.array([float(grasp_xy[0]), float(grasp_xy[1]), z_grasp], dtype=np.float64)
         ok_y, _ = self._ik_probe(pt, yaw)
         if not ok_y:
             alt = yaw + math.pi * 0.5
@@ -684,6 +735,140 @@ class VisualRGBDPerception:
     # ------------------------------------------------------------------
     # Crisp SAM 3 Contours + SoM Numbered Overlay
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Pure RGB Mask Color Estimation & Zoomed Candidate Crop Sheet
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _estimate_mask_color(rgb: np.ndarray, mask: np.ndarray) -> str:
+        """Estimate dominant visual color token purely from segmented RGB pixels (~0.2ms)."""
+        px = rgb[mask]
+        if px.shape[0] < 4:
+            return "unknown"
+        if px.shape[0] > 400:
+            step = max(1, px.shape[0] // 400)
+            px = px[::step]
+        hsv = cv2.cvtColor(px.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_RGB2HSV).reshape(-1, 3)
+        h = hsv[:, 0].astype(np.int32)  # 0..179
+        s = hsv[:, 1].astype(np.int32)  # 0..255
+        v = hsv[:, 2].astype(np.int32)  # 0..255
+        n = float(len(h))
+
+        is_black = v < 52
+        is_white = (s < 42) & (v >= 175)
+        is_gray = (s < 42) & (~is_black) & (~is_white)
+        is_color = (~is_black) & (~is_white) & (~is_gray)
+
+        frac_black = float(np.count_nonzero(is_black)) / n
+        frac_white = float(np.count_nonzero(is_white)) / n
+        frac_gray = float(np.count_nonzero(is_gray)) / n
+        frac_color = float(np.count_nonzero(is_color)) / n
+
+        if frac_black >= 0.55:
+            return "black"
+        if frac_white >= 0.62 and frac_color < 0.25:
+            return "white"
+        if (frac_gray + frac_black) >= 0.65 and frac_color < 0.25:
+            return "dark_gray" if float(np.median(v)) < 110 else "gray"
+
+        if np.count_nonzero(is_color) >= 4:
+            hc = h[is_color]
+            vc = v[is_color]
+            sc = s[is_color]
+            bins = {
+                "red": int(np.count_nonzero(((hc <= 8) | (hc >= 170)) & (vc >= 70))),
+                "dark_brown": int(np.count_nonzero((hc <= 22) & (vc < 95))),
+                "orange": int(np.count_nonzero((hc > 8) & (hc <= 20) & (vc >= 95))),
+                "yellow": int(np.count_nonzero((hc > 20) & (hc <= 36) & (vc >= 100))),
+                "green": int(np.count_nonzero((hc > 36) & (hc <= 86))),
+                "blue": int(np.count_nonzero((hc > 86) & (hc <= 136))),
+                "purple": int(np.count_nonzero((hc > 136) & (hc < 170))),
+            }
+            dom_name, dom_cnt = max(bins.items(), key=lambda kv: kv[1])
+            if dom_cnt > 0:
+                if dom_name in ("orange", "yellow") and float(np.median(sc)) < 95 and float(np.median(vc)) < 165:
+                    dom_name = "brown"
+                if frac_white >= 0.22 and dom_name in ("red", "blue", "yellow", "green", "orange"):
+                    return f"{dom_name}_white"
+                return dom_name
+
+        if frac_white >= 0.35:
+            return "white"
+        return "brown" if float(np.median(v)) < 120 else "beige"
+
+    @staticmethod
+    def _render_candidate_crops(
+        rgb: np.ndarray,
+        scene_3d: List[Dict[str, Any]],
+        masks_meta: List[Dict[str, Any]],
+        grid_size: int = 384,
+    ) -> Optional[np.ndarray]:
+        """Render a clean 384x384 zoomed SoM candidate crop grid (up to 9 non-fixture objects)."""
+        meta_by_id = {int(m["id"]): m for m in masks_meta}
+        cands = [o for o in scene_3d if not o.get("is_fixture", False) and int(o["id"]) in meta_by_id]
+        if len(cands) < 2:
+            return None
+        cands = cands[:9]
+
+        n = len(cands)
+        if n <= 4:
+            cols, rows = 2, 2
+        elif n <= 6:
+            cols, rows = 3, 2
+        else:
+            cols, rows = 3, 3
+
+        tile_w = grid_size // cols
+        tile_h = grid_size // rows
+        canvas = np.full((grid_size, grid_size, 3), (18, 22, 30), dtype=np.uint8)
+        img_h, img_w = int(rgb.shape[0]), int(rgb.shape[1])
+        font = cv2.FONT_HERSHEY_SIMPLEX
+
+        for idx, item in enumerate(cands):
+            r = idx // cols
+            c = idx % cols
+            x0, y0 = c * tile_w, r * tile_h
+            meta = meta_by_id[int(item["id"])]
+            bx1, by1, bx2, by2 = [float(v) for v in meta["bbox_xyxy"]]
+            bw = max(12.0, bx2 - bx1)
+            bh = max(12.0, by2 - by1)
+            side = max(bw, bh) * 1.38
+            side = max(46.0, min(side, float(min(img_w, img_h))))
+            cx = 0.5 * (bx1 + bx2)
+            cy = 0.5 * (by1 + by2)
+
+            cx1 = int(round(max(0.0, min(float(img_w) - side, cx - 0.5 * side))))
+            cy1 = int(round(max(0.0, min(float(img_h) - side, cy - 0.5 * side))))
+            cx2 = min(img_w, max(cx1 + 8, int(round(cx1 + side))))
+            cy2 = min(img_h, max(cy1 + 8, int(round(cy1 + side))))
+
+            crop = rgb[cy1:cy2, cx1:cx2]
+            if crop.size == 0:
+                continue
+
+            # Fit crop cleanly below compact 18px header bar while preserving aspect ratio
+            hdr_h = 18
+            avail_w = tile_w - 4
+            avail_h = tile_h - hdr_h - 4
+            ch, cw = int(crop.shape[0]), int(crop.shape[1])
+            scale = min(avail_w / float(max(1, cw)), avail_h / float(max(1, ch)))
+            nw = max(1, int(round(cw * scale)))
+            nh = max(1, int(round(ch * scale)))
+            interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
+            resized = cv2.resize(crop, (nw, nh), interpolation=interp)
+
+            ox = x0 + (tile_w - nw) // 2
+            oy = y0 + hdr_h + (avail_h - nh) // 2
+            canvas[oy : oy + nh, ox : ox + nw] = resized
+
+            # Crisp tile border & header pill `#ID color`
+            cv2.rectangle(canvas, (x0 + 1, y0 + 1), (x0 + tile_w - 2, y0 + tile_h - 2), (55, 68, 88), 1)
+            cv2.rectangle(canvas, (x0 + 1, y0 + 1), (x0 + tile_w - 2, y0 + hdr_h), (28, 36, 48), -1)
+            color_tag = str(item.get("color", ""))
+            tag = f"#{int(item['id'])} {color_tag}" if color_tag else f"#{int(item['id'])}"
+            cv2.putText(canvas, tag[:14], (x0 + 5, y0 + 13), font, 0.40, (250, 200, 75), 1, cv2.LINE_AA)
+
+        return canvas
+
     def _render_som_and_contours(
         self,
         agentview_rgb: np.ndarray,
@@ -838,9 +1023,11 @@ class VisualRGBDPerception:
             obb_w, obb_l, obb_yaw = self._pca_obb_2d(pts_c[:, :2])
             lbl = det["label"]
             is_fixture = any(w in lbl for w in _FIXTURE_WORDS)
+            color_hint = self._estimate_mask_color(av_rgb, use_mask)
 
             item: Dict[str, Any] = {
                 "label": lbl,
+                "color": color_hint,
                 "score": round(det["score"], 3),
                 "center": _round_vec(ctr, 4),
                 "bbox_size": _round_vec(sz, 4),
@@ -890,7 +1077,7 @@ class VisualRGBDPerception:
 
         # Synthesize pure point-cloud grasps with cross-object point-cloud clearance + Franka URDF IK
         for idx, item in enumerate(items):
-            self._synthesize_grasp_from_pointcloud(item, idx, items)
+            self._synthesize_grasp_from_pointcloud(item, idx, items, cam_pos_f=cam_pos_f)
 
         scene_3d: List[Dict[str, Any]] = []
         masks_meta: List[Dict[str, Any]] = []
@@ -916,6 +1103,10 @@ class VisualRGBDPerception:
         som_rgb = self._render_som_and_contours(av_rgb, scene_3d, masks_meta)
         annotated_imgs: Dict[str, bytes] = {
             "third_person": _encode_jpeg_rgb(som_rgb, quality=self.jpeg_quality),
-            "wrist": _encode_jpeg_rgb(wr_rgb, quality=self.jpeg_quality),
         }
+        if wr_rgb is not None:
+            annotated_imgs["wrist"] = _encode_jpeg_rgb(wr_rgb, quality=self.jpeg_quality)
+        crop_rgb = self._render_candidate_crops(av_rgb, scene_3d, masks_meta, grid_size=384)
+        if crop_rgb is not None:
+            annotated_imgs["candidate_crops"] = _encode_jpeg_rgb(crop_rgb, quality=90)
         return scene_3d, annotated_imgs

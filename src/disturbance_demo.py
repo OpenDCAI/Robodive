@@ -255,7 +255,7 @@ async def run_clean_demo(
             enable_lookahead=True,
             enable_active_3d=True,
             max_phases_per_turn=8,
-            hud_stride=2,
+            hud_stride=4,
             hud_hold_key_frames=14,
         )
         res = await run_episode(
@@ -433,7 +433,7 @@ async def run_disturbance_recovery_demo(
             enable_lookahead=True,
             enable_active_3d=True,
             max_phases_per_turn=8,
-            hud_stride=3,
+            hud_stride=4,
             hud_hold_key_frames=14,
         )
         res = await run_episode(
