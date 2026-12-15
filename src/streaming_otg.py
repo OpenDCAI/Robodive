@@ -25,7 +25,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -152,8 +152,146 @@ SPEED_LABEL_TO_SCALE: Dict[str, float] = {
 
 
 # ---------------------------------------------------------------------------
-# Coherent Immutable Control Snapshot & Shared Control State
+# Coherent Immutable Control Snapshot, Anchor Binding & Contact-Commit Guard
 # ---------------------------------------------------------------------------
+_COMMIT_PHASE_NAMES = frozenset({"grasp", "release"})
+
+
+@dataclass(frozen=True)
+class AnchorBinding:
+    """Visual 3D object anchor driving Medium-Clock (5-20Hz) closed-loop target updates.
+
+    Fast/Medium clocks continuously evaluate `target_tcp(t) = anchor_xyz(t) + local_offset_xyz`
+    so the arm tracks moving/perturbed objects without waiting on cloud VLM round-trips.
+    """
+
+    anchor_id: str
+    concept: str
+    anchor_xyz: Tuple[float, float, float]
+    local_offset_xyz: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    local_rpy: Tuple[float, float, float] = (math.pi, 0.0, 0.0)
+    bbox_size: Tuple[float, float, float] = (0.06, 0.06, 0.06)
+    z_top: float = 0.05
+    confidence: float = 1.0
+    updated_ts: float = 0.0
+
+    def resolve_target_tcp(
+        self, anchor_xyz_override: Optional[Sequence[float]] = None
+    ) -> Tuple[float, float, float, float, float, float]:
+        ax, ay, az = (
+            (float(anchor_xyz_override[0]), float(anchor_xyz_override[1]), float(anchor_xyz_override[2]))
+            if anchor_xyz_override is not None
+            else self.anchor_xyz
+        )
+        return (
+            ax + self.local_offset_xyz[0],
+            ay + self.local_offset_xyz[1],
+            az + self.local_offset_xyz[2],
+            self.local_rpy[0],
+            self.local_rpy[1],
+            self.local_rpy[2],
+        )
+
+    def with_anchor_xyz(
+        self,
+        new_xyz: Sequence[float],
+        *,
+        confidence: Optional[float] = None,
+        updated_ts: Optional[float] = None,
+    ) -> "AnchorBinding":
+        return AnchorBinding(
+            anchor_id=self.anchor_id,
+            concept=self.concept,
+            anchor_xyz=(float(new_xyz[0]), float(new_xyz[1]), float(new_xyz[2])),
+            local_offset_xyz=self.local_offset_xyz,
+            local_rpy=self.local_rpy,
+            bbox_size=self.bbox_size,
+            z_top=self.z_top,
+            confidence=self.confidence if confidence is None else float(confidence),
+            updated_ts=self.updated_ts if updated_ts is None else float(updated_ts),
+        )
+
+
+@dataclass(frozen=True)
+class QueuedPhase:
+    """Immutable queued trajectory phase with optional AnchorBinding & RTC contact-commit lock."""
+
+    name: str
+    tcp_pose: Tuple[float, float, float, float, float, float]
+    gripper: float = 1.0
+    speed: str = "normal"
+    expect_holding: Optional[bool] = None
+    anchor_binding: Optional[AnchorBinding] = None
+    commit_lock: bool = False
+    estimated_duration_s: float = 0.45
+    phase_id: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {
+            "name": self.name,
+            "tcp_pose": list(self.tcp_pose),
+            "gripper": self.gripper,
+            "speed": self.speed,
+            "commit_lock": self.commit_lock,
+            "estimated_duration_s": self.estimated_duration_s,
+            "phase_id": self.phase_id,
+        }
+        if self.expect_holding is not None:
+            out["expect_holding"] = self.expect_holding
+        if self.anchor_binding is not None:
+            out["anchor_id"] = self.anchor_binding.anchor_id
+            out["anchor_concept"] = self.anchor_binding.concept
+        return out
+
+    @classmethod
+    def from_mapping(
+        cls,
+        raw: Union["QueuedPhase", Mapping[str, Any]],
+        *,
+        phase_id: int = 0,
+        prev_xyz: Optional[Sequence[float]] = None,
+        v_nom_mps: float = 0.30,
+    ) -> "QueuedPhase":
+        if isinstance(raw, QueuedPhase):
+            return raw
+        name = str(raw.get("name", "move"))
+        pose_seq = raw["tcp_pose"]
+        pose_t = tuple(float(x) for x in pose_seq[:6])
+        if len(pose_t) != 6 or not all(math.isfinite(x) for x in pose_t):
+            raise ValueError(f"Invalid QueuedPhase tcp_pose: {pose_seq!r}")
+        grip = float(max(0.0, min(1.0, float(raw.get("gripper", 1.0)))))
+        speed = str(raw.get("speed", "normal")).strip().lower()
+        ab = raw.get("anchor_binding")
+        if ab is not None and not isinstance(ab, AnchorBinding):
+            ab = None
+        is_commit = bool(raw.get("commit_lock", name.strip().lower() in _COMMIT_PHASE_NAMES))
+        est_s = raw.get("estimated_duration_s")
+        if est_s is None:
+            if is_commit:
+                est_s = 0.45 if grip < 0.5 else 0.30
+            elif prev_xyz is not None:
+                dist = math.sqrt(
+                    (pose_t[0] - float(prev_xyz[0])) ** 2
+                    + (pose_t[1] - float(prev_xyz[1])) ** 2
+                    + (pose_t[2] - float(prev_xyz[2])) ** 2
+                )
+                sc = float(SPEED_LABEL_TO_SCALE.get(speed, 0.78))
+                est_s = max(0.20, dist / max(0.05, float(v_nom_mps) * sc) + 0.15)
+            else:
+                est_s = 0.45
+        return cls(
+            name=name,
+            tcp_pose=pose_t,  # type: ignore[arg-type]
+            gripper=grip,
+            speed=speed,
+            expect_holding=raw.get("expect_holding"),
+            anchor_binding=ab,
+            commit_lock=is_commit,
+            estimated_duration_s=float(max(0.05, float(est_s))),
+            phase_id=int(raw.get("phase_id", phase_id)),
+        )
+
+
 @dataclass(frozen=True)
 class ControlSnapshot:
     """Immutable, time-stamped command snapshot published atomically to the fast servo."""
@@ -168,6 +306,12 @@ class ControlSnapshot:
     live_voice_cmd: Optional[str] = None
     ar_overlays: Tuple[Dict[str, Any], ...] = ()
     done: bool = False
+    phase_queue: Tuple[QueuedPhase, ...] = ()
+    active_phase: Optional[QueuedPhase] = None
+    active_anchor: Optional[AnchorBinding] = None
+    commit_guard_active: bool = False
+    commit_guard_until_s: float = 0.0
+    queue_horizon_s: float = 0.0
 
 
 class SharedControlState:
@@ -253,6 +397,57 @@ class SharedControlState:
     def done(self) -> bool:
         return self._snapshot.done
 
+    @property
+    def phase_queue(self) -> Tuple[QueuedPhase, ...]:
+        return self._snapshot.phase_queue
+
+    @property
+    def active_phase(self) -> Optional[QueuedPhase]:
+        return self._snapshot.active_phase
+
+    @property
+    def active_anchor(self) -> Optional[AnchorBinding]:
+        return self._snapshot.active_anchor
+
+    @property
+    def commit_guard_active(self) -> bool:
+        return self.is_contact_commit_active()
+
+    @property
+    def queue_horizon_s(self) -> float:
+        return float(self._snapshot.queue_horizon_s)
+
+    def is_contact_commit_active(self, now: Optional[float] = None) -> bool:
+        """Lock-free RTC Causal Prefix-Freeze / Contact-Commit Guard check."""
+        snap = self._snapshot
+        if not snap.commit_guard_active:
+            return False
+        t_now = time.perf_counter() if now is None else float(now)
+        return t_now < snap.commit_guard_until_s
+
+    @staticmethod
+    def _compute_horizon_s(
+        active_phase: Optional[QueuedPhase],
+        queue: Tuple[QueuedPhase, ...],
+        current_tcp: Optional[Sequence[float]] = None,
+        v_nom_mps: float = 0.30,
+    ) -> float:
+        total = 0.0
+        if active_phase is not None:
+            if current_tcp is not None and not active_phase.commit_lock:
+                dist = math.sqrt(
+                    (active_phase.tcp_pose[0] - float(current_tcp[0])) ** 2
+                    + (active_phase.tcp_pose[1] - float(current_tcp[1])) ** 2
+                    + (active_phase.tcp_pose[2] - float(current_tcp[2])) ** 2
+                )
+                sc = float(SPEED_LABEL_TO_SCALE.get(active_phase.speed, 0.78))
+                total += max(0.05, dist / max(0.05, float(v_nom_mps) * sc))
+            else:
+                total += float(active_phase.estimated_duration_s)
+        for ph in queue:
+            total += float(ph.estimated_duration_s)
+        return round(total, 4)
+
     @done.setter
     def done(self, flag: bool) -> None:
         with self._lock:
@@ -268,7 +463,436 @@ class SharedControlState:
                 live_voice_cmd=cur.live_voice_cmd,
                 ar_overlays=cur.ar_overlays,
                 done=bool(flag),
+                phase_queue=cur.phase_queue,
+                active_phase=cur.active_phase,
+                active_anchor=cur.active_anchor,
+                commit_guard_active=cur.commit_guard_active,
+                commit_guard_until_s=cur.commit_guard_until_s,
+                queue_horizon_s=cur.queue_horizon_s,
             )
+
+    def enter_contact_commit(
+        self,
+        duration_s: float = 0.25,
+        *,
+        phase_name: Optional[str] = None,
+    ) -> int:
+        """Freeze active jaw/contact commit window so concurrent plan overwrites defer cleanly."""
+        dur = max(0.02, float(duration_s))
+        now = time.perf_counter()
+        with self._lock:
+            cur = self._snapshot
+            rev_new = cur.revision + 1
+            self._snapshot = ControlSnapshot(
+                target_tcp=cur.target_tcp,
+                target_gripper=cur.target_gripper,
+                speed_scale=cur.speed_scale,
+                revision=rev_new,
+                phase_name=cur.phase_name if phase_name is None else str(phase_name),
+                timestamp_s=now,
+                last_hotswap_ts=cur.last_hotswap_ts,
+                live_voice_cmd=cur.live_voice_cmd,
+                ar_overlays=cur.ar_overlays,
+                done=cur.done,
+                phase_queue=cur.phase_queue,
+                active_phase=cur.active_phase,
+                active_anchor=cur.active_anchor,
+                commit_guard_active=True,
+                commit_guard_until_s=now + dur,
+                queue_horizon_s=cur.queue_horizon_s,
+            )
+            return rev_new
+
+    def exit_contact_commit(self) -> int:
+        """Release active contact-commit guard early once jaw actuation completes."""
+        now = time.perf_counter()
+        with self._lock:
+            cur = self._snapshot
+            if not cur.commit_guard_active:
+                return cur.revision
+            rev_new = cur.revision + 1
+            self._snapshot = ControlSnapshot(
+                target_tcp=cur.target_tcp,
+                target_gripper=cur.target_gripper,
+                speed_scale=cur.speed_scale,
+                revision=rev_new,
+                phase_name=cur.phase_name,
+                timestamp_s=now,
+                last_hotswap_ts=cur.last_hotswap_ts,
+                live_voice_cmd=cur.live_voice_cmd,
+                ar_overlays=cur.ar_overlays,
+                done=cur.done,
+                phase_queue=cur.phase_queue,
+                active_phase=cur.active_phase,
+                active_anchor=cur.active_anchor,
+                commit_guard_active=False,
+                commit_guard_until_s=0.0,
+                queue_horizon_s=cur.queue_horizon_s,
+            )
+            return rev_new
+
+    def overwrite_plan(
+        self,
+        phases: Sequence[Union[QueuedPhase, Mapping[str, Any]]],
+        *,
+        current_tcp: Optional[Sequence[float]] = None,
+        v_nom_mps: float = 0.30,
+        live_voice_cmd: Optional[str] = None,
+        ar_overlays: Optional[Sequence[Dict[str, Any]]] = None,
+        force_preempt_commit: bool = False,
+        commit_duration_s: float = 0.25,
+    ) -> Tuple[int, bool]:
+        """Atomically overwrite the motion queue (`revision += 1`) with RTC Contact-Commit Guard.
+
+        - If an irreversible jaw/contact commit is active (`is_contact_commit_active()`) and
+          `force_preempt_commit` is False: FREEZES the active jaw target (`target_tcp`,
+          `target_gripper`, `active_phase`) and atomically replaces ONLY post-commit `phase_queue`.
+          Returns `(new_revision, True)`.
+        - Otherwise (mid-air transit or idle): IMMEDIATELY activates `phases[0]` so
+          `SmoothHotSwapOTG` splices a C^2 bounded-jerk arc with ZERO stop, and queues `phases[1:]`.
+          Returns `(new_revision, False)`.
+        """
+        now = time.perf_counter()
+        with self._lock:
+            cur = self._snapshot
+            prev_xyz: Optional[Sequence[float]] = (
+                current_tcp[:3] if current_tcp is not None else cur.target_tcp[:3]
+            )
+            norm_phases: List[QueuedPhase] = []
+            for idx, raw_p in enumerate(phases):
+                qp = QueuedPhase.from_mapping(
+                    raw_p, phase_id=idx, prev_xyz=prev_xyz, v_nom_mps=v_nom_mps
+                )
+                norm_phases.append(qp)
+                prev_xyz = qp.tcp_pose[:3]
+
+            rev_new = cur.revision + 1
+            ar_new = (
+                cur.ar_overlays
+                if ar_overlays is None
+                else tuple(dict(o) for o in ar_overlays)
+            )
+            vc_new = cur.live_voice_cmd if live_voice_cmd is None else live_voice_cmd
+            in_commit = cur.commit_guard_active and (now < cur.commit_guard_until_s)
+
+            if in_commit and not force_preempt_commit:
+                new_q = tuple(norm_phases)
+                hz_s = self._compute_horizon_s(cur.active_phase, new_q, current_tcp, v_nom_mps)
+                self._snapshot = ControlSnapshot(
+                    target_tcp=cur.target_tcp,
+                    target_gripper=cur.target_gripper,
+                    speed_scale=cur.speed_scale,
+                    revision=rev_new,
+                    phase_name=cur.phase_name,
+                    timestamp_s=now,
+                    last_hotswap_ts=cur.last_hotswap_ts,
+                    live_voice_cmd=vc_new,
+                    ar_overlays=ar_new,
+                    done=False,
+                    phase_queue=new_q,
+                    active_phase=cur.active_phase,
+                    active_anchor=cur.active_anchor,
+                    commit_guard_active=True,
+                    commit_guard_until_s=cur.commit_guard_until_s,
+                    queue_horizon_s=hz_s,
+                )
+                return rev_new, True
+
+            if not norm_phases:
+                self._snapshot = ControlSnapshot(
+                    target_tcp=cur.target_tcp,
+                    target_gripper=cur.target_gripper,
+                    speed_scale=cur.speed_scale,
+                    revision=rev_new,
+                    phase_name=cur.phase_name,
+                    timestamp_s=now,
+                    last_hotswap_ts=now,
+                    live_voice_cmd=vc_new,
+                    ar_overlays=ar_new,
+                    done=cur.done,
+                    phase_queue=(),
+                    active_phase=None,
+                    active_anchor=None,
+                    commit_guard_active=False,
+                    commit_guard_until_s=0.0,
+                    queue_horizon_s=0.0,
+                )
+                return rev_new, False
+
+            head = norm_phases[0]
+            tail = tuple(norm_phases[1:])
+            tgt_pose = (
+                head.anchor_binding.resolve_target_tcp()
+                if head.anchor_binding is not None
+                else head.tcp_pose
+            )
+            sc_new = float(SPEED_LABEL_TO_SCALE.get(head.speed, 0.78))
+            arm_commit = bool(head.commit_lock)
+            hz_s = self._compute_horizon_s(head, tail, current_tcp, v_nom_mps)
+            self._snapshot = ControlSnapshot(
+                target_tcp=tgt_pose,
+                target_gripper=head.gripper,
+                speed_scale=sc_new,
+                revision=rev_new,
+                phase_name=head.name,
+                timestamp_s=now,
+                last_hotswap_ts=now,
+                live_voice_cmd=vc_new,
+                ar_overlays=ar_new,
+                done=False,
+                phase_queue=tail,
+                active_phase=head,
+                active_anchor=head.anchor_binding,
+                commit_guard_active=arm_commit,
+                commit_guard_until_s=(now + max(0.05, float(commit_duration_s))) if arm_commit else 0.0,
+                queue_horizon_s=hz_s,
+            )
+            return rev_new, False
+
+    def append_phase(
+        self,
+        phase: Union[QueuedPhase, Mapping[str, Any]],
+        *,
+        activate_if_idle: bool = True,
+        current_tcp: Optional[Sequence[float]] = None,
+        v_nom_mps: float = 0.30,
+        commit_duration_s: float = 0.25,
+    ) -> int:
+        """Append one streamed phase to the queue (activating immediately if idle)."""
+        now = time.perf_counter()
+        with self._lock:
+            cur = self._snapshot
+            if cur.phase_queue:
+                prev_xyz: Sequence[float] = cur.phase_queue[-1].tcp_pose[:3]
+            elif cur.active_phase is not None:
+                prev_xyz = cur.active_phase.tcp_pose[:3]
+            else:
+                prev_xyz = current_tcp[:3] if current_tcp is not None else cur.target_tcp[:3]
+            qp = QueuedPhase.from_mapping(
+                phase,
+                phase_id=len(cur.phase_queue) + (1 if cur.active_phase is not None else 0),
+                prev_xyz=prev_xyz,
+                v_nom_mps=v_nom_mps,
+            )
+            rev_new = cur.revision + 1
+            if activate_if_idle and cur.active_phase is None:
+                tgt_pose = (
+                    qp.anchor_binding.resolve_target_tcp()
+                    if qp.anchor_binding is not None
+                    else qp.tcp_pose
+                )
+                sc_new = float(SPEED_LABEL_TO_SCALE.get(qp.speed, 0.78))
+                arm_commit = bool(qp.commit_lock)
+                hz_s = self._compute_horizon_s(qp, (), current_tcp, v_nom_mps)
+                self._snapshot = ControlSnapshot(
+                    target_tcp=tgt_pose,
+                    target_gripper=qp.gripper,
+                    speed_scale=sc_new,
+                    revision=rev_new,
+                    phase_name=qp.name,
+                    timestamp_s=now,
+                    last_hotswap_ts=now,
+                    live_voice_cmd=cur.live_voice_cmd,
+                    ar_overlays=cur.ar_overlays,
+                    done=False,
+                    phase_queue=(),
+                    active_phase=qp,
+                    active_anchor=qp.anchor_binding,
+                    commit_guard_active=arm_commit,
+                    commit_guard_until_s=(now + max(0.05, float(commit_duration_s))) if arm_commit else 0.0,
+                    queue_horizon_s=hz_s,
+                )
+                return rev_new
+
+            new_q = cur.phase_queue + (qp,)
+            hz_s = self._compute_horizon_s(cur.active_phase, new_q, current_tcp, v_nom_mps)
+            self._snapshot = ControlSnapshot(
+                target_tcp=cur.target_tcp,
+                target_gripper=cur.target_gripper,
+                speed_scale=cur.speed_scale,
+                revision=rev_new,
+                phase_name=cur.phase_name,
+                timestamp_s=now,
+                last_hotswap_ts=cur.last_hotswap_ts,
+                live_voice_cmd=cur.live_voice_cmd,
+                ar_overlays=cur.ar_overlays,
+                done=False,
+                phase_queue=new_q,
+                active_phase=cur.active_phase,
+                active_anchor=cur.active_anchor,
+                commit_guard_active=cur.commit_guard_active,
+                commit_guard_until_s=cur.commit_guard_until_s,
+                queue_horizon_s=hz_s,
+            )
+            return rev_new
+
+    def pop_next_phase(
+        self,
+        *,
+        current_tcp: Optional[Sequence[float]] = None,
+        v_nom_mps: float = 0.30,
+        commit_duration_s: float = 0.25,
+    ) -> Optional[QueuedPhase]:
+        """Advance the Fast Clock to the next queued phase (clearing any completed commit lock)."""
+        now = time.perf_counter()
+        with self._lock:
+            cur = self._snapshot
+            rev_new = cur.revision + 1
+            if not cur.phase_queue:
+                self._snapshot = ControlSnapshot(
+                    target_tcp=cur.target_tcp,
+                    target_gripper=cur.target_gripper,
+                    speed_scale=cur.speed_scale,
+                    revision=rev_new,
+                    phase_name=cur.phase_name,
+                    timestamp_s=now,
+                    last_hotswap_ts=cur.last_hotswap_ts,
+                    live_voice_cmd=cur.live_voice_cmd,
+                    ar_overlays=cur.ar_overlays,
+                    done=cur.done,
+                    phase_queue=(),
+                    active_phase=None,
+                    active_anchor=None,
+                    commit_guard_active=False,
+                    commit_guard_until_s=0.0,
+                    queue_horizon_s=0.0,
+                )
+                return None
+
+            nxt = cur.phase_queue[0]
+            rest = cur.phase_queue[1:]
+            tgt_pose = (
+                nxt.anchor_binding.resolve_target_tcp()
+                if nxt.anchor_binding is not None
+                else nxt.tcp_pose
+            )
+            sc_new = float(SPEED_LABEL_TO_SCALE.get(nxt.speed, 0.78))
+            arm_commit = bool(nxt.commit_lock)
+            hz_s = self._compute_horizon_s(nxt, rest, current_tcp, v_nom_mps)
+            self._snapshot = ControlSnapshot(
+                target_tcp=tgt_pose,
+                target_gripper=nxt.gripper,
+                speed_scale=sc_new,
+                revision=rev_new,
+                phase_name=nxt.name,
+                timestamp_s=now,
+                last_hotswap_ts=now,
+                live_voice_cmd=cur.live_voice_cmd,
+                ar_overlays=cur.ar_overlays,
+                done=False,
+                phase_queue=rest,
+                active_phase=nxt,
+                active_anchor=nxt.anchor_binding,
+                commit_guard_active=arm_commit,
+                commit_guard_until_s=(now + max(0.05, float(commit_duration_s))) if arm_commit else 0.0,
+                queue_horizon_s=hz_s,
+            )
+            return nxt
+
+    def update_anchor(
+        self,
+        anchor_id: str,
+        new_anchor_xyz: Sequence[float],
+        *,
+        confidence: float = 1.0,
+        timestamp_s: Optional[float] = None,
+    ) -> Tuple[int, float]:
+        """Medium-Clock (5-20Hz) closed-loop anchor update: `target_tcp(t) = p_anchor(t) + offset`.
+
+        Respects RTC Contact-Commit Guard: while a jaw commit is locked, updates ONLY queued
+        post-commit phases so active contact closure never twitches. Returns `(revision, shift_m)`.
+        """
+        ax, ay, az = float(new_anchor_xyz[0]), float(new_anchor_xyz[1]), float(new_anchor_xyz[2])
+        if not (math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az)):
+            raise ValueError(f"Non-finite anchor_xyz: {new_anchor_xyz!r}")
+        now = time.perf_counter() if timestamp_s is None else float(timestamp_s)
+        with self._lock:
+            cur = self._snapshot
+            in_commit = cur.commit_guard_active and (now < cur.commit_guard_until_s)
+            shift_m = 0.0
+            changed = False
+
+            new_active_phase = cur.active_phase
+            new_active_anchor = cur.active_anchor
+            new_target_tcp = cur.target_tcp
+            new_hotswap_ts = cur.last_hotswap_ts
+
+            if (
+                not in_commit
+                and cur.active_anchor is not None
+                and cur.active_anchor.anchor_id == anchor_id
+            ):
+                old_a = cur.active_anchor.anchor_xyz
+                shift_m = math.sqrt((ax - old_a[0]) ** 2 + (ay - old_a[1]) ** 2 + (az - old_a[2]) ** 2)
+                upd_a = cur.active_anchor.with_anchor_xyz(
+                    (ax, ay, az), confidence=confidence, updated_ts=now
+                )
+                new_active_anchor = upd_a
+                new_target_tcp = upd_a.resolve_target_tcp()
+                if cur.active_phase is not None:
+                    new_active_phase = QueuedPhase(
+                        name=cur.active_phase.name,
+                        tcp_pose=new_target_tcp,
+                        gripper=cur.active_phase.gripper,
+                        speed=cur.active_phase.speed,
+                        expect_holding=cur.active_phase.expect_holding,
+                        anchor_binding=upd_a,
+                        commit_lock=cur.active_phase.commit_lock,
+                        estimated_duration_s=cur.active_phase.estimated_duration_s,
+                        phase_id=cur.active_phase.phase_id,
+                    )
+                new_hotswap_ts = now
+                changed = True
+
+            updated_q: List[QueuedPhase] = []
+            for qp in cur.phase_queue:
+                if qp.anchor_binding is not None and qp.anchor_binding.anchor_id == anchor_id:
+                    old_q = qp.anchor_binding.anchor_xyz
+                    q_sh = math.sqrt((ax - old_q[0]) ** 2 + (ay - old_q[1]) ** 2 + (az - old_q[2]) ** 2)
+                    shift_m = max(shift_m, q_sh)
+                    upd_qa = qp.anchor_binding.with_anchor_xyz(
+                        (ax, ay, az), confidence=confidence, updated_ts=now
+                    )
+                    updated_q.append(
+                        QueuedPhase(
+                            name=qp.name,
+                            tcp_pose=upd_qa.resolve_target_tcp(),
+                            gripper=qp.gripper,
+                            speed=qp.speed,
+                            expect_holding=qp.expect_holding,
+                            anchor_binding=upd_qa,
+                            commit_lock=qp.commit_lock,
+                            estimated_duration_s=qp.estimated_duration_s,
+                            phase_id=qp.phase_id,
+                        )
+                    )
+                    changed = True
+                else:
+                    updated_q.append(qp)
+
+            if not changed:
+                return cur.revision, 0.0
+
+            rev_new = cur.revision + 1
+            self._snapshot = ControlSnapshot(
+                target_tcp=new_target_tcp,
+                target_gripper=cur.target_gripper,
+                speed_scale=cur.speed_scale,
+                revision=rev_new,
+                phase_name=cur.phase_name,
+                timestamp_s=now,
+                last_hotswap_ts=new_hotswap_ts,
+                live_voice_cmd=cur.live_voice_cmd,
+                ar_overlays=cur.ar_overlays,
+                done=cur.done,
+                phase_queue=tuple(updated_q),
+                active_phase=new_active_phase,
+                active_anchor=new_active_anchor,
+                commit_guard_active=cur.commit_guard_active,
+                commit_guard_until_s=cur.commit_guard_until_s,
+                queue_horizon_s=cur.queue_horizon_s,
+            )
+            return rev_new, float(shift_m)
 
     def hot_swap(
         self,
@@ -280,6 +904,7 @@ class SharedControlState:
         phase_name: Optional[str] = None,
         ar_overlays: Optional[Sequence[Dict[str, Any]]] = None,
         live_voice_cmd: Optional[str] = None,
+        anchor_binding: Optional[AnchorBinding] = None,
     ) -> int:
         """Atomically publish a new immutable target snapshot mid-flight."""
         pose_t = self._validate_pose(target_tcp)
@@ -305,6 +930,7 @@ class SharedControlState:
                 else tuple(dict(o) for o in ar_overlays)
             )
             vc_new = cur.live_voice_cmd if live_voice_cmd is None else live_voice_cmd
+            ab_new = cur.active_anchor if anchor_binding is None else anchor_binding
             rev_new = cur.revision + 1
             self._snapshot = ControlSnapshot(
                 target_tcp=pose_t,
@@ -317,6 +943,12 @@ class SharedControlState:
                 live_voice_cmd=vc_new,
                 ar_overlays=ar_new,
                 done=cur.done,
+                phase_queue=cur.phase_queue,
+                active_phase=cur.active_phase,
+                active_anchor=ab_new,
+                commit_guard_active=cur.commit_guard_active,
+                commit_guard_until_s=cur.commit_guard_until_s,
+                queue_horizon_s=cur.queue_horizon_s,
             )
             return rev_new
 
@@ -338,6 +970,12 @@ class SharedControlState:
                 live_voice_cmd=cur.live_voice_cmd,
                 ar_overlays=cur.ar_overlays,
                 done=cur.done,
+                phase_queue=cur.phase_queue,
+                active_phase=cur.active_phase,
+                active_anchor=cur.active_anchor,
+                commit_guard_active=cur.commit_guard_active,
+                commit_guard_until_s=cur.commit_guard_until_s,
+                queue_horizon_s=cur.queue_horizon_s,
             )
             return rev_new
 

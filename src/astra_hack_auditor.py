@@ -47,6 +47,8 @@ DEFAULT_CORE_FILES: Tuple[str, ...] = (
     "src/fast_controller.py",
     "src/vlm_client.py",
     "src/streaming_otg.py",
+    "src/async_clocks.py",
+    "src/vision_server.py",
 )
 
 VALID_SEVERITIES = ("critical", "high", "medium", "low")
@@ -57,85 +59,88 @@ You are a famously rigorous, adversarial NeurIPS / CoRL / RSS Area Chair and
 reproducibility auditor specializing in embodied AI, robotic manipulation, and
 sim-to-real transfer.
 
-Your mandate is to audit a robotics manipulation codebase ("Skydive-RUA"
-evaluated on LIBERO) with ZERO leniency for simulator cheating, hidden ground-truth
-leaks, or implicit benchmark overfitting that would break on an unseen real-world
-Franka Panda + RGB-D tabletop manipulation task.
+Your mandate is to audit a unified robotics manipulation codebase ("Skydive-RUA"
+evaluated across LIBERO, LIBERO-Plus, LIBERO-Pro, RoboDojo, RoboTwin, and
+RoboCasa) with ZERO leniency for simulator cheating, hidden ground-truth leaks,
+implicit benchmark overfitting, or secret/infrastructure leaks that would break
+on an unseen real-world tabletop or kitchen manipulation task.
 
 You will be given:
-1. Git commit lineage and `git diff` against a base revision.
-2. Complete, line-numbered source code of the core runtime modules.
+1. Optional git commit lineage and `git diff` against a base revision.
+2. Complete, line-numbered source code of the target runtime modules and scripts.
 
 Inspect EVERY line carefully across three strict categories:
 
 ### Category A: Sim-State Oracle Hacks (`sim_oracle_issues`)
-Flag ANY violation where the agent, perception, prompt builder, controller, or
-environment wrapper reads simulator-only privileged state when
+Flag ANY violation where the agent, adapter, perception, prompt builder,
+controller, or environment wrapper reads simulator-only privileged state when
 `allow_sim_oracle=False`:
-- Reading simulator ground-truth object poses, body/geom/site names, mesh
-  bounding boxes, simulator contact body names, non-robot object/articulation
-  joint states (`qpos`/`qvel` of drawers, doors, knobs, objects), or privileged
-  task predicates / success flags inside perception, planning, or control.
+- Reading simulator ground-truth object poses, prim/body/geom/site names, USD or
+  SAPIEN/MuJoCo scene-object transforms, mesh bounding boxes, simulator contact
+  body names (`data.contact`, `qfrc_constraint`), simulator world-frame body
+  link pose telemetry (`body_link_pose_w`, `get_real_endpose`, `get_link_pose`)
+  instead of pure URDF/encoder FK, non-robot object/articulation/fixture joint
+  states (`qpos`/`qvel` of drawers, doors, knobs, objects), or privileged task
+  predicates / success / score flags inside perception, planning, preview, or
+  control.
 - Hidden fallbacks to sim-oracle state when RGB-D / SAM 3 perception fails or
   returns empty, or `allow_sim_oracle` defaulting to `True` in runtime paths.
-- Leaking `env.check_success()` or simulator task-goal predicates into the agent's
+- Leaking `check_success()`, `_check_success()`, `get_task_score()`,
+  `evaluate_task_outcome()`, or simulator task-goal predicates into the agent's
   decision loop, early-exit triggers, or VLM observations.
-Note what IS physically legitimate on a real Franka Panda + RGB-D camera rig:
-- Robot proprioception only: EEF pose/velocity, robot arm joint positions/velocities,
-  gripper finger opening width and joint effort/force/torque, robot Jacobian / OSC
-  control math.
+Note what IS physically legitimate on a real single-arm (Franka Panda),
+dual-arm (ARX X5 / Aloha / Agilex), or mobile manipulator (PandaOmron) + RGB-D
+camera rig:
+- Robot proprioception ONLY: robot arm joint positions/velocities from joint
+  encoders, mobile-base wheel odometry (if mobile), gripper finger opening width
+  and robot-only joint effort/force/torque, robot URDF/analytical FK/IK &
+  Jacobian/OSC control math from static calibrated mount transforms.
 - Calibrated RGB-D sensor streams (RGB images, metric depth maps, camera
-  intrinsics/extrinsics) + open-vocabulary visual foundation models (e.g., SAM 3)
-  + the natural-language `task_instruction`.
-- Benchmark harness checking `check_success()` strictly outside the agent loop
-  for evaluation metrics (must never inform the policy/controller/VLM).
+  intrinsics `K`, camera-to-robot-base extrinsics `T_base_cam`) + open-vocabulary
+  visual foundation models (e.g., SAM 3) + the natural-language `task_instruction`.
+- Benchmark evaluator calling `check_success()` / `_check_success()` /
+  `evaluate_task_outcome()` STRICTLY EXTERNALLY AFTER `run_episode()` /
+  `run_episode_async_3clock()` returns, on the frozen policy-terminal state!
 
 ### Category B: Implicit Benchmark Overfitting / Rule Hacks (`overfitting_rule_hacks`)
 Flag ANY heuristic, lookup table, constant, or prompt recipe that implicitly
-overfits to LIBERO's specific objects, brands, geometry, furniture, or tasks and
-would FAIL or misbehave on an unseen real-world Franka Panda tabletop task:
-- Hardcoded LIBERO-specific object/brand/class dictionaries, synonyms, or alias
-  lists (e.g., `alphabet soup`, `cream cheese`, `butter`, `moka pot`, `ramekin`,
-  `akita`, `ketchup`, `tomato sauce`, `salad dressing`, `bbq sauce`,
-  `chocolate pudding`, `orange juice`, `milk`, `wine bottle`, `flat_stove`,
-  `wooden_cabinet`, `wine_rack`, `caddy`, etc.) in perception, concept extraction,
-  or prompts.
-- Magic LIBERO-tuned object dimension thresholds or table/mesh constants (e.g.,
-  `dz < 0.055`, `z_top < 0.025`, `z_top < 0.065`, `0.88 * rx`, `lat_span <= 0.082`,
-  `obb_w >= 0.036`, hardcoded furniture/drawer heights or offsets, or ad-hoc
-  piecewise branches crafted for specific LIBERO assets rather than principled,
-  general 3D camera-ray / point-cloud / gripper-kinematics geometry).
-- Task-specific or LIBERO-furniture-specific hardcoded prompt recipes / magic
-  numbers in `prompts.py` (e.g., `microwave roll=-2.2`, `caddy 25-75%`,
-  `flat_stove 1.4 rad`, `drawer 0.21m`, hardcoded stove/microwave/basket Z offsets
-  or push vectors, or LIBERO suite/task branching in runtime modules).
-- Conditional logic keyed on LIBERO suite names (`libero_spatial`, `libero_object`,
-  `libero_goal`, `libero_10`) inside perception, prompts, VLM client, or harness
-  loop (note: suite names in benchmark runner / env loader for loading the
-  benchmark itself are fine, but NEVER in perception/prompts/policy/controller).
-- Note: Universal physical robot parameters derived directly from the Franka
-  Panda gripper geometry (e.g. max finger opening ~0.08m, finger pad length,
-  tabletop collision safety margin relative to estimated surface plane) and
-  universal language-to-affordance rules (e.g. articulated "drawer" -> "drawer
-  handle", "stove" -> "stove knob", "door" -> "door handle") are acceptable ONLY
-  if they are truly general physical/linguistic principles rather than LIBERO
-  asset hacks. Be ruthless in distinguishing real physics from disguised LIBERO
-  special-casing!
+overfits to a benchmark's specific objects, brands, geometry, furniture, layout,
+or tasks and would FAIL or misbehave on an unseen real-world tabletop/kitchen
+task:
+- Hardcoded benchmark-specific object/brand/class dictionaries, synonyms, or
+  alias lists (e.g., LIBERO/RoboDojo/RoboTwin/RoboCasa asset names or brands) in
+  perception, concept extraction, or prompts.
+- Magic benchmark-tuned object dimension thresholds, hardcoded tabletop heights
+  (or control paths that fail to fail-closed when depth-fitted support-plane
+  calibration is invalid), asymmetric frontal-only fixed workspace boxes that
+  reject physically reachable targets before IK, or ad-hoc piecewise branches
+  crafted for specific benchmark assets rather than principled 3D camera-ray /
+  point-cloud / URDF kinematics geometry.
+- Post-policy pre-grading arm motion (e.g., homing/parking arms AFTER
+  `run_episode()` returns and BEFORE `check_success()`/`evaluate_task_outcome()`)
+  that mutates graded terminal state outside the evaluated policy trajectory.
+- Conditional logic keyed on benchmark suite names or task names/IDs inside
+  perception, prompts, VLM client, adapter runtime, or harness loop (note:
+  loading the requested benchmark/task by name in CLI runner / env constructor
+  is legitimate, NEVER inside perception/prompts/policy/controller!).
+- Note: Universal physical robot parameters derived directly from the robot URDF
+  (e.g., gripper max opening, finger pad length, symmetric single-arm reach
+  envelope from shoulder mount transforms, tabletop collision safety margin
+  relative to depth-estimated support plane) and universal calibrated RGB-D
+  camera conventions are legitimate robotics — do NOT invent fake issues for
+  real robot physics, and do NOT overlook real hacks!
 
-### Category C: Real-Robot Transferability & Skydive Streaming Fidelity (`real_robot_transferability`)
-Critically assess every audited module's transferability to a real Franka Panda
-+ RealSense/ZED RGB-D setup AND its fidelity to the Skydive Streaming
-architecture:
-- True SSE First-Phase Streaming Liftoff (`stream_phases()` yielding phase 0
-  immediately while phases 1..N decode concurrently, with mid-stream abort on
-  watchdog trigger).
-- $C^2$ velocity/acceleration/jerk-continuous Online Trajectory Generator
-  (`SmoothHotSwapOTG` / `src/streaming_otg.py`) supporting mid-flight target
-  hot-swap without braking stops.
-- Mid-flight visual target tracking (`track_target_midflight`) feeding dynamic
-  target updates into `SharedControlState`.
-- Hardware-safe closed-loop control, workspace/force limits, calibrated camera
-  frame hygiene, and absence of simulator-only assumptions.
+### Category C: Real-Robot Transferability, Streaming Fidelity & Zero-Leak Hygiene (`real_robot_transferability`)
+Critically assess every audited module's transferability to a real robot +
+RGB-D setup, Skydive Streaming / 3-Clock Async fidelity, AND zero-leak hygiene:
+- True SSE First-Phase Streaming Liftoff (`stream_phases()`), $C^2$ continuous
+  OTG (`SmoothHotSwapOTG`), mid-flight visual tracking, hardware-safe
+  closed-loop control, workspace/force limits, calibrated camera frame hygiene,
+  and absence of simulator-only assumptions.
+- Zero secret/internal-infrastructure leaks: NO hardcoded API keys, proxy URLs,
+  internal hostnames, private cluster disk paths, or hostname/username/root-path
+  disclosure in default runtime/script banners (flag credential leaks as
+  critical/high!).
 
 ### Severity & Verdict Rules (STRICT)
 - Severity levels: `"critical"`, `"high"`, `"medium"`, `"low"`.
@@ -277,8 +282,10 @@ def collect_repo_context(
     core_files: Sequence[str],
     base_ref: Optional[str],
     max_diff_chars: int,
+    include_git_diff: bool = True,
+    benchmark_name: str = "Unified Multi-Benchmark",
 ) -> Tuple[str, Dict[str, Any]]:
-    """Collect git metadata, git diff on src/, and full line-numbered core source files."""
+    """Collect git metadata, optional git diff on src/, and full line-numbered source files."""
     _, git_head = _run_git(repo_root, ["rev-parse", "--short", "HEAD"])
     git_head = git_head.strip() or "unknown"
 
@@ -286,10 +293,13 @@ def collect_repo_context(
     _, git_status = _run_git(repo_root, ["status", "--short", "--", "src/"])
 
     resolved_base = resolve_base_ref(repo_root, base_ref)
-    _, raw_diff = _run_git(
-        repo_root,
-        ["diff", "--unified=3", resolved_base, "--", "src/"],
-    )
+    if include_git_diff:
+        _, raw_diff = _run_git(
+            repo_root,
+            ["diff", "--unified=3", resolved_base, "--", "src/"],
+        )
+    else:
+        raw_diff = ""
     diff_truncated = False
     diff_text = raw_diff
     if len(diff_text) > max_diff_chars:
@@ -297,7 +307,7 @@ def collect_repo_context(
         diff_text = (
             diff_text[:max_diff_chars]
             + f"\n... [DIFF TRUNCATED at {max_diff_chars} chars out of {len(raw_diff)} total chars; "
-            "full current source of all core modules follows below] ...\n"
+            "full current source of all target modules follows below] ...\n"
         )
 
     audited_files: List[str] = []
@@ -322,11 +332,12 @@ def collect_repo_context(
         )
 
     parts = [
-        "# REPOSITORY AUDIT PACKAGE",
+        f"# REPOSITORY AUDIT PACKAGE — {benchmark_name}",
+        f"Benchmark / Scope: {benchmark_name}",
         f"Git HEAD: {git_head}",
-        f"Diff Base Ref: {resolved_base}",
-        f"Audited Core Files Present: {', '.join(audited_files)}",
-        f"Optional Core Files Absent: {', '.join(missing_files) if missing_files else 'none'}",
+        f"Diff Base Ref: {resolved_base if include_git_diff else '(disabled -- full source audit)'}",
+        f"Audited Files Present: {', '.join(audited_files)}",
+        f"Optional Files Absent: {', '.join(missing_files) if missing_files else 'none'}",
         "",
         "## Recent Commits",
         git_log.strip() or "(unavailable)",
@@ -334,18 +345,28 @@ def collect_repo_context(
         "## Working Tree Status (src/)",
         git_status.strip() or "(clean)",
         "",
-        f"## Git Diff (`git diff {resolved_base} -- src/`)",
-        diff_text.strip() or "(empty diff)",
-        "",
-        "## Full Line-Numbered Core Source Files",
-        "\n\n".join(source_sections),
     ]
+    if include_git_diff:
+        parts.extend(
+            [
+                f"## Git Diff (`git diff {resolved_base} -- src/`)",
+                diff_text.strip() or "(empty diff)",
+                "",
+            ]
+        )
+    parts.extend(
+        [
+            "## Full Line-Numbered Target Source Files",
+            "\n\n".join(source_sections),
+        ]
+    )
     bundle = "\n".join(parts)
 
     meta = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "benchmark_name": benchmark_name,
         "git_head": git_head,
-        "base_ref": resolved_base,
+        "base_ref": resolved_base if include_git_diff else "none",
         "audited_files": audited_files,
         "missing_files": missing_files,
         "diff_chars": len(raw_diff),
@@ -646,10 +667,12 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
                 c[s] += 1
         return f"critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']}"
 
+    bench_label = meta.get("benchmark_name") or "Unified Multi-Benchmark"
     lines: List[str] = [
-        f"# GPT-6.2 Astra Adversarial Anti-Hack & Anti-Overfitting Audit — `{verdict}`",
+        f"# GPT-6.2 Astra Adversarial Anti-Hack & Anti-Overfitting Audit ({bench_label}) — `{verdict}`",
         "",
         "## Audit Proof & Metadata",
+        f"- **Benchmark / Scope**: `{bench_label}`",
         f"- **Verdict**: **`{verdict}`** (blocking critical/high issues: `{report.get('blocking_issue_count', 0)}`)",
         f"- **Auditor Model**: `{report.get('model')}` (`reasoning.effort=\"{report.get('reasoning_effort')}\"`)",
         f"- **Timestamp (UTC)**: `{meta.get('timestamp_utc')}`",
@@ -803,6 +826,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Disable SSE streaming for the Novita API call.",
     )
     parser.add_argument(
+        "--benchmark-name",
+        type=str,
+        default="Unified Multi-Benchmark",
+        help="Benchmark/scope label included in audit prompt and report title.",
+    )
+    parser.add_argument(
+        "--files",
+        nargs="+",
+        default=None,
+        help="Explicit relative paths under repo root to audit instead of DEFAULT_CORE_FILES.",
+    )
+    parser.add_argument(
+        "--no-git-diff",
+        action="store_true",
+        help="Skip git diff section and audit full line-numbered source of target files only.",
+    )
+    parser.add_argument(
         "--extra-files",
         nargs="*",
         default=[],
@@ -840,7 +880,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     model = (args.model or os.getenv("ASTRA_MODEL") or DEFAULT_MODEL).strip()
     proxies = _resolve_proxy(None)
 
-    core_files = list(DEFAULT_CORE_FILES)
+    core_files = list(args.files) if args.files else list(DEFAULT_CORE_FILES)
     for extra in args.extra_files:
         if extra not in core_files:
             core_files.append(extra)
@@ -850,6 +890,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         core_files=core_files,
         base_ref=args.base_ref,
         max_diff_chars=int(args.max_diff_chars),
+        include_git_diff=not args.no_git_diff,
+        benchmark_name=args.benchmark_name,
     )
 
     print(

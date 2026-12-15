@@ -1064,13 +1064,16 @@ class VisualRGBDPerception:
                         ho = np.abs(rel_xy_h @ u_orth)
                         hand_hits = int(np.count_nonzero((hj <= 0.108) & (ho <= 0.034)))
 
-                    # Saturated aperture margin + dual-surface lateral visibility + CoM torque + IK
+                    # Saturated aperture margin + dual-surface lateral visibility + CoM torque + IK.
+                    # Prefer sturdy collision-free body grasps over protruding narrow top caps/knobs
+                    # when a body slice is unobstructed; fall back to cap slice when body is blocked.
                     aperture_margin = min(0.015, max_fit - max(span, 0.85 * above_span))
                     score = (
                         aperture_margin
                         + 0.055 * vis_align
                         - 0.25 * abs(pt_c[2] - z_com)
                         - 0.40 * abs(s_orth)
+                        - (0.035 if is_cap_slice else 0.0)
                         - 0.5 * ik_err
                     )
                     if corridor_hits < 4 and hand_hits < 4 and not scene_above_blocked:
@@ -1764,3 +1767,334 @@ class VisualRGBDPerception:
             "vision_ms": round(vision_ms, 1),
             "latency_ms": round(total_ms, 1),
         }
+
+    # ------------------------------------------------------------------
+    # Skydive v5.0 Medium-Clock (5-20Hz) Local 160x160 ROI Anchor Tracker
+    # ------------------------------------------------------------------
+    def _decode_roi_mask(
+        self, data: Mapping[str, Any], roi_h: int, roi_w: int
+    ) -> Optional[np.ndarray]:
+        """Decode `/segment_roi` mask payload (`mask_zlib`, `mask_b64`, or `rle`) defensively."""
+        import zlib
+
+        if data.get("mask_zlib"):
+            try:
+                raw = zlib.decompress(base64.b64decode(data["mask_zlib"]))
+                if len(raw) == roi_h * roi_w:
+                    return np.frombuffer(raw, dtype=np.uint8).reshape((roi_h, roi_w)) > 0
+                arr = np.unpackbits(np.frombuffer(raw, dtype=np.uint8))[: roi_h * roi_w]
+                if arr.size == roi_h * roi_w:
+                    return arr.reshape((roi_h, roi_w)) > 0
+            except Exception:
+                pass
+        if data.get("mask_b64"):
+            try:
+                raw = base64.b64decode(data["mask_b64"])
+                img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+                if img is not None:
+                    if img.shape != (roi_h, roi_w):
+                        img = cv2.resize(img, (roi_w, roi_h), interpolation=cv2.INTER_NEAREST)
+                    return img > 127
+            except Exception:
+                pass
+        if isinstance(data.get("rle"), dict):
+            return self._decode_detection_mask({"rle": data["rle"]}, (roi_h, roi_w))
+        return None
+
+    def _call_segment_roi(
+        self,
+        roi_rgb: np.ndarray,
+        concept: str,
+        *,
+        vision_server_url: Optional[str] = None,
+        score_threshold: float = 0.18,
+        timeout_s: float = 1.2,
+    ) -> Optional[Dict[str, Any]]:
+        """POST 160x160 local ROI JPEG crop to fast GPU `/segment_roi` endpoint (15-40ms)."""
+        url = (vision_server_url or self.vision_server_url).rstrip("/") + "/segment_roi"
+        payload = json.dumps(
+            {
+                "image_b64": base64.b64encode(_encode_jpeg_rgb(roi_rgb, quality=80)).decode("ascii"),
+                "concept": str(concept or "object").replace("_", " ").strip(),
+                "score_threshold": float(score_threshold),
+                "mask_threshold": float(self.mask_threshold),
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    def track_anchor_roi(
+        self,
+        obs: Optional[Mapping[str, Any]],
+        anchor: Any,
+        *,
+        vision_server_url: Optional[str] = None,
+        roi_size: int = 160,
+        use_sam3_roi: bool = True,
+        score_threshold: float = 0.18,
+        max_jump_m: float = 0.35,
+    ) -> Dict[str, Any]:
+        """Track a 3D `AnchorBinding` at 5-20Hz via 160x160 local ROI (pure RGB-D + `/segment_roi`).
+
+        Projects `anchor_xyz` into `agentview`, crops a 160x160 ROI, and tracks either via
+        fast GPU `/segment_roi` SAM-3 refresh (15-40ms) or pure-RGB-D depth-patch centroid
+        (~3-8ms CPU, also automatic fallback if `/segment_roi` is absent). ZERO sim oracle!
+        """
+        import time as _time
+
+        t0 = _time.perf_counter()
+        cur_obs = obs if obs is not None else self.env.get_observation(render_depth=True, render_wrist=False)
+        av_rgb = cur_obs.get("agentview_rgb")
+        av_depth = cur_obs.get("agentview_depth")
+        cams = cur_obs.get("cameras") or {}
+        cam_av = cams.get("third_person")
+        if av_rgb is None or av_depth is None or cam_av is None:
+            return {"found": False, "method": "none", "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2)}
+
+        if isinstance(anchor, Mapping):
+            anchor_xyz = np.asarray(anchor.get("anchor_xyz") or anchor.get("center"), dtype=np.float64)[:3]
+            concept = str(anchor.get("concept") or anchor.get("label") or "object")
+            bbox_sz = np.asarray(anchor.get("bbox_size") or [0.06, 0.06, 0.06], dtype=np.float64)[:3]
+            z_top_prev = float(anchor.get("z_top", anchor_xyz[2] + 0.5 * bbox_sz[2]))
+            local_off = np.asarray(anchor.get("local_offset_xyz") or [0.0, 0.0, 0.0], dtype=np.float64)[:3]
+            local_rpy = tuple(float(x) for x in (anchor.get("local_rpy") or (math.pi, 0.0, 0.0))[:3])
+        else:
+            anchor_xyz = np.asarray(anchor.anchor_xyz, dtype=np.float64)[:3]
+            concept = str(getattr(anchor, "concept", "object"))
+            bbox_sz = np.asarray(getattr(anchor, "bbox_size", (0.06, 0.06, 0.06)), dtype=np.float64)[:3]
+            z_top_prev = float(getattr(anchor, "z_top", anchor_xyz[2] + 0.5 * bbox_sz[2]))
+            local_off = np.asarray(getattr(anchor, "local_offset_xyz", (0.0, 0.0, 0.0)), dtype=np.float64)[:3]
+            local_rpy = tuple(float(x) for x in getattr(anchor, "local_rpy", (math.pi, 0.0, 0.0))[:3])
+
+        K = np.asarray(cam_av["K"], dtype=np.float64)
+        T_fc = np.asarray(cam_av["T_frame_cam"], dtype=np.float64)
+        T_cf = np.linalg.inv(T_fc)
+        p_cam = T_cf[:3, :3] @ anchor_xyz + T_cf[:3, 3]
+        h, w = int(av_rgb.shape[0]), int(av_rgb.shape[1])
+        if float(p_cam[2]) <= 0.05:
+            return {"found": False, "method": "none", "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2)}
+
+        u0 = float(K[0, 0] * (p_cam[0] / p_cam[2]) + K[0, 2])
+        v0 = float(K[1, 1] * (p_cam[1] / p_cam[2]) + K[1, 2])
+        half = max(32, int(roi_size) // 2)
+        x0 = max(0, min(w - 2 * half, int(round(u0)) - half))
+        y0 = max(0, min(h - 2 * half, int(round(v0)) - half))
+        x1 = min(w, x0 + 2 * half)
+        y1 = min(h, y0 + 2 * half)
+        roi_h, roi_w = y1 - y0, x1 - x0
+        if roi_h < 16 or roi_w < 16:
+            return {"found": False, "method": "none", "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2)}
+
+        roi_rgb = av_rgb[y0:y1, x0:x1]
+        roi_depth = av_depth[y0:y1, x0:x1].astype(np.float64)
+        support_plane_z = float(cur_obs.get("support_plane_z", 0.0))
+        robot_links = np.asarray(
+            cur_obs.get("robot_link_positions") or [cur_obs.get("robot_tcp", [0.45, 0.0, 0.27])[:3]],
+            dtype=np.float64,
+        )
+
+        # Unproject ONLY the 160x160 ROI pixels (~1.5ms CPU!)
+        us = (np.arange(x0, x1, dtype=np.float64))[None, :]
+        vs = (np.arange(y0, y1, dtype=np.float64))[:, None]
+        z_c = roi_depth
+        x_c = (us - float(K[0, 2])) * z_c / float(K[0, 0])
+        y_c = (vs - float(K[1, 2])) * z_c / float(K[1, 1])
+        pts_c = np.stack([x_c, y_c, z_c], axis=-1)
+        pts_roi = pts_c @ T_fc[:3, :3].T + T_fc[:3, 3][None, None, :]
+
+        # Try GPU `/segment_roi` SAM-3 refresh if requested, else fast pure-RGB-D depth-patch
+        method = "depth_patch"
+        score = 0.85
+        sel_pts: Optional[np.ndarray] = None
+        if use_sam3_roi:
+            resp = self._call_segment_roi(
+                roi_rgb,
+                concept,
+                vision_server_url=vision_server_url,
+                score_threshold=score_threshold,
+            )
+            if isinstance(resp, Mapping) and resp.get("found", True):
+                mask_roi = self._decode_roi_mask(resp, roi_h, roi_w)
+                if mask_roi is not None and int(np.count_nonzero(mask_roi)) >= 12:
+                    m_pts = pts_roi[mask_roi]
+                    m_valid = np.all(np.isfinite(m_pts), axis=1) & (roi_depth[mask_roi] > 0.10) & (
+                        m_pts[:, 2] >= support_plane_z + 0.003
+                    )
+                    m_pts = m_pts[m_valid]
+                    if m_pts.shape[0] >= 10:
+                        sel_pts = m_pts
+                        method = "sam3_roi"
+                        score = float(resp.get("score", 0.90))
+
+        if sel_pts is None:
+            # Pure-RGB-D depth-patch foreground cluster inside the 160x160 ROI (~3-6ms total!)
+            flat = pts_roi.reshape(-1, 3)
+            d_flat = roi_depth.reshape(-1)
+            r_search = max(0.10, min(float(max_jump_m), 1.6 * float(max(bbox_sz[0], bbox_sz[1])) + 0.05))
+            z_lo = max(support_plane_z + 0.004, float(anchor_xyz[2]) - 0.65 * float(bbox_sz[2]) - 0.025)
+            z_hi = max(z_top_prev + 0.05, float(anchor_xyz[2]) + 0.65 * float(bbox_sz[2]) + 0.04)
+            dxy = np.hypot(flat[:, 0] - anchor_xyz[0], flat[:, 1] - anchor_xyz[1])
+            fg = (
+                np.all(np.isfinite(flat), axis=1)
+                & (d_flat > 0.10)
+                & (d_flat < 4.0)
+                & (flat[:, 2] >= z_lo)
+                & (flat[:, 2] <= z_hi)
+                & (dxy <= r_search)
+            )
+            cand_pts = flat[fg]
+            if cand_pts.shape[0] >= 12:
+                if robot_links.shape[0] > 0:
+                    d_rob = np.min(
+                        np.linalg.norm(cand_pts[:, None, :] - robot_links[None, :, :], axis=2),
+                        axis=1,
+                    )
+                    cand_pts = cand_pts[d_rob >= _ROBOT_LINK_CLEARANCE_M]
+                if cand_pts.shape[0] >= 10:
+                    sel_pts = cand_pts
+
+        if sel_pts is None or sel_pts.shape[0] < 10:
+            return {
+                "found": False,
+                "method": method,
+                "roi_xyxy": [x0, y0, x1, y1],
+                "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        q_lo = np.percentile(sel_pts, 8, axis=0)
+        q_hi = np.percentile(sel_pts, 92, axis=0)
+        inlier = np.all((sel_pts >= q_lo - 0.008) & (sel_pts <= q_hi + 0.008), axis=1)
+        pts_clean = sel_pts[inlier] if int(np.count_nonzero(inlier)) >= 8 else sel_pts
+        mn = np.percentile(pts_clean, 5, axis=0)
+        mx = np.percentile(pts_clean, 95, axis=0)
+        ctr = 0.5 * (mn + mx)
+        delta = ctr - anchor_xyz
+        shift_m = float(np.linalg.norm(delta[:2]))
+        if shift_m > float(max_jump_m):
+            return {
+                "found": False,
+                "method": method,
+                "roi_xyxy": [x0, y0, x1, y1],
+                "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        tgt_xyz = ctr + local_off
+        return {
+            "found": True,
+            "method": method,
+            "score": round(score, 3),
+            "center": _round_vec(ctr, 4),
+            "z_top": round(float(mx[2]), 4),
+            "delta_xyz": _round_vec(delta, 4),
+            "shift_m": round(shift_m, 4),
+            "target_tcp": _round_vec([tgt_xyz[0], tgt_xyz[1], tgt_xyz[2], *local_rpy], 4),
+            "roi_xyxy": [x0, y0, x1, y1],
+            "elapsed_ms": round((_time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+
+def track_anchor_roi(
+    obs: Mapping[str, Any],
+    anchor: Any,
+    *,
+    vision_server_url: Optional[str] = None,
+    roi_size: int = 160,
+    use_sam3_roi: bool = True,
+    score_threshold: float = 0.18,
+    max_jump_m: float = 0.35,
+) -> Dict[str, Any]:
+    """Module-level convenience wrapper for 5-20Hz local ROI anchor tracking (ZERO sim oracle)."""
+    tracker = VisualRGBDPerception(env=None, vision_server_url=vision_server_url)
+    return tracker.track_anchor_roi(
+        obs,
+        anchor,
+        vision_server_url=vision_server_url,
+        roi_size=roi_size,
+        use_sam3_roi=use_sam3_roi,
+        score_threshold=score_threshold,
+        max_jump_m=max_jump_m,
+    )
+def build_before_after_diff_crop(
+    before_rgb: Optional[np.ndarray],
+    after_rgb: Optional[np.ndarray],
+    *,
+    focus_xyz: Optional[Sequence[float]] = None,
+    cam_meta: Optional[Mapping[str, Any]] = None,
+    crop_size: int = 192,
+    out_tile_size: int = 224,
+) -> Optional[np.ndarray]:
+    """Render a side-by-side pure-RGB BEFORE | AFTER zoomed verification crop.
+
+    Pure real-robot visual inspection helper (ZERO simulator state):
+    - Projects `focus_xyz` via calibrated `cam_meta` (`K`, `T_frame_cam`) when provided,
+      or falls back to the peak smoothed RGB change region between `before_rgb` and `after_rgb`.
+    - Crops both frames with identical pixel bounds so subtle state transitions (flush closure,
+      indicator glow, interior seating, surface contact) stand out side-by-side in ~1ms CPU.
+    """
+    if before_rgb is None or after_rgb is None:
+        return None
+    b_arr = np.asarray(before_rgb)
+    a_arr = np.asarray(after_rgb)
+    if b_arr.ndim != 3 or a_arr.ndim != 3 or b_arr.shape[:2] != a_arr.shape[:2]:
+        return None
+    h, w = int(a_arr.shape[0]), int(a_arr.shape[1])
+    if h < 32 or w < 32:
+        return None
+
+    u_c: Optional[float] = None
+    v_c: Optional[float] = None
+    if focus_xyz is not None and cam_meta is not None:
+        try:
+            K = np.asarray(cam_meta["K"], dtype=np.float64)
+            T_fc = np.asarray(cam_meta["T_frame_cam"], dtype=np.float64)
+            T_cf = np.linalg.inv(T_fc)
+            p_f = np.asarray(focus_xyz, dtype=np.float64)[:3]
+            p_c = T_cf[:3, :3] @ p_f + T_cf[:3, 3]
+            if float(p_c[2]) > 0.05:
+                u_p = float(K[0, 0] * (p_c[0] / p_c[2]) + K[0, 2])
+                v_p = float(K[1, 1] * (p_c[1] / p_c[2]) + K[1, 2])
+                if 0.0 <= u_p < float(w) and 0.0 <= v_p < float(h):
+                    u_c, v_c = u_p, v_p
+        except Exception:
+            u_c = v_c = None
+
+    if u_c is None or v_c is None:
+        diff_gray = np.abs(a_arr.astype(np.int16) - b_arr.astype(np.int16)).mean(axis=2).astype(np.float32)
+        k = max(5, min(31, (min(h, w) // 16) | 1))
+        blurred = cv2.blur(diff_gray, (k, k))
+        if float(blurred.max()) >= 4.0:
+            peak = int(np.argmax(blurred))
+            v_c = float(peak // w)
+            u_c = float(peak % w)
+        else:
+            u_c, v_c = 0.5 * w, 0.5 * h
+
+    side = max(64, min(int(crop_size), h, w))
+    half = side // 2
+    x0 = max(0, min(w - side, int(round(u_c)) - half))
+    y0 = max(0, min(h - side, int(round(v_c)) - half))
+    x1, y1 = x0 + side, y0 + side
+
+    tile = max(64, int(out_tile_size))
+    b_tile = cv2.resize(b_arr[y0:y1, x0:x1], (tile, tile), interpolation=cv2.INTER_AREA)
+    a_tile = cv2.resize(a_arr[y0:y1, x0:x1], (tile, tile), interpolation=cv2.INTER_AREA)
+    if b_tile.dtype != np.uint8:
+        b_tile = np.clip(b_tile, 0, 255).astype(np.uint8)
+    if a_tile.dtype != np.uint8:
+        a_tile = np.clip(a_tile, 0, 255).astype(np.uint8)
+
+    divider = np.full((tile, 4, 3), 235, dtype=np.uint8)
+    canvas = np.concatenate([b_tile, divider, a_tile], axis=1)
+    for x_off, tag in ((6, "BEFORE"), (tile + 10, "AFTER")):
+        cv2.rectangle(canvas, (x_off - 2, 4), (x_off + 74, 24), (20, 24, 32), -1)
+        cv2.putText(canvas, tag, (x_off + 2, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+    return canvas

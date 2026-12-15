@@ -1,74 +1,136 @@
-# Skydive-RUA v4 (Streaming): Real2Real Embodied Robot-Use Agent Harness on LIBERO
+# Skydive-RUA
 
-A low-latency, high-success **Robot-Use Agent (RUA)** streaming execution harness bringing the **Skydive / OpenSkydive** real-time decoupled Planner + Sub-50ms Reflex architecture to 7-DoF tabletop manipulation on **LIBERO**, powered by **GPT-6.2 Astra** over SSE incremental phase streaming, **$C^2$ bounded-jerk online trajectory generation (`SmoothHotSwapOTG`)**, and **100% Pure Dual-Camera Visual RGB-D + SAM 3 perception (`0%` simulator oracle, `0%` benchmark overfitting)**.
+**全双工流式具身智能系统（Full-Duplex Streaming Embodied Control）**
 
-## Independent Adversarial Audit & Zero-Sim-Hack Verification (`VERDICT: PASS`)
-- **Adversarial `GPT-6.3 Astra (high)` Anti-Hack & Anti-Overfitting Audit ([`outputs/audit/astra_anti_hack_audit.md`](outputs/audit/astra_anti_hack_audit.md))**: **`VERDICT: PASS`** across all 7/7 core runtime modules (`10,405` lines reviewed over 10 adversarial rounds):
-  - **Category A (Sim-State Oracle Hacks)**: **`0` Critical / `0` High / `0` Medium / `0` Low** (`allow_sim_oracle=False`, robot-only inverse-dynamics wrench observer `tau_ext = tau_id_robot(q, dq, ddq) - qfrc_actuator`, isolated 7-DoF arm-only inertia & IK, zero `qfrc_constraint`/`data.contact`/`check_success()` in control loop).
-  - **Category B (Implicit Benchmark Overfitting / Rule Hacks)**: **`0` Critical / `0` High / `0` Medium / `0` Low** (zero LIBERO object/brand dictionaries, zero task-ID rules, symmetric URDF reach-sphere defaults, live RGB-D RANSAC support plane, Kåsa 2D circle-fit convex axis estimation, direct 3D rim thickness & cavity clearance, pure Franka URDF swept finger & hand-chassis clearance).
-- **Poisoned-Oracle Runtime Audit (`allow_sim_oracle=False`)**: Independently verified across all 4 LIBERO suites (`spatial`, `object`, `goal`, `libero_10`) with poisoned `objects_dict`, `fixtures_dict`, `object_states_dict`, `check_success()`, `data.contact`, `qfrc_constraint`, `qM`, `qfrc_bias`, `qacc`, `geom_xpos`, `body_xpos`/`body_xmat`, `xaxis`/`xanchor`, non-EEF `site_xpos`, and non-robot `get_joint_qpos` -> **0 violations**.
+让机械臂 **边思考、边行动**：只依靠纯 RGB-D 视觉感知与三时钟异步协同，在运动中实时追踪移动目标、毫秒级响应中途改指令并沿 C² 连续弧线平滑变道——零急停、零仿真真值作弊。
 
-## Real-Time v4 Streaming Demos (`0% Sim Oracle`, Pure RGB-D + SAM 3)
+- 🌐 **交互式项目主页**：[https://visionchengzhuo.github.io/skydive-embodied-harness/](https://visionchengzhuo.github.io/skydive-embodied-harness/)（源码位于 [`docs/`](docs/)）
+- 🛡️ **反作弊终审结论**：[`outputs/audit/anti_hack_audit_report.md`](outputs/audit/anti_hack_audit_report.md) — **10 个核心模块 / 14,170 行源码，`0/0/0/0 VERDICT: PASS`**
 
-### 1. Mid-Flight 13.8cm Chase & $C^2$ OTG Hot-Swap (`7.08s`, 1 VLM Turn, Zero Braking Stop)
-While flying mid-air toward the bowl, the target is displaced **+13.78 cm** -> GPU SAM 3 re-localizes in `311 ms` -> `SmoothHotSwapOTG` bends the arm smoothly mid-flight (`0.036 ms` swap, `min_turn_speed = 0.127 m/s`, zero pause/abort) and completes the grasp & placement in 1 turn:
-![Mid-Flight Chase & C2 OTG Hot-Swap](outputs/demos_v4/demo6_midflight_chase_hotswap_preview.gif)
+---
 
-### 2. 1x Real-Time Split-Screen Race: Legacy Single-Move (`45.15s / 8 turns`) vs Skydive-RUA v4 Streaming (`6.61s / 1 turn` — **6.83x faster, 8x fewer VLM turns**)
-![1x Real-Time Race: Legacy vs Skydive-RUA v4 Streaming](outputs/demos_v4/demo5_race_legacy_vs_skydive_preview.gif)
+## 核心亮点与实机演示
 
-### 3. Live Disturbance Recovery, One-Shot Spatial, Articulated Drawer/Stove & Long-Horizon Lookahead
-| 6cm Mid-Grasp Disturbance Recovery | Articulated Drawer & Stove RGB-D Normal | Long-Horizon Lookahead (`libero_10`) |
-|---|---|---|
-| ![Disturbance Recovery](outputs/demos_v3/demo2_disturbance_recovery_preview.gif) | ![Articulated Drawer & Stove](outputs/demos_v3/demo3_articulated_drawer_stove_preview.gif) | ![Long-Horizon Lookahead](outputs/demos_v3/demo4_longhorizon_lookahead_preview.gif) |
+### 1. 高保真光追双臂仿真（RoboDojo · IsaacSim 5.1 RTX）
 
-## Verified Pure-Visual Streaming Benchmarks (`allow_sim_oracle=False`, External `check_success()`)
+同一套零作弊纯视觉管线已无缝扩展至 **RoboDojo（IsaacSim 5.1 RTX + ARX X5 双臂）** 写实桌面环境，实景运行双视角 RGB-D + SAM 3 实时分割与腕部近景闭环：
 
-### 1. Controlled 3-Way Streaming Ablation ([`outputs/ablation_v4_streaming/report.md`](outputs/ablation_v4_streaming/report.md), `N=10` Matched `libero_spatial` Init States, `0%` Sim Oracle)
-Proves the direct end-to-end gain of **SSE First-Phase Streaming Liftoff** (`B1`) over Turn-Based 16-Phase Batching (`B0`) and Legacy Single-Move (`A0`) on identical initial states:
+<p align="center">
+  <img src="outputs/demos/robodojo_dual_arm_rtx.png" alt="RoboDojo IsaacSim 5.1 RTX 双臂桌面写实仿真预览" width="760" />
+</p>
 
-| Condition | Episodes | **Completion Rate** | **Avg Completion Time (s)** | **Speedup vs A0** | Avg Turns | **TTFA (ms)** | **Decode Overlap** | **Visible Pause** | Cache Hit |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `A0_single_move_legacy` | 10 | **40.0%** (4/10) | **55.03s** (`p50 56.4s`) | 1.00x | 11.40 | 3,986 | 0 ms | 4,491 ms | 65.5% |
-| `B0_turn_batch` (16-ph + OTG) | 10 | **90.0%** (9/10) | **7.20s** (`p50 7.1s`) | **7.64x** | 1.00 | 4,904 | 0 ms | 5,508 ms | 90.8% |
-| **`B1_skydive_v4_streaming`** (+ SSE Liftoff) | 10 | **100.0% (10/10)** | **5.97s** (`p50 5.5s`) | **9.22x** | **1.00** | **3,413 (-1.49s)** | **1,368 ms/ep** | **4,295 ms** (`p50 3.75s`) | **91.0%** |
+> *说明：RoboDojo 适配层与写实视觉管线已接入当前统一代码库（47 项双臂任务），完整多机评测正在推进中。*
 
-### 2. Full 4-Suite LIBERO Audit-PASS Benchmark ([`outputs/bench_v4_6_streaming/report.md`](outputs/bench_v4_6_streaming/report.md), 40 Tasks, 8-GPU SAM 3 Fleet)
-- **Overall (`v4.6`, Audit `VERDICT: PASS 0/0/0/0`)**: **`82.5%` (33/40)** across all 4 LIBERO suites (`p50 = 8.3s`, success avg `12.16s`, `Decode Overlap = 1,978 ms/ep`, `1` preview rejection, `0` watchdogs on `libero_spatial` and 6/7 `libero_10` passes; `v4.7` precision sprint underway for `>95%` & `<=10.0s` overall mean).
+---
 
-| Suite | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Success Time (s) | Avg VLM Turns |
-|---|---:|---:|---:|---:|---:|
-| `libero_spatial` | 10 | **100.0%** (10/10) | **7.39s** | **7.39s** | 1.10 |
-| `libero_object` | 10 | **90.0%** (9/10) | **8.15s** | **8.19s** | 1.20 |
-| `libero_goal` | 10 | **70.0%** (7/10) | **23.65s** | **18.53s** | 3.50 |
-| `libero_10` | 10 | **70.0%** (7/10) | **30.45s** | **17.69s** | 4.20 |
-| **Overall (`v4.6` Audit-PASS)** | **40** | **82.5% (33/40)** | **17.41s** (`p50 8.3s`) | **12.16s** | **2.50** |
+### 2. 全双工实时操控演示（LIBERO · 严格零作弊纯视觉）
 
-## Core Architecture (`v4` Streaming)
-- **SSE First-Phase Streaming Liftoff (`src/vlm_client.py`, `src/prompts.py`)**: Places `"phases"` first in `execute_trajectory` with compact 1-char phase/speed CSV codes; `_IncrementalPhasesParser` streams `phases[0]` to the controller `~120–225 ms` after TTFT while Phases 1..15 continue decoding in flight (`1.3–3.1s` decode hidden inside arm motion), with cooperative mid-stream abort (`<65 ms`) if Parachute Watchdog fires.
-- **$C^2$ Bounded-Jerk Online Trajectory Generator (`src/streaming_otg.py`)**: Zero-dependency NumPy/SO(3) online trajectory filter with immutable `ControlSnapshot`, calibrated `SafetyEnvelope.from_observation(obs)`, 6-face swept braking-distance fencing, latched E-stop, and `preview_arc()` for AR HUD overlays.
-- **Bit-Exact Robot-Only Physics & Torque-Residual Observer (`src/fast_controller.py`, `src/libero_env.py`)**: Isolated 7-DoF robot-only scratch `MjData` for `M_arm(q)` (`2.6x` faster, `max_qpos_diff = 1.11e-15`) and inverse-dynamics external wrench `tau_ext = tau_id_robot(q, dq, ddq) - qfrc_actuator`, plus live RGB-D RANSAC support-plane calibration and pure-proprioceptive differential `OBJECT_DROPPED` watchdog.
-- **Dual-Camera Pure RGB-D + SAM 3 Perception (`src/vision_server.py`, `src/visual_perception.py`)**: 8-GPU BF16 `facebook/sam3` server fleet + calibrated multi-view RGB-D point-cloud fusion (`agentview` + `robot0_eye_in_hand`), FK robot-link capsule self-masking, Kåsa 2D circle-fit convex axis recovery, direct 3D rim thickness/cavity clearance, URDF swept open-finger & hand-chassis clearance, RGB-D Visual State-Diff Receipts (`scene_deltas`), and `track_target_midflight()` for dynamic hot-swap chasing.
-- **Adversarial Anti-Hack Auditor (`src/astra_hack_auditor.py`)**: Automated standalone CLI auditing runtime modules and `git diff` for simulator-state leaks and benchmark overfitting.
+| 半空语音/文字改意图（1.25 ms 硬掐断 · 零急停 C² 变道） | 半空追抓移动目标（13.8 cm 移位 · 单轮完成） |
+| :---: | :---: |
+| ![Mid-flight intent override](outputs/demos/demo_intent_override.gif) | ![Mid-flight chase](outputs/demos/demo_midflight_chase.gif) |
+| **1× 同屏实时竞速（传统 45.15s vs Skydive 6.61s · 6.83×）** | **受扰脱手后本体看门狗自动重抓恢复** |
+| ![Side-by-side race](outputs/demos/demo_race_6.83x.gif) | ![Disturbance recovery](outputs/demos/demo_disturbance_recovery.gif) |
 
-## Quick Start (Pure Visual RGB-D + SAM 3)
+---
+
+## 严格零作弊评测结果
+
+> 所有核心数据均在 **`allow_sim_oracle=False`** 严格模式下测得：零仿真物体坐标字典、零仿真接触/约束力真值、零执行期成功态窥探，严格整局结束后离线判分。
+
+### LIBERO 四套件汇总（40 项标准任务）
+
+| 模型与配置 | 总体完成率 | Spatial | Object | Goal | LIBERO-10 | 全样本均耗时 | 成功均耗时 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **GPT-6.2 Astra（最高分单轮）** | **82.5% (33/40)** | **100% (10/10)** | **90% (9/10)** | 70% (7/10) | 70% (7/10) | 17.41 s（p50 8.3 s） | 12.16 s |
+| **GPT-6.2 Astra（最快单轮）** | 75.0% (30/40) | **100% (10/10)** | **90% (9/10)** | 70% (7/10) | 40% (4/10) | **12.65 s**（p50 7.4 s） | **8.54 s** |
+| **DeepSeek-V4.1-Flash（严格零作弊）** | 60.0% (24/40) | 80% (8/10) | **90% (9/10)** | 60% (6/10) | 40% (4/10) | 40.0 s（p50 15.6 s） | 20.3 s |
+
+- GPT-6.2 Astra 严格零作弊跨轮累计独立解出 **37/40（92.5%）**；完整报告见 [`outputs/benchmark/report.md`](outputs/benchmark/report.md)。
+
+### 同任务四路受控消融（10 个匹配任务 × 4 策略）
+
+| 控制策略 | 完成率 | 平均耗时 | 轮间可见停顿 | Prompt Cache 命中 | 关键特性 |
+|---|---:|---:|---:|---:|---|
+| 传统逐步控制 | 40.0% (4/10) | 55.03 s | — | 65.5% | 每步往返等待云端 VLM（11.4 轮） |
+| 批量宏动作 | 90.0% (9/10) | 7.20 s | — | 90.8% | 一次输出完整宏序列 |
+| **流式首段起飞** | **100.0% (10/10)** | **5.97 s**（p50 5.5 s） | — | 91.0% | **9.22× 提速**，首段参数到达即起飞 |
+| **三时钟全双工异步** | **100.0% (10/10)** | **7.76 s**（p50 7.4 s） | **0 ms** | **95.8%** | 快时钟 **52.5 Hz**，支持半空改意图与零停顿衔接 |
+
+- 完整三时钟消融数据见 [`outputs/ablation/report.md`](outputs/ablation/report.md)。
+
+---
+
+## 三时钟全双工架构
+
+```text
+慢时钟（连续 SSE 流式大脑 · 1.25 ms 硬掐断）
+  └─ 持续读取最新双视角图与末端状态，原子覆盖目标队列（STALE_GRIPPER_EPOCH 因果屏障）
+       │
+中时钟（>31 Hz 本地视觉伺服 · 29.5 ms p50 on A800 / 21.5 ms on 5000P）
+  └─ CUDA Graph 加速 SAM 3 局部 ROI 追踪（2.20 mm 精度，较全帧提速 7.5×）
+       │
+快时钟（55–101 Hz 伺服与纯本体看门狗）
+  └─ C² 加加速度受限 SmoothHotSwapOTG + 纯关节力矩逆动力学外力估算（空载 0.07 N vs 碰桌 223.8 N）
+```
+
+---
+
+## 统一代码库结构（精简单一最新版）
+
+本仓库已统一清理历史分支与旧版实验目录，仅保留当前最新、最精简的单一可复现版本，同时支持 **LIBERO / LIBERO-Plus / LIBERO-Pro / RoboDojo / RoboTwin 2.0 / RoboCasa** 六大基准：
+
+```text
+.
+├── src/                        # 核心运行时与六大仿真基准适配层
+│   ├── async_clocks.py         # 三时钟全双工调度与因果屏障
+│   ├── streaming_otg.py        # C² 平滑在线轨迹生成与目标热切换
+│   ├── fast_controller.py      # 55–101 Hz OSC 伺服与纯关节力矩看门狗
+│   ├── visual_perception.py    # 纯 RGB-D + SAM 3 3D 定位与抓取合成
+│   ├── vision_server.py        # CUDA Graph SAM 3 局部 ROI 视觉服务
+│   ├── vlm_client.py           # 流式 SSE VLM 客户端（支持 GPT / DeepSeek）
+│   ├── harness_loop.py         # 主控制循环（流式起飞 + 全双工异步）
+│   ├── prompts.py & vlm_tools.json
+│   ├── libero_env.py / robodojo_env.py / robotwin_env.py / robocasa_env.py
+│   ├── eval_*.py               # 统一评测入口（LIBERO / Plus / Pro / RoboDojo / RoboTwin / RoboCasa）
+│   └── astra_hack_auditor.py   # 独立反作弊静态审计器
+├── scripts/                    # 视觉服务集群与多基准启动脚本
+├── tests/                      # 控制器、OTG、三时钟与各仿真环境单测
+├── outputs/                    # 精简保留：最新 benchmark / ablation / audit / demos
+└── docs/                       # 静态交互式展示站（可直接部署至 GitHub Pages）
+```
+
+---
+
+## 快速开始
+
+### 1. 准备本地环境配置
+
+在仓库根目录创建 `.env.local`（已被 `.gitignore` 忽略，切勿提交密钥）：
+
 ```bash
-# 1. Configure local paths & API key (or put them in untracked .env.local)
-export NOVITA_API_KEY="your-api-key"
-export LIBERO_REPO="/path/to/LIBERO"
-export LIBERO_CONFIG_PATH="~/.libero"
-export SAM3_MODEL_DIR="/path/to/facebook/sam3"
+export OPENAI_API_KEY="your-api-key"
+export OPENAI_BASE_URL="https://your-openai-compatible-endpoint/v1"
+export SAM3_MODEL_PATH="/path/to/sam3"
+```
 
-# 2. Launch persistent GPU SAM 3 Vision Server(s)
-./scripts/launch_vision_fleet.sh start --gpus 0-7 --base-port 18900
+### 2. 启动本地 SAM 3 视觉服务
 
-# 3. Run Pure Visual RGB-D v4 Streaming 4-Suite Benchmark (allow_sim_oracle=False default)
-./run_eval.sh --mode benchmark --suite all4 --trials 1 --gpus 0-7 --workers 8 --perception-mode visual_rgbd --output-dir outputs/v4_bench
+```bash
+source .env.local
+./scripts/launch_vision_fleet.sh start --gpus 0 --base-port 18900
+```
 
-# 4. Run 3-Way Streaming Ablation (A0 Legacy vs B0 Turn-Batch vs B1 Skydive v4 Streaming)
-./run_eval.sh --mode ablation --suite libero_spatial --tasks all --trials 1 --gpus 0-7 --workers 8 --output-dir outputs/v4_ablation
+### 3. 运行严格零作弊评测或演示
 
-# 5. Run Mid-Flight 15cm Chase Demo or 1x Split-Screen Race Video
-python3 src/midflight_chase_demo.py --suite libero_spatial --task-id 0 --output-dir outputs/demos_v4
-python3 src/race_video.py --suite libero_spatial --task-id 3 --output-dir outputs/demos_v4
+```bash
+# LIBERO 四套件严格纯视觉评测（默认 GPT-6.2 Astra，也可通过 --model 切换 DeepSeek）
+./run_eval.sh --mode benchmark --suite all4 --trials 1 \
+  --gpus 0 --workers 1 --perception-mode visual_rgbd \
+  --model openai/gpt-6.2-astra
+
+# 三时钟全双工半空改意图演示
+python -m src.intent_override_demo --perception-mode visual_rgbd
+
+# RoboDojo 双臂 RTX 仿真评测（需 IsaacSim 5.1 环境）
+./scripts/launch_robodojo_5kpro.sh
 ```

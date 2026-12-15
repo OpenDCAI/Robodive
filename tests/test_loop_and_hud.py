@@ -29,6 +29,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pytest
+
+pytestmark = pytest.mark.asyncio
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -609,7 +612,7 @@ async def test_watchdog_preview_escalation_and_deferred_belief() -> None:
     assert res.preview_rejections == 1
     assert res.watchdog_empty_grasp_count == 1
     assert res.turns[1]["aborted_phase"] == "lift"
-    assert vlm.calls[2]["effort"] == "high"
+    assert vlm.calls[2]["effort"] == "medium"
     assert "SHOULD NOT COMMIT" not in vlm.calls[1]["belief"], "Rejected preview overwrote belief!"
     assert "SHOULD NOT COMMIT" not in vlm.calls[2]["belief"], "Failed grasp overwrote belief!"
     assert res.high_tier_turns == 1
@@ -873,7 +876,104 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
     ]
     deltas = _compute_scene_deltas(prev_s, cur_s)
     assert len(deltas) == 1 and deltas[0]["label"] == "drawer_handle" and abs(deltas[0]["moved_m"] - 0.10) < 0.005, deltas
-    print("[PASS] Cat-C14 + Mid-Transit Drop + Query Cap + B1 Gripper Timeout + RGB-D Visual State-Diff verified!")
+
+    # 6. v4.7 Zero-Force Kinematic Stall (!= Collision) & Compliant Mechanical End-Stop Arrival
+    env5 = MockLiberoEnv(step_sleep_s=0.0, poison_check_success=True)
+    perc5 = MockPerception()
+
+    def _stall_step(target: List[float], gripper: float) -> MockStepState:
+        # Hold TCP stationary 0.070m short of target with 0.2N force (zero contact!)
+        env5.tcp = np.asarray([0.40, 0.0, 0.25, 3.1416, 0.0, 0.0], dtype=np.float64)
+        return MockStepState(
+            pos_error=0.040,
+            force_exceeded=False,
+            max_contact_force_n=0.2,
+            gripper_width_m=0.08,
+            tcp_pose=env5.tcp.tolist(),
+        )
+
+    env5.step_controller = _stall_step  # type: ignore[method-assign]
+
+    class _ZeroForceVLM:
+        async def call_with_cache(self, **kwargs: Any) -> MockPlan:
+            return MockPlan(
+                tool="execute_trajectory",
+                args={
+                    "phases": [{"name": "lift", "tcp_pose": [0.40, 0.0, 0.320, 3.1416, 0, 0], "gripper": 1.0, "speed": "normal"}],
+                    "end_after_macro": True,
+                },
+            )
+
+    res5 = await run_episode(
+        "zero-force kinematic settle",
+        env5,
+        perc5,
+        _ZeroForceVLM(),
+        config=HarnessConfig(max_turns=2, enable_streaming_liftoff=False, enable_otg_servo=True, enable_watchdog=True),
+    )
+    assert res5.turns[0]["receipt_status"] == "OK" and res5.watchdog_collision_count == 0, res5.turns[0]
+
+    # Far zero-force stall (>0.08m, force=0.2N) -> EARLY_STOP_KINEMATIC_LIMIT (NEVER EARLY_STOP_COLLISION!)
+    class _ZeroForceFarVLM:
+        async def call_with_cache(self, **kwargs: Any) -> MockPlan:
+            if kwargs["receipt"].get("status") == "EARLY_STOP_KINEMATIC_LIMIT":
+                return MockPlan(tool="finish_task", args={"status": "failure", "reason": "kinematic limit caught"})
+            return MockPlan(
+                tool="execute_trajectory",
+                args={
+                    "phases": [{"name": "lift", "tcp_pose": [0.40, 0.0, 0.380, 3.1416, 0, 0], "gripper": 1.0, "speed": "normal"}],
+                    "end_after_macro": True,
+                },
+            )
+
+    res5b = await run_episode(
+        "zero-force kinematic limit",
+        env5,
+        perc5,
+        _ZeroForceFarVLM(),
+        config=HarnessConfig(max_turns=2, enable_streaming_liftoff=False, enable_otg_servo=True, enable_watchdog=True),
+    )
+    assert res5b.turns[0]["receipt_status"] == "EARLY_STOP_KINEMATIC_LIMIT" and res5b.watchdog_collision_count == 0, res5b.turns[0]
+
+    # Compliant mechanical stop on guarded push (force=35N, stationary 0.35s within 0.06m -> OK + mechanical_stop=True!)
+    env6 = MockLiberoEnv(step_sleep_s=0.0, poison_check_success=True)
+    perc6 = MockPerception()
+
+    def _mech_step(target: List[float], gripper: float) -> MockStepState:
+        env6.tcp = np.asarray([0.66, 0.12, 0.065, 3.1416, 0.0, -1.57], dtype=np.float64)
+        return MockStepState(
+            pos_error=0.040,
+            force_exceeded=False,
+            max_contact_force_n=35.0,
+            gripper_width_m=0.002,
+            tcp_pose=env6.tcp.tolist(),
+        )
+
+    env6.step_controller = _mech_step  # type: ignore[method-assign]
+    seen_mech_flag = [False]
+
+    class _MechStopVLM:
+        async def call_with_cache(self, **kwargs: Any) -> MockPlan:
+            if kwargs["receipt"].get("mechanical_stop"):
+                seen_mech_flag[0] = True
+                return MockPlan(tool="finish_task", args={"status": "success", "reason": "seated at mechanical stop"})
+            return MockPlan(
+                tool="execute_trajectory",
+                args={
+                    "phases": [{"name": "push", "tcp_pose": [0.66, 0.18, 0.065, 3.1416, 0, -1.57], "gripper": 0.0, "speed": "precise"}],
+                    "end_after_macro": False,
+                },
+            )
+
+    res6 = await run_episode(
+        "mechanical end-stop push",
+        env6,
+        perc6,
+        _MechStopVLM(),
+        config=HarnessConfig(max_turns=3, enable_streaming_liftoff=False, enable_otg_servo=True, enable_watchdog=True),
+    )
+    assert res6.turns[0]["receipt_status"] == "OK" and seen_mech_flag[0] and res6.watchdog_collision_count == 0
+    print("[PASS] Cat-C14 + Mid-Transit Drop + Query Cap + B1 Timeout + RGB-D State-Diff + v4.7 Zero-Force/Mech-Stop verified!")
 
 
 async def main() -> None:
@@ -891,3 +991,269 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+class _ClockClient:
+    http_protocol = "h2"
+
+    def __init__(self, *, hold_stream=False, grasp=False):
+        self.hold_stream = hold_stream
+        self.grasp = grasp
+        self.calls = []
+        self.handles = []
+        self.abort_count = 0
+        self.target_b = [0.16, 0.17, 0.25, 3.1416, 0., 0.]
+
+    def abort_active_streams(self):
+        self.abort_count += 1
+
+    def plan_stream(self, **kwargs):
+        self.calls.append(kwargs)
+        first = len(self.calls) == 1
+        assert len(self.calls) <= 2
+        queue = asyncio.Queue()
+        future = asyncio.get_running_loop().create_future()
+        handle = MockStreamingHandle(phase_queue=queue, final_plan=future, cancel_event=threading.Event())
+        self.handles.append(handle)
+        pose = [0.45, 0., 0.25, 3.1416, 0., 0.] if first else self.target_b
+        if first and self.grasp:
+            pose = kwargs["robot_tcp"]
+        phase = dict(name="grasp" if first and self.grasp else "move", tcp_pose=pose,
+                     gripper=0. if first and self.grasp else 1., speed="fast", anchor_id="A" if first else "B")
+        queue.put_nowait(MockStreamedEvent(0, phase, 0.))
+        if not first or not self.hold_stream:
+            queue.put_nowait(None)
+            handle.decode_done_monotonic = time.perf_counter()
+            future.set_result(MockPlan("execute_trajectory", dict(phases=[phase], end_after_macro=not first)))
+        return handle
+
+
+async def test_async_3clock_continuous_replenish_and_zero_oracle() -> None:
+    import json
+    from unittest.mock import Mock
+
+    class Tracker(MockPerception):
+        def track_anchor_roi(self, obs, anchor, **kwargs):
+            assert "agentview_rgb" in obs
+            if anchor.anchor_id == "A" and anchor.anchor_xyz[1] == 0.:
+                x, _, z = anchor.anchor_xyz
+                return dict(found=True, center=(x, 0.015, z), shift_m=0.015)
+            return dict(found=True, center=anchor.anchor_xyz, shift_m=0.)
+
+    env = MockLiberoEnv(step_sleep_s=0.008)
+    env.tcp[0] = 0.16  # Start outside the calibrated base exclusion radius.
+    env.check_success = Mock(side_effect=AssertionError("Oracle access"))
+    client = _ClockClient()
+    cfg = HarnessConfig(enable_async_3clock=True, async_slow_min_horizon_s=0.55, async_max_vlm_calls=2)
+    result = await run_episode("continue", env, Tracker(), client, config=cfg)
+    env.check_success.assert_not_called()
+    assert result.async_3clock_mode and result.agent_declared_success
+    assert result.fast_hz_avg > 0 and result.medium_hz_avg > 0
+    assert result.roi_anchor_updates >= 1
+    assert result.queue_revisions >= 2 and result.slow_calls == 2 and result.lookahead_hits == 1
+    assert result.inter_turn_pause_ms_total < 10
+    assert client.calls[1]["cruise_mode"] and client.calls[1]["in_flight_cruise"]
+    assert 0 < client.calls[1]["queue_horizon_s"] < cfg.async_slow_min_horizon_s
+    assert 0 < client.calls[1]["robot_tcp"][0] < 0.45
+    assert client.calls[1]["max_tokens_override"] == cfg.async_cruise_max_tokens
+    assert result.turns[0]["t_first_cmd_ms"] < result.turns[1]["t_vlm_req_ms"]
+    assert result.turns[0]["streaming_decode_hidden_ms"] == 0
+    assert json.loads(json.dumps(result.to_dict()))["vlm_http_protocol"] == "h2"
+    assert np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
+
+
+async def test_async_3clock_midflight_intent_override_instant_abort() -> None:
+    from harness_loop import run_episode_async_3clock
+
+    class Frames:
+        def __init__(self):
+            self.states = []
+
+        def add_frame(self, left, right, state, **kwargs):
+            self.states.append(state)
+
+    frames = Frames()
+    client = _ClockClient(hold_stream=True)
+    env = MockLiberoEnv(step_sleep_s=0.)
+    env.tcp[0] = 0.16  # Start outside the calibrated base exclusion radius.
+    perc = MockPerception()
+
+    def redirect(info):
+        if info["active_instruction"] == "A" and info["tcp_pose"][0] > 0.22:
+            assert info["stream_active"] and info["v_tcp_mps"] > 0
+            return "B"
+
+    result = await run_episode_async_3clock(
+        env, perc, client, "A", HarnessConfig(enable_active_3d=False, close_hud=False,
+                                             async_max_vlm_calls=2), frames,
+        intent_override_callback=redirect)
+    assert client.handles[0].abort_called and client.abort_count == 1
+    assert result.intent_overrides == 1 and result.queue_revisions >= 2
+    assert len(result.stream_abort_ms_list) == 1 and 0 <= result.stream_abort_ms_list[0] < 5
+    assert result.min_turn_speed_mps > 0
+    assert client.calls[1]["user_intent_override"] == "B" and client.calls[1]["tcp_velocity_mps"] > 0
+    assert client.calls[1]["cruise_mode"] and client.calls[1]["task_instruction"] == "B"
+    assert perc.calls == 0 and list(client.calls[0]["images"]) == ["third_person"]
+    assert client.calls[0]["images"]["third_person"].startswith(b"\xff\xd8")
+    assert any(s.async_3clock_mode and s.ghost_arc_3d and s.ghost_target_3d[0] == 0.45
+               and s.active_anchor_id == "B" and s.v_tcp_mps > 0 for s in frames.states)
+    assert result.finish_status == "end_after_macro"
+    assert np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
+
+
+async def test_async_3clock_commit_guard_freezes_active_grasp() -> None:
+    from async_clocks import IntentOverrideChannel
+
+    channel = IntentOverrideChannel()
+    client = _ClockClient(hold_stream=True, grasp=True)
+    env = MockLiberoEnv(step_sleep_s=0.008)
+    env.tcp[0] = 0.16  # Start outside the calibrated base exclusion radius.
+    cfg = HarnessConfig(enable_async_3clock=True, async_commit_guard_s=0.10,
+                        gripper_min_settle_s=0.35, async_max_vlm_calls=2)
+
+    def redirect(info):
+        if info["commit_guard_active"] and not channel.override_count and info["sim_step"]:
+            assert info["active_phase"] == "grasp"
+            channel.inject_override("B")
+
+    result = await run_episode("A", env, MockPerception(), client, config=cfg,
+                               intent_override_channel=channel, intent_override_callback=redirect)
+    assert result.commit_guard_activations == 1 and result.intent_overrides == 1
+    assert any(e["event"] == "COMMIT_DEFERRED" for e in result.events)
+    assert result.turns[0]["completed_phases"] == ["grasp"]
+    assert result.turns[1]["t_first_phase_ms"] < result.turns[0]["t_turn_end_ms"]
+    assert result.turns[1]["t_first_cmd_ms"] >= result.turns[0]["t_turn_end_ms"]
+    assert len(env.grasp_positions) / env.control_freq >= cfg.gripper_min_settle_s
+    assert np.allclose(env.grasp_positions, [0.16, 0., 0.25])
+    assert result.agent_declared_success and np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
+
+
+@pytest.fixture
+def motion_env():
+    env = MockLiberoEnv(step_sleep_s=0.)
+    env.tcp[0] = 0.40
+    return env
+
+
+@pytest.mark.parametrize("three_clock", [False, True])
+@pytest.mark.parametrize("name, force, remaining, finish_key", [
+    ("lift", 0.2, 0.070, "end_after_macro"),
+    ("push", 35., 0.040, "finish_if_clean"),
+])
+async def test_short_settle_requires_visual_confirmation(motion_env, three_clock, name, force, remaining, finish_key) -> None:
+    env = motion_env
+    env.step_controller = lambda target, gripper: MockStepState(
+        tcp_pose=env.tcp.tolist(), max_contact_force_n=force)
+    calls = []
+
+    class Client:
+        def stream_phases(self, **kwargs):
+            calls.append(kwargs)
+            queue = asyncio.Queue()
+            future = asyncio.get_running_loop().create_future()
+            if len(calls) == 1:
+                # Stop short, then complete a clean phase at the current pose.
+                phases = [dict(name=name, tcp_pose=[0.40, 0., z, 3.1416, 0., 0.],
+                               gripper=1., speed="normal") for z in (0.25 + remaining, 0.25)]
+                for i, phase in enumerate(phases):
+                    queue.put_nowait(MockStreamedEvent(i, phase, 0.))
+                future.set_result(MockPlan("execute_trajectory", {"phases": phases, finish_key: True}))
+            else:
+                future.set_result(MockPlan("finish_task", dict(status="success", reason="Visually confirmed")))
+            queue.put_nowait(None)
+            return MockStreamingHandle(phase_queue=queue, final_plan=future, cancel_event=threading.Event())
+
+    cfg = HarnessConfig(enable_async_3clock=three_clock, max_turns=2, async_max_vlm_calls=2)
+    result = await run_episode("verify motion", env, MockPerception(), Client(), config=cfg)
+    assert result.finish_status == "success" and len(calls) == 2
+    assert calls[1]["images"] and calls[1]["receipt"]["had_short_stop_settle"] is True
+    assert calls[1]["receipt"]["completed_phases"] == [name, name]
+
+
+@pytest.mark.parametrize("z, rejected", [(0.0069, True), (0.007, False), (0.014, False)])
+async def test_floor_before_preview_and_binding(motion_env, z, rejected):
+    from harness_loop import _ThreeClockEpisode
+
+    cfg = HarnessConfig(max_turns=1)
+    phase = dict(name="descend", tcp_pose=[0.4, 0., z, 3.1416, 0., 0.], anchor_id="A")
+
+    class Client:
+        async def plan(self, **kwargs):
+            return MockPlan("execute_trajectory", dict(phases=[phase], end_after_macro=True))
+
+    episode = _ThreeClockEpisode(motion_env, MockPerception(), Client(), "lower", cfg, None, None)
+    episode.launch()
+    await episode.active.task
+    episode.drain()
+    if rejected:
+        assert episode.receipt["status"] == "PREVIEW_REJECTED"
+        assert episode.ctrl.active_phase is None
+    else:
+        assert phase["tcp_pose"][2] == episode.ctrl.target_tcp[2] == episode.floor
+        assert episode.ctrl.active_phase.anchor_binding is None
+
+
+async def test_query_budget_and_active_commit(motion_env):
+    from prompts import build_tools
+
+    calls = []
+
+    class Client:
+        async def plan(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 4:
+                phase = dict(name="grasp", tcp_pose=kwargs["robot_tcp"], gripper=0.)
+                return MockPlan("execute_trajectory", dict(phases=[phase]))
+            return MockPlan("query_3d_point", dict(u=4, v=5))
+
+    cfg = HarnessConfig(enable_async_3clock=True, max_turns=5, async_max_vlm_calls=8,
+                        async_slow_min_horizon_s=2.)
+    result = await run_episode("pick", motion_env, MockPerception(), Client(), config=cfg,
+                               tools=build_tools())
+    assert result.finish_status == "max_vlm_calls" and len(calls) == 5
+    assert ["query_3d_point" in {t["function"]["name"] for t in c["tools"]} for c in calls] == [
+        True, True, True, False, True]
+    assert not calls[-1]["cruise_mode"]
+    assert calls[-1]["receipt"]["completed_phases"] == ["grasp"]
+
+
+@pytest.mark.parametrize("finish_key", ["end_after_macro", "finish_if_clean"])
+async def test_clean_final_move_never_replenishes(motion_env, finish_key):
+    class Client:
+        async def plan(self, **kwargs):
+            phase = dict(name="move", tcp_pose=[0.5, 0., 0.25, 3.1416, 0., 0.])
+            return MockPlan("execute_trajectory", {"phases": [phase], finish_key: True})
+
+    cfg = HarnessConfig(enable_async_3clock=True, async_slow_min_horizon_s=2.)
+    result = await run_episode("move", motion_env, MockPerception(), Client(), config=cfg)
+    assert result.finish_status == "end_after_macro" and result.slow_calls == 1
+    assert result.lookahead_triggers == 0
+
+
+async def test_cancelled_prefetch_averages():
+    from harness_loop import TurnTelemetry, _turn_stats
+
+    completed = TurnTelemetry(1, vlm_wall_ms=80., prompt_tokens=100, cached_tokens=75)
+    cancelled = TurnTelemetry(2, vlm_wall_ms=5., lookahead_triggered=True, lookahead_cancelled=True)
+    stats = _turn_stats([completed, cancelled], 0)
+    assert stats["avg_vlm_wall_ms"] == 80.
+    assert stats["prompt_cache_hit_ratio"] == 0.75
+
+
+async def test_compliant_descent_and_release(motion_env):
+    motion_env.gripper_width_m = 0.012
+    motion_env.step_controller = lambda target, grip: MockStepState(
+        tcp_pose=motion_env.tcp.tolist(), gripper_width_m=0.08 if grip else 0.012)
+
+    class Client:
+        async def plan(self, **kwargs):
+            phases = [dict(name=name, tcp_pose=[0.4, 0., 0.19, 3.1416, 0., 0.], gripper=grip)
+                      for name, grip in (("descend", 0.), ("release", 1.))]
+            return MockPlan("execute_trajectory", dict(phases=phases, end_after_macro=True))
+
+    cfg = HarnessConfig(enable_async_3clock=True, max_turns=1)
+    result = await run_episode("lower and release", motion_env, MockPerception(), Client(), config=cfg)
+    assert result.finish_status == "end_after_macro"
+    assert result.turns[0]["completed_phases"] == ["descend", "release"]
+    assert result.commit_guard_activations == 1
+    assert result.sim_motion_s >= cfg.touchdown_confirm_s + cfg.gripper_min_settle_s

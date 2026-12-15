@@ -1,30 +1,12 @@
-"""GPT-6.2 Astra VLM client for the Skydive-RUA v4 Streaming Embodied Harness.
-
-Key verified production features on Novita (`openai/gpt-6.2-astra`):
-1. **SSE First-Phase Streaming Liftoff (`stream_phases()`)**:
-   - `execute_trajectory` emits `"phases"` FIRST in JSON argument order.
-   - `_IncrementalPhasesParser` parses `response.function_call_arguments.delta` on the fly
-     and pushes each completed phase into an `asyncio.Queue` ~120–180ms after TTFT while
-     Phases 2..N continue streaming in flight — hiding 1.5–3.0s of decode inside robot motion!
-   - Supports instant cooperative abort (`handle.abort()`) if Parachute Watchdog fires mid-stream.
-2. **OpenAI Responses API + Automatic Prompt Cache**:
-   - Uses `https://api.novita.ai/openai/v1/responses` with `role="developer"` in `input[0]`
-     for 75–89% Prompt Cache hits and Dual-Tier `low` / `high` reasoning.
-3. **1-Char + Full-Name CSV & Legacy Dict Compatibility**:
-   - Transparently parses 1-char codes (`a,d,g,l,m,r,p,x` + `f,n,p` + `h`), full CSV phase
-     strings, and legacy phase dicts into exact canonical 6-DoF phase dictionaries.
-4. **Selective Zoomed Candidate Crops**:
-   - Purely geometric visual clutter trigger (skips redundant 2nd image on clean 1–2 identical-color
-     tabletop scenes to shave TTFT, while keeping zoomed crops on cluttered/multi-color scenes!).
-5. **Zero-Leak Credential Loading**:
-   - Loads credentials strictly into process memory (`NOVITA_API_KEY` / `ASTRA_API_KEY` or
-     optional encrypted `NOVITA_CREDENTIAL_DIR`) and redacts credentials from all error text.
-"""
+"""Persistent Responses client with incremental, cancellable trajectory decoding."""
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+import socket
 from dataclasses import dataclass
+from functools import partial
 import json
 import math
 import os
@@ -37,6 +19,16 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import requests
 from requests.adapters import HTTPAdapter
+
+try:
+    import h2
+    import httpx
+except ImportError:
+    httpx = None
+
+_TRANSPORT_ERRORS = (requests.RequestException, TimeoutError)
+if httpx is not None:
+    _TRANSPORT_ERRORS += (httpx.HTTPError,)
 
 from prompts import (
     DEFAULT_TOP_DOWN_RPY,
@@ -84,6 +76,76 @@ SPEED_CODE_MAP: Dict[str, str] = {
 _HOLD_TOKENS = frozenset({"h", "hold", "true", "1", "yes", "expect_holding"})
 
 
+@dataclass(frozen=True)
+class ModelProfile:
+    """Responses API capabilities and output budget policy."""
+
+    name: str
+    extra_efforts: Tuple[str, ...] = ()
+    thinking_tool_choice: str = "required"
+    thinking_effort_min_tokens: int = 850
+    high_effort_min_tokens: int = 2048
+    thinking_cap: Optional[int] = None
+    nonthinking_cap: int = 1024
+    default_normal_effort: Optional[str] = None
+    escalation_effort: Optional[str] = None
+    developer_prompt_suffix: str = ""
+
+    def normalize_effort(self, raw: str) -> str:
+        key = str(raw or "low").strip().lower()
+        return key if key in self.extra_efforts else _normalize_reasoning_effort(key)
+
+    def resolve_effort(
+        self,
+        raw: str,
+        *,
+        receipt: Optional[Mapping[str, Any]] = None,
+        step: int = 0,
+        cruise_mode: bool = False,
+    ) -> str:
+        effort = self.normalize_effort(raw)
+        if self.default_normal_effort is None:
+            return effort
+        if cruise_mode or effort == "none":
+            return "none"
+        if effort == "minimal":
+            return "minimal"
+        status = str((receipt or {}).get("status", ""))
+        if effort in ("medium", "high") or status in ESCALATION_RECEIPT_STATUSES:
+            return self.escalation_effort or "high"
+        return self.default_normal_effort
+
+    def tool_choice(self, effort: str) -> str:
+        return "required" if effort == "none" else self.thinking_tool_choice
+
+
+MODEL_PROFILES = {
+    "astra": ModelProfile("astra"),
+    "deepseek": ModelProfile(
+        "deepseek",
+        extra_efforts=("none", "minimal"),
+        thinking_tool_choice="auto",
+        thinking_effort_min_tokens=4096,
+        high_effort_min_tokens=4096,
+        thinking_cap=4096,
+        default_normal_effort="low",
+        escalation_effort="high",
+        developer_prompt_suffix=(
+            "\n\nThinking discipline: Keep internal thinking concise (<150 words, <=3 short lines: "
+            "1. verify target #ID + xyz/yaw; 2. verify destination #ID + xyz; 3. emit tool call)."
+        ),
+    ),
+}
+
+
+def get_model_profile(model: str) -> ModelProfile:
+    key = model.lower()
+    for marker, profile in MODEL_PROFILES.items():
+        if marker != "astra" and marker in key:
+            return profile
+    return MODEL_PROFILES["astra"]
+
+
 class AstraApiError(RuntimeError):
     """Sanitized API error (never contains credentials or auth headers)."""
 
@@ -111,6 +173,37 @@ class VLMPlan:
     ttft_monotonic: float = 0.0
     first_phase_monotonic: float = 0.0
     decode_done_monotonic: float = 0.0
+    cruise_mode: bool = False
+    attempts: int = 1
+    incomplete_details: Optional[Dict[str, Any]] = None
+
+    @property
+    def incomplete_reason(self) -> str:
+        return str((self.incomplete_details or {}).get("reason") or "")
+
+    @property
+    def wall_ms(self) -> float:
+        return self.latency_ms
+
+
+def _merge_attempt_telemetry(previous: VLMPlan, current: VLMPlan) -> VLMPlan:
+    """Keep the latest decision and account for all completed attempts."""
+    current.latency_ms = round(previous.latency_ms + current.latency_ms, 2)
+    current.attempts += previous.attempts
+    current.prompt_tokens += previous.prompt_tokens
+    current.cached_tokens += previous.cached_tokens
+    current.completion_tokens += previous.completion_tokens
+    current.reasoning_tokens += previous.reasoning_tokens
+    current.cache_write_tokens += previous.cache_write_tokens
+    current.req_start_monotonic = previous.req_start_monotonic
+    current.ttft_ms = previous.ttft_ms
+    current.ttft_monotonic = previous.ttft_monotonic
+    if previous.first_phase_ms:
+        current.first_phase_ms = previous.first_phase_ms
+        current.first_phase_monotonic = previous.first_phase_monotonic
+    elif current.first_phase_ms:
+        current.first_phase_ms = round(previous.latency_ms + current.first_phase_ms, 2)
+    return current
 
 
 @dataclass
@@ -123,63 +216,160 @@ class StreamedPhaseEvent:
     arrival_monotonic: float = 0.0
 
 
-class StreamingPlanHandle:
-    """Handle for an in-flight SSE streaming VLM call (`stream_phases()`).
-
-    Consumers read canonical 6-DoF phases immediately from `phase_queue` (until `None`
-    sentinel), can call `abort()` to cancel mid-stream on Watchdog abort, and await
-    `final_plan` for full token/cache/tool telemetry.
-
-    Producer-side monotonic timestamps (`time.perf_counter()` clock domain):
-    - `req_start_monotonic`: when the HTTP POST begins
-    - `ttft_monotonic`: when the first SSE token/item delta arrives
-    - `first_phase_monotonic`: when `phases[0]` finishes parsing
-    - `decode_done_monotonic`: exact moment the SSE stream finishes/aborts on the producer thread
-    """
-
-    def __init__(
-        self,
-        *,
-        phase_queue: asyncio.Queue,
-        final_plan: asyncio.Future,
-        cancel_event: threading.Event,
-    ) -> None:
-        self.phase_queue = phase_queue
-        self.final_plan = final_plan
-        self._cancel_event = cancel_event
-        self._active_resp_lock = threading.Lock()
-        self._active_resp: Optional[requests.Response] = None
-        self.tool_name: str = ""
-        self.first_phase_ms: float = 0.0
-        self.ttft_ms: float = 0.0
-        self.req_start_monotonic: float = 0.0
-        self.ttft_monotonic: float = 0.0
-        self.first_phase_monotonic: float = 0.0
-        self.decode_done_monotonic: float = 0.0
-
-    def _bind_response(self, resp: Optional[requests.Response]) -> None:
-        with self._active_resp_lock:
-            self._active_resp = resp
-        if resp is not None and self._cancel_event.is_set():
-            try:
-                resp.close()
-            except Exception:
-                pass
-
-    def abort(self) -> None:
-        """Immediately cancel the in-flight SSE stream (e.g., if Watchdog fires early)."""
-        self._cancel_event.set()
-        with self._active_resp_lock:
-            resp = self._active_resp
-        if resp is not None:
-            try:
-                resp.close()
-            except Exception:
-                pass
+class VLMPhase(dict):
+    """Canonical mapping with optional visual tracking metadata."""
 
     @property
-    def is_aborted(self) -> bool:
-        return self._cancel_event.is_set()
+    def anchor_id(self) -> Optional[str]:
+        return self.get("anchor_id")
+
+    @property
+    def target_object_id(self) -> Any:
+        return self.get("target_object_id")
+
+
+def _interrupt_response(resp: Any) -> None:
+    # urllib3's buffered close can wait on a concurrent read. Interrupt the
+    # exclusive HTTP/1 socket first. Never shut down a shared HTTP/2 socket.
+    sock = None
+    if isinstance(resp, requests.Response):
+        sock = getattr(getattr(resp.raw, "connection", None), "sock", None)
+    elif httpx is not None and isinstance(resp, httpx.Response) and resp.http_version == "HTTP/1.1":
+        network = resp.extensions.get("network_stream")
+        if network is not None:
+            sock = network.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        resp.close()
+    except Exception:
+        pass
+
+
+class StreamingPlanHandle:
+    """Thread-safe blocking consumers plus the original asyncio queue and future."""
+
+    def __init__(
+        self, *, phase_queue: Optional[asyncio.Queue] = None,
+        final_plan: Optional[asyncio.Future] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> None:
+        self.phase_queue = phase_queue
+        self.final_plan = final_plan if final_plan is not None else Future()
+        self._loop = final_plan.get_loop() if final_plan is not None else None
+        self.abort_event = self._cancel_event = cancel_event or threading.Event()
+        self._condition = threading.Condition()
+        self._pending = deque()
+        self._closer: Optional[Callable[[], None]] = None
+        self._done = False
+        self._result: Optional[VLMPlan] = None
+        self._abort_plan: Optional[Callable[[], VLMPlan]] = None
+        self.abort_reason = ""
+        self.abort_latency_ms = 0.0
+        self.cruise_mode = False
+        self.tool_name = ""
+        self.first_phase_ms = self.ttft_ms = 0.0
+        self.req_start_monotonic = self.ttft_monotonic = 0.0
+        self.first_phase_monotonic = self.decode_done_monotonic = 0.0
+
+    def _bind_response(self, resp: Any) -> None:
+        self.register_stream_closer(None if resp is None else lambda: _interrupt_response(resp))
+
+    def register_stream_closer(self, closer: Optional[Callable[[], None]]) -> None:
+        with self._condition:
+            if not self.aborted:
+                self._closer = closer
+                return
+        if closer:
+            try:
+                closer()
+            except Exception:
+                pass
+
+    def _publish(self, event: StreamedPhaseEvent) -> None:
+        with self._condition:
+            if self._done:
+                return
+            self._pending.append(event)
+            self._condition.notify_all()
+            if self._loop:
+                self._loop.call_soon_threadsafe(self._deliver, event)
+
+    def _deliver(self, event: StreamedPhaseEvent) -> None:
+        if not self.aborted:
+            self.phase_queue.put_nowait(event)
+
+    def pop_phase(self, timeout: Optional[float] = None) -> Optional[StreamedPhaseEvent]:
+        with self._condition:
+            self._condition.wait_for(lambda: self._pending or self._done, timeout)
+            return self._pending.popleft() if self._pending else None
+
+    def wait_until_done(self, timeout: Optional[float] = None) -> bool:
+        with self._condition:
+            return self._condition.wait_for(lambda: self._done, timeout)
+
+    def _resolve(self) -> None:
+        if self.phase_queue is not None:
+            if self.aborted:
+                while not self.phase_queue.empty():
+                    self.phase_queue.get_nowait()
+            self.phase_queue.put_nowait(None)
+        if not self.final_plan.done():
+            self.final_plan.set_result(self._result)
+
+    def _finish(self, plan: Optional[VLMPlan]) -> None:
+        with self._condition:
+            if self._done:
+                return
+            self._done = True
+            if plan is not None:
+                plan.cruise_mode = self.cruise_mode
+            self._abort_plan = None
+            self._result = plan
+            self._closer = None
+            self._condition.notify_all()
+        if self._loop is None:
+            self._resolve()
+        elif not self._loop.is_closed():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is self._loop:
+                self._resolve()
+            else:
+                self._loop.call_soon_threadsafe(self._resolve)
+
+    def abort(self, reason: str = "intent_override") -> float:
+        t0 = time.perf_counter()
+        with self._condition:
+            if self._done or self.aborted:
+                return self.abort_latency_ms
+            self.abort_reason = reason
+            self.abort_event.set()
+            self.decode_done_monotonic = t0
+            self._pending.clear()
+            closer, self._closer = self._closer, None
+            if closer:
+                try:
+                    closer()
+                except Exception:
+                    pass
+            self._finish(self._abort_plan() if self._abort_plan else None)
+            self.abort_latency_ms = (time.perf_counter() - t0) * 1000.0
+            return self.abort_latency_ms
+
+    @property
+    def aborted(self) -> bool:
+        return self.abort_event.is_set()
+
+    is_aborted = aborted
+
+
+StreamPlanHandle = StreamingPlanHandle
 
 
 def _normalize_reasoning_effort(raw_effort: str) -> str:
@@ -198,13 +388,14 @@ def select_reasoning_effort(
     consecutive_failures: int,
     receipt: Optional[Mapping[str, Any]],
 ) -> str:
-    """Dual-Tier routing policy matching harness.md §4 (`low` default, `high` on escalation)."""
-    _ = turn
+    """Bounded Dual-Tier routing (`low` on Turn 1-2 & nominal turns, `medium` cap on >=2 consecutive failures/escalations)."""
+    if turn <= 1 and consecutive_failures < 2:
+        return "low"
     if consecutive_failures >= 2:
-        return "high"
+        return "medium"
     status = str((receipt or {}).get("status", ""))
-    if status in ESCALATION_RECEIPT_STATUSES:
-        return "high"
+    if status in ESCALATION_RECEIPT_STATUSES and turn >= 2:
+        return "medium"
     return "low"
 
 
@@ -297,7 +488,7 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
     gripper commands rather than silently coercing malformed model output.
     """
     parts = [p.strip() for p in raw.split(",") if p.strip() != ""]
-    if len(parts) < 6:
+    if len(parts) < 5:
         return None, f"phase[{idx}] CSV too short ({len(parts)} fields): {raw!r}"
 
     name = _resolve_phase_name(parts[0])
@@ -318,6 +509,9 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
 
     tail = [t.lower() for t in parts[pos:]]
 
+    # Top-down yaw with an explicit zero pitch and implicit default roll.
+    if len(nums) == 6 and nums[4] == 0:
+        del nums[4]
     if len(nums) == 5:
         x, y, z, yaw, grip = nums
         pose = [x, y, z, DEFAULT_TOP_DOWN_RPY[0], DEFAULT_TOP_DOWN_RPY[1], yaw]
@@ -348,13 +542,13 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
             return None, f"phase[{idx}] unrecognized flag/speed token {tok!r}"
 
     return (
-        {
+        VLMPhase({
             "name": name,
             "tcp_pose": pose,
             "gripper": grip,
             "speed": speed,
             "expect_holding": expect_holding,
-        },
+        }),
         None,
     )
 
@@ -365,7 +559,7 @@ def _normalize_phase_item(ph: Any, idx: int) -> Tuple[Optional[Dict[str, Any]], 
         return _parse_compact_phase_string(ph, idx)
 
     if not isinstance(ph, dict):
-        return None, f"phase[{idx}] must be a compact CSV string or object"
+        return None, f"phase[{idx}] must be a compact CSV string or mapping"
 
     pose = ph.get("tcp_pose")
     if not isinstance(pose, list) or len(pose) not in (4, 6):
@@ -403,14 +597,23 @@ def _normalize_phase_item(ph: Any, idx: int) -> Tuple[Optional[Dict[str, Any]], 
     if speed is None:
         return None, f"phase[{idx}] unknown speed {raw_speed!r}"
 
+    metadata = {}
+    if "target_object_id" in ph:
+        metadata["target_object_id"] = ph["target_object_id"]
+    for key in ("anchor_id", "target_id", "target_object_id"):
+        value = ph.get(key)
+        if type(value) in (str, int) and str(value).strip():
+            metadata["anchor_id"] = str(value).strip()
+            break
     return (
-        {
+        VLMPhase({
+            **metadata,
             "name": name,
             "tcp_pose": pose_f,
             "gripper": grip_f,
             "speed": speed,
             "expect_holding": bool(ph.get("expect_holding", False)),
-        },
+        }),
         None,
     )
 
@@ -430,7 +633,7 @@ def _validate_and_normalize_tool_call(
         return tool_name, {"error": f"Unexpected arguments type: {type(raw_args).__name__}"}, False, "bad_type"
 
     if not isinstance(args, dict):
-        return tool_name, {"error": "Tool arguments must be a JSON object"}, False, "not_object"
+        return tool_name, {"error": "Tool arguments must be a JSON mapping"}, False, "not_object"
 
     if tool_name == "execute_trajectory":
         phases = args.get("phases")
@@ -481,7 +684,7 @@ def _validate_and_normalize_tool_call(
 class _IncrementalPhasesParser:
     """Streaming JSON parser bound strictly to the top-level `"phases": [...]` array.
 
-    - Supports compact CSV strings (`"a,0.5,-0.1,0.2,0,1,f"`) and legacy JSON objects.
+    - Supports compact CSV strings (`"a,0.5,-0.1,0.2,0,1,f"`) and legacy JSON mappings.
     - Ignores `"phases"` substrings inside string values or nested objects.
     - Faults immediately on the FIRST invalid phase (never skips or renumbers later phases).
     """
@@ -507,7 +710,7 @@ class _IncrementalPhasesParser:
             self.first_error = reason
 
     def _seek_top_level_phases_array(self) -> bool:
-        """Scan root JSON object strictly at depth 1 for top-level `"phases": [`."""
+        """Scan root JSON mapping strictly at depth 1 for top-level `"phases": [`."""
         n = len(self._buf)
         i = 0
         while i < n and self._buf[i] in " \t\r\n":
@@ -678,7 +881,7 @@ class _IncrementalPhasesParser:
                 try:
                     val = json.loads(raw_obj)
                 except json.JSONDecodeError as exc:
-                    self._set_fault(f"invalid phase object JSON: {exc}")
+                    self._set_fault(f"invalid phase mapping JSON: {exc}")
                     break
                 if self.emitted_count >= self.max_phases:
                     self._set_fault(f"phases exceeds max_phases={self.max_phases}")
@@ -699,7 +902,7 @@ class _IncrementalPhasesParser:
 
 
 class AstraVLMClient:
-    """Async GPT-6.2 Astra VLM client with SSE First-Phase Streaming Liftoff & Prompt Cache."""
+    """Responses client with incremental phase streaming and prompt caching."""
 
     def __init__(
         self,
@@ -722,10 +925,14 @@ class AstraVLMClient:
         include_prev_key_image: str = "never",
         low_effort_min_tokens: int = 850,
         high_effort_min_tokens: int = 2048,
+        jpeg_quality: int = 75,
+        image_max_dim: Optional[int] = None,
+        image_size: Optional[tuple[int, int]] = None,
     ) -> None:
         self._api_key = (api_key or "").strip() or load_novita_api_key(config_dir=config_dir)
         self.base_url = (base_url or os.getenv("ASTRA_RESPONSES_URL") or DEFAULT_RESPONSES_URL).strip()
         self.model = (model or os.getenv("ASTRA_MODEL") or DEFAULT_MODEL).strip()
+        self.model_profile = get_model_profile(self.model)
         self.proxies = _resolve_proxy(proxy)
         self.stream = bool(stream)
         self.timeout_s = float(timeout_s)
@@ -741,14 +948,46 @@ class AstraVLMClient:
         self.low_effort_min_tokens = int(low_effort_min_tokens)
         self.high_effort_min_tokens = int(high_effort_min_tokens)
 
-        self._session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
-        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="astra-vlm")
+        self.jpeg_quality = int(jpeg_quality)
+        self.image_max_dim = image_max_dim
+        self.image_size = image_size
+        self._streams_lock = threading.Lock()
+        self._streams: set[StreamPlanHandle] = set()
+        self._closed = False
+        if httpx is not None:
+            self.http_protocol = "h2"
+            options = {"proxy": self.proxies["https"]} if self.proxies else {}
+            self._session = httpx.Client(
+                http2=True, limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                timeout=self.timeout_s, trust_env=False, **options,
+            )
+        else:
+            self.http_protocol = "http/1.1"
+            self._session = requests.Session()
+            self._session.trust_env = False
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            self._session.mount("https://", adapter)
+            self._session.mount("http://", adapter)
+        self._executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="astra-vlm")
+
+    def __enter__(self) -> AstraVLMClient:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
+    def abort_active_streams(self, reason: str = "intent_override") -> list[float]:
+        with self._streams_lock:
+            handles = list(self._streams)
+            self._streams.clear()
+        return [h.abort(reason) for h in handles if not h.aborted and not h.wait_until_done(0)]
 
     def close(self) -> None:
-        """Close persistent HTTP pool and thread executor."""
+        with self._streams_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self.abort_active_streams("client_closed")
         try:
             self._session.close()
         finally:
@@ -799,20 +1038,27 @@ class AstraVLMClient:
             return True
 
         non_fixtures = [o for o in scene_3d if not o.get("is_fixture", False)]
-        # Send zoomed crops on any multi-object scene (>=2 objects) or whenever any label
-        # is a coarse/generic discovery class; skip only on single-object scenes to shave TTFT.
-        if len(non_fixtures) >= 2:
-            return True
-        generic_labels = {
-            "object", "container", "box", "bottle", "can", "carton", "jar", "package",
-            "block", "cylinder", "tool",
-        }
-        for o in non_fixtures:
-            if str(o.get("label", "")).strip().lower() in generic_labels:
-                return True
-        return False
+        # Single unqualified labels provide less evidence for identification.
+        return len(non_fixtures) >= 2 or any(
+            len(str(o.get("label", "")).replace("_", " ").split()) < 2 for o in non_fixtures
+        )
 
-    def _effective_max_tokens(self, effort: str, requested_max_tokens: int) -> int:
+    def _effective_max_tokens(
+        self, effort: str, requested_max_tokens: int, *,
+        cruise_mode: bool = False, max_tokens_override: Optional[int] = None,
+    ) -> int:
+        profile = self.model_profile
+        if profile.thinking_cap is not None:
+            req = max(1, int(requested_max_tokens if max_tokens_override is None else max_tokens_override))
+            if effort == "none":
+                return min(req, profile.nonthinking_cap)
+            floor = profile.high_effort_min_tokens if effort == "high" else profile.thinking_effort_min_tokens
+            return min(max(req, floor), profile.thinking_cap)
+
+        if max_tokens_override is not None:
+            return max(1, int(max_tokens_override))
+        if cruise_mode:
+            return min(640, max(1, int(requested_max_tokens)))
         req = max(64, int(requested_max_tokens))
         if effort == "high":
             return max(req, self.high_effort_min_tokens)
@@ -839,7 +1085,7 @@ class AstraVLMClient:
         on_req_start: Optional[Callable[[float], None]] = None,
         on_decode_done: Optional[Callable[[float], None]] = None,
         cancel_event: Optional[threading.Event] = None,
-        bind_resp: Optional[Callable[[Optional[requests.Response]], None]] = None,
+        bind_resp: Optional[Callable[[Any], None]] = None,
     ) -> Tuple[Dict[str, Any], float, float, float, bool, Dict[str, float]]:
         """Execute one Responses API call with optional incremental phase streaming & abort."""
         headers = {
@@ -877,30 +1123,37 @@ class AstraVLMClient:
             emitted_any = False
 
             try:
-                resp = self._session.post(
-                    self.base_url,
-                    json=payload,
-                    headers=headers,
-                    proxies=self.proxies,
-                    timeout=self.timeout_s,
-                    stream=use_stream,
-                )
+                if self.http_protocol == "h2":
+                    request = self._session.build_request("POST", self.base_url, json=payload, headers=headers)
+                    resp = self._session.send(request, stream=use_stream)
+                else:
+                    resp = self._session.post(
+                        self.base_url, json=payload, headers=headers, proxies=self.proxies,
+                        timeout=self.timeout_s, stream=use_stream,
+                    )
                 if bind_resp is not None:
                     bind_resp(resp)
 
                 if resp.status_code != 200:
                     code = resp.status_code
-                    snippet = self._redact(resp.text[:300])
-                    resp.close()
-                    if bind_resp is not None:
-                        bind_resp(None)
+                    try:
+                        if self.http_protocol == "h2":
+                            resp.read()
+                        snippet = self._redact(resp.text[:300])
+                    finally:
+                        if bind_resp is not None:
+                            bind_resp(None)
+                        resp.close()
                     if code in (429, 502, 503, 504) and attempt + 1 < self.max_retries:
-                        time.sleep(min(4.0, 0.8 * (2**attempt)))
+                        (cancel_event.wait if cancel_event else time.sleep)(min(4.0, 0.8 * (2**attempt)))
                         continue
                     raise AstraApiError(f"Novita Responses HTTP {code}: {snippet}")
 
                 if not use_stream:
-                    data = resp.json()
+                    try:
+                        data = resp.json()
+                    finally:
+                        resp.close()
                     done_ts = time.perf_counter()
                     wall_ms = (done_ts - t0) * 1000.0
                     if on_decode_done is not None:
@@ -920,7 +1173,13 @@ class AstraVLMClient:
                 pending_phase_deltas: List[str] = []
                 aborted = False
                 try:
-                    for raw_line in resp.iter_lines(decode_unicode=True):
+                    lines = iter(resp.iter_lines() if self.http_protocol == "h2" else resp.iter_lines(chunk_size=1))
+                    while cancel_event is None or not cancel_event.is_set():
+                        raw_line = next(lines, None)
+                        if raw_line is None:
+                            break
+                        if isinstance(raw_line, bytes):
+                            raw_line = raw_line.decode("utf-8", errors="replace")
                         if cancel_event is not None and cancel_event.is_set():
                             aborted = True
                             break
@@ -937,6 +1196,7 @@ class AstraVLMClient:
                         if ttft_ms is None and etype in (
                             "response.function_call_arguments.delta",
                             "response.output_text.delta",
+                            "response.reasoning_content.delta",
                             "response.output_item.added",
                         ):
                             ttft_ts = time.perf_counter()
@@ -993,6 +1253,8 @@ class AstraVLMClient:
                                                 on_phase(idx_emitted, ph, now_ms, now_ts)
                         elif etype in ("response.completed", "response.incomplete"):
                             completed_response = ev.get("response") or {}
+                            if etype == "response.incomplete":
+                                completed_response["status"] = "incomplete"
                         elif etype == "error":
                             err_msg = self._redact(str(ev.get("message") or ev))
                             raise AstraApiError(f"Novita stream error: {err_msg}")
@@ -1045,7 +1307,13 @@ class AstraVLMClient:
                     )
 
                 if completed_response is None:
-                    raise AstraApiError("Novita stream ended prematurely without response.completed event")
+                    raise AstraApiError("Novita stream ended prematurely without a terminal response event")
+                if (self.model_profile.name == "deepseek" and stream_fn_name and stream_arg_chunks
+                        and completed_response.get("status") != "incomplete"
+                        and not completed_response.get("output")):
+                    completed_response["output"] = [{
+                        "type": "function_call", "name": stream_fn_name, "arguments": "".join(stream_arg_chunks),
+                    }]
                 return (
                     completed_response,
                     wall_ms,
@@ -1057,7 +1325,7 @@ class AstraVLMClient:
 
             except AstraApiError:
                 raise
-            except (requests.RequestException, TimeoutError) as exc:
+            except _TRANSPORT_ERRORS as exc:
                 if cancel_event is not None and cancel_event.is_set():
                     done_ts = time.perf_counter()
                     wall_ms = (done_ts - t0) * 1000.0
@@ -1079,7 +1347,7 @@ class AstraVLMClient:
                 last_err = exc
                 # Do not retry if we already streamed live phases to the robot arm!
                 if (not emitted_any) and attempt + 1 < self.max_retries:
-                    time.sleep(min(4.0, 0.8 * (2**attempt)))
+                    (cancel_event.wait if cancel_event else time.sleep)(min(4.0, 0.8 * (2**attempt)))
                     continue
                 raise AstraApiError(
                     f"Novita transport error: {type(exc).__name__}: {self._redact(str(exc))}"
@@ -1160,6 +1428,7 @@ class AstraVLMClient:
                 reasoning_tokens=reasoning_tokens,
                 cache_write_tokens=cache_write_tokens,
                 finish_status=finish_status,
+                incomplete_details=data.get("incomplete_details"),
                 first_phase_ms=round(first_phase_ms, 2),
                 aborted=False,
                 req_start_monotonic=req_start_mono,
@@ -1196,6 +1465,7 @@ class AstraVLMClient:
                         reasoning_tokens=reasoning_tokens,
                         cache_write_tokens=cache_write_tokens,
                         finish_status=finish_status,
+                        incomplete_details=data.get("incomplete_details"),
                         first_phase_ms=round(first_phase_ms, 2),
                         aborted=False,
                         req_start_monotonic=req_start_mono,
@@ -1221,6 +1491,7 @@ class AstraVLMClient:
             reasoning_tokens=reasoning_tokens,
             cache_write_tokens=cache_write_tokens,
             finish_status=finish_status,
+            incomplete_details=data.get("incomplete_details"),
             first_phase_ms=round(first_phase_ms, 2),
             aborted=False,
             req_start_monotonic=req_start_mono,
@@ -1242,14 +1513,21 @@ class AstraVLMClient:
         effort: str,
         max_tokens: int,
         stream: bool,
+        cruise_mode: bool = False,
+        max_tokens_override: Optional[int] = None,
     ) -> Dict[str, Any]:
-        eff_max_tokens = self._effective_max_tokens(effort, max_tokens)
+        eff_max_tokens = self._effective_max_tokens(
+            effort, max_tokens, cruise_mode=cruise_mode, max_tokens_override=max_tokens_override,
+        )
         user_content = build_user_content(
             obs_json,
             images,
             prev_key_image=prev_key_image,
             api_format="responses",
             image_detail=self.image_detail,
+            jpeg_quality=self.jpeg_quality,
+            image_size=self.image_size,
+            image_max_dim=self.image_max_dim,
             third_person_max_side=self.third_person_max_side,
             wrist_max_side=self.wrist_max_side,
             crops_max_side=self.crops_max_side,
@@ -1262,15 +1540,69 @@ class AstraVLMClient:
             "reasoning": {"effort": effort},
             "max_output_tokens": eff_max_tokens,
             "tools": tools,
-            "tool_choice": "required",
+            "tool_choice": self.model_profile.tool_choice(effort),
             "parallel_tool_calls": False,
             "prompt_cache_key": self.prompt_cache_key,
             "stream": stream,
             "input": [
-                {"role": "developer", "content": system_prompt},
+                {
+                    "role": "developer",
+                    "content": (
+                        f"{system_prompt}{self.model_profile.developer_prompt_suffix}"
+                        if self.model_profile.developer_prompt_suffix
+                        and not system_prompt.endswith(self.model_profile.developer_prompt_suffix)
+                        else system_prompt
+                    ),
+                },
                 {"role": "user", "content": user_content},
             ],
         }
+
+    def _recover_deepseek(
+        self, plan: VLMPlan, payload: Dict[str, Any], *, max_phases: int,
+        **callbacks: Any,
+    ) -> VLMPlan:
+        """Fall back directly to effort='none' + tool_choice='required' if a thinking turn fails or truncates."""
+        profile = self.model_profile
+        if profile.thinking_cap is None:
+            return plan
+        cancel_event = callbacks.get("cancel_event")
+        while not plan.parse_ok and not plan.aborted:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            budget = int(payload["max_output_tokens"])
+            cur_effort = str((payload.get("reasoning") or {}).get("effort") or "none")
+            if payload["tool_choice"] == "auto" or cur_effort != "none":
+                payload = {
+                    **payload,
+                    "reasoning": {"effort": "none"},
+                    "tool_choice": "required",
+                    "max_output_tokens": max(450, min(profile.nonthinking_cap, budget)),
+                }
+            else:
+                break
+
+            effort = payload["reasoning"]["effort"]
+            start = time.perf_counter()
+            try:
+                data, wall, ttft, first, aborted, ts = self._post_sync(
+                    payload, max_phases=max_phases, **callbacks,
+                )
+            except Exception as exc:
+                done = time.perf_counter()
+                failed = VLMPlan(
+                    tool="", args={"error": self._redact(str(exc))}, effort=effort,
+                    latency_ms=(done - start) * 1000, ttft_ms=0, prompt_tokens=0,
+                    cached_tokens=0, completion_tokens=0, raw_model=self.model,
+                    parse_ok=False, finish_status="error", decode_done_monotonic=done,
+                )
+                return _merge_attempt_telemetry(plan, failed)
+            retry = self._extract_plan(
+                data, effort, wall, ttft, max_phases=max_phases,
+                first_phase_ms=first, aborted=aborted, ts_info=ts,
+            )
+            plan = _merge_attempt_telemetry(plan, retry)
+        return plan
 
     def _call_sync(
         self,
@@ -1284,8 +1616,14 @@ class AstraVLMClient:
         include_crops: bool,
         reasoning_effort: str,
         max_tokens: int,
+        cruise_mode: bool = False,
+        max_tokens_override: Optional[int] = None,
+        receipt: Optional[Mapping[str, Any]] = None,
+        step: int = 0,
     ) -> VLMPlan:
-        effort = _normalize_reasoning_effort(reasoning_effort)
+        effort = self.model_profile.resolve_effort(
+            reasoning_effort, receipt=receipt, step=step, cruise_mode=cruise_mode,
+        )
         cap = self._extract_max_phases(tools)
         payload = self._build_payload(
             system_prompt=system_prompt,
@@ -1298,6 +1636,8 @@ class AstraVLMClient:
             effort=effort,
             max_tokens=max_tokens,
             stream=self.stream,
+            cruise_mode=cruise_mode,
+            max_tokens_override=max_tokens_override,
         )
         try:
             data, wall_ms, ttft_ms, first_phase_ms, aborted, ts_info = self._post_sync(payload, max_phases=cap)
@@ -1329,8 +1669,11 @@ class AstraVLMClient:
             ts_info=ts_info,
         )
 
-        incomplete_reason = str((data.get("incomplete_details") or {}).get("reason") or "")
-        if not plan.parse_ok and (data.get("status") == "incomplete" or incomplete_reason == "max_output_tokens"):
+        if self.model_profile.name == "deepseek":
+            return self._recover_deepseek(plan, payload, max_phases=cap)
+
+        truncated = plan.finish_status == "incomplete" or plan.incomplete_reason == "max_output_tokens"
+        if truncated and not plan.parse_ok and not cruise_mode and max_tokens_override is None:
             payload_retry = dict(payload)
             payload_retry["max_output_tokens"] = min(4096, int(payload["max_output_tokens"]) * 2)
             try:
@@ -1365,8 +1708,48 @@ class AstraVLMClient:
         reasoning_effort: str = "low",
         max_tokens: int = 650,
         prev_key_image: Any = None,
+        cruise_mode: bool = False,
+        max_tokens_override: Optional[int] = None,
+        user_intent_override: Optional[str] = None,
+        in_flight_cruise: bool = False,
+        tcp_velocity_mps: Optional[float] = None,
+        queue_horizon_s: Optional[float] = None,
     ) -> VLMPlan:
-        """Async cached call to GPT-6.2 Astra returning a validated canonical VLMPlan."""
+        call = partial(
+            self.plan, system_prompt, tools, belief, receipt, scene_3d, robot_tcp,
+            gripper_width_m, step, task_instruction, images, reasoning_effort,
+            max_tokens, prev_key_image, cruise_mode=cruise_mode,
+            max_tokens_override=max_tokens_override, user_intent_override=user_intent_override,
+            in_flight_cruise=in_flight_cruise, tcp_velocity_mps=tcp_velocity_mps,
+            queue_horizon_s=queue_horizon_s,
+        )
+        return await asyncio.get_running_loop().run_in_executor(self._executor, call)
+
+    def plan(
+        self,
+        system_prompt: Optional[str] = None,
+        tools: Optional[Sequence[Mapping[str, Any]]] = None,
+        belief: str = "",
+        receipt: Optional[Mapping[str, Any]] = None,
+        scene_3d: Optional[Sequence[Mapping[str, Any]]] = None,
+        robot_tcp: Optional[Sequence[float]] = None,
+        gripper_width_m: float = 0.0,
+        step: int = 0,
+        task_instruction: str = "",
+        images: Optional[Mapping[str, Any]] = None,
+        reasoning_effort: str = "low",
+        max_tokens: int = 650,
+        prev_key_image: Any = None,
+        cruise_mode: bool = False,
+        max_tokens_override: Optional[int] = None,
+        user_intent_override: Optional[str] = None,
+        in_flight_cruise: bool = False,
+        tcp_velocity_mps: Optional[float] = None,
+        queue_horizon_s: Optional[float] = None,
+    ) -> VLMPlan:
+        """Return a complete plan on the calling thread."""
+        if self._closed:
+            raise RuntimeError("Client closed")
         sys_str = system_prompt if system_prompt is not None else STATIC_SYSTEM_PROMPT
         norm_tools = to_responses_tools(tools if tools is not None else STATIC_TOOLS)
         tcp_list = list(robot_tcp) if robot_tcp is not None else [0.0, 0.0, 0.0, 3.1416, 0.0, 0.0]
@@ -1378,25 +1761,22 @@ class AstraVLMClient:
             last_execution_receipt=receipt,
             scene_objects_3d=scene_3d,
             task_belief=belief,
+            user_intent_override=user_intent_override,
+            in_flight_cruise=in_flight_cruise or cruise_mode,
+            tcp_velocity_mps=tcp_velocity_mps,
+            queue_horizon_s=queue_horizon_s,
         )
         attach_prev = prev_key_image if self._should_attach_prev_image(receipt, prev_key_image) else None
         include_wrist = self._should_include_wrist(step, receipt, tcp_list)
         include_crops = self._should_include_crops(step, receipt, gripper_width_m, scene_3d)
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._executor,
-            lambda: self._call_sync(
-                system_prompt=sys_str,
-                tools=norm_tools,
-                obs_json=obs_json,
-                images=images or {},
-                prev_key_image=attach_prev,
-                include_wrist=include_wrist,
-                include_crops=include_crops,
-                reasoning_effort=reasoning_effort,
-                max_tokens=max_tokens,
-            ),
+        plan = self._call_sync(
+            system_prompt=sys_str, tools=norm_tools, obs_json=obs_json, images=images or {},
+            prev_key_image=attach_prev, include_wrist=include_wrist, include_crops=include_crops,
+            reasoning_effort=reasoning_effort, max_tokens=max_tokens,
+            cruise_mode=cruise_mode, max_tokens_override=max_tokens_override, receipt=receipt, step=step,
         )
+        plan.cruise_mode = cruise_mode
+        return plan
 
     def stream_phases(
         self,
@@ -1414,8 +1794,15 @@ class AstraVLMClient:
         reasoning_effort: str = "low",
         max_tokens: int = 850,
         prev_key_image: Any = None,
+        cruise_mode: bool = False,
+        max_tokens_override: Optional[int] = None,
+        user_intent_override: Optional[str] = None,
+        in_flight_cruise: bool = False,
+        tcp_velocity_mps: Optional[float] = None,
+        queue_horizon_s: Optional[float] = None,
     ) -> StreamingPlanHandle:
-        """Launch SSE First-Phase Streaming Liftoff immediately on background thread pool.
+        """Decode SSE on the thread pool. Blocking callers use pop_phase(),
+        wait_until_done() and final_plan.result(). In an asyncio loop:
 
         Returns a `StreamingPlanHandle` immediately (non-blocking):
         - `await handle.phase_queue.get()` yields `StreamedPhaseEvent` as each phase closes
@@ -1423,15 +1810,16 @@ class AstraVLMClient:
         - `handle.abort()` cancels the HTTP stream immediately if Parachute Watchdog fires.
         - `await handle.final_plan` returns the complete `VLMPlan` (with usage/cache/belief).
         """
-        loop = asyncio.get_running_loop()
-        phase_queue: asyncio.Queue = asyncio.Queue()
-        final_plan_fut: asyncio.Future = loop.create_future()
-        cancel_event = threading.Event()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
         handle = StreamingPlanHandle(
-            phase_queue=phase_queue,
-            final_plan=final_plan_fut,
-            cancel_event=cancel_event,
+            phase_queue=asyncio.Queue() if loop else None,
+            final_plan=loop.create_future() if loop else None,
         )
+        handle.cruise_mode = cruise_mode
+        cancel_event = handle.abort_event
 
         sys_str = system_prompt if system_prompt is not None else STATIC_SYSTEM_PROMPT
         norm_tools = to_responses_tools(tools if tools is not None else STATIC_TOOLS)
@@ -1444,11 +1832,17 @@ class AstraVLMClient:
             last_execution_receipt=receipt,
             scene_objects_3d=scene_3d,
             task_belief=belief,
+            user_intent_override=user_intent_override,
+            in_flight_cruise=in_flight_cruise or cruise_mode,
+            tcp_velocity_mps=tcp_velocity_mps,
+            queue_horizon_s=queue_horizon_s,
         )
         attach_prev = prev_key_image if self._should_attach_prev_image(receipt, prev_key_image) else None
         include_wrist = self._should_include_wrist(step, receipt, tcp_list)
         include_crops = self._should_include_crops(step, receipt, gripper_width_m, scene_3d)
-        effort = _normalize_reasoning_effort(reasoning_effort)
+        effort = self.model_profile.resolve_effort(
+            reasoning_effort, receipt=receipt, step=step, cruise_mode=cruise_mode,
+        )
         cap = self._extract_max_phases(norm_tools)
         payload = self._build_payload(
             system_prompt=sys_str,
@@ -1461,9 +1855,37 @@ class AstraVLMClient:
             effort=effort,
             max_tokens=max_tokens,
             stream=True,
+            cruise_mode=cruise_mode,
+            max_tokens_override=max_tokens_override,
         )
 
+        def _aborted_plan() -> VLMPlan:
+            done = handle.decode_done_monotonic
+            start = handle.req_start_monotonic or done
+            return self._extract_plan(
+                {}, effort, (done - start) * 1000, handle.ttft_ms,
+                first_phase_ms=handle.first_phase_ms, aborted=True,
+                ts_info={"req_start": start, "ttft": handle.ttft_monotonic,
+                         "first_phase": handle.first_phase_monotonic, "decode_done": done},
+            )
+
+        handle._abort_plan = _aborted_plan
+
+        published: List[Dict[str, Any]] = []
+        prefix_changed = False
+
         def _on_phase(idx: int, ph: Dict[str, Any], arrival_ms: float, arrival_mono: float) -> None:
+            nonlocal prefix_changed
+            if self.model_profile.name == "deepseek":
+                # A truncated attempt may already have delivered motion to the consumer.
+                if idx < len(published):
+                    prefix_changed |= published[idx] != ph
+                    return
+                if prefix_changed:
+                    return
+                published.append(ph)
+                if handle.req_start_monotonic:
+                    arrival_ms = (arrival_mono - handle.req_start_monotonic) * 1000
             if handle.first_phase_ms == 0.0:
                 handle.first_phase_ms = arrival_ms
                 handle.first_phase_monotonic = arrival_mono
@@ -1473,26 +1895,29 @@ class AstraVLMClient:
                 arrival_ms=round(arrival_ms, 2),
                 arrival_monotonic=arrival_mono,
             )
-            loop.call_soon_threadsafe(phase_queue.put_nowait, ev)
+            handle._publish(ev)
 
         def _on_tool_name(name: str) -> None:
             handle.tool_name = name
 
         def _on_ttft(ms: float, mono: float) -> None:
+            if self.model_profile.name == "deepseek" and handle.ttft_monotonic:
+                return
             handle.ttft_ms = round(ms, 2)
             handle.ttft_monotonic = mono
 
         def _on_req_start(mono: float) -> None:
+            if self.model_profile.name == "deepseek" and handle.req_start_monotonic:
+                return
             handle.req_start_monotonic = mono
 
         def _on_decode_done(mono: float) -> None:
-            handle.decode_done_monotonic = mono
+            if not handle.aborted:
+                handle.decode_done_monotonic = mono
 
         def _worker() -> None:
             try:
-                data, wall_ms, ttft_ms, first_phase_ms, aborted, ts_info = self._post_sync(
-                    payload,
-                    max_phases=cap,
+                callbacks = dict(
                     on_phase=_on_phase,
                     on_tool_name=_on_tool_name,
                     on_ttft=_on_ttft,
@@ -1500,6 +1925,9 @@ class AstraVLMClient:
                     on_decode_done=_on_decode_done,
                     cancel_event=cancel_event,
                     bind_resp=handle._bind_response,
+                )
+                data, wall_ms, ttft_ms, first_phase_ms, aborted, ts_info = self._post_sync(
+                    payload, max_phases=cap, **callbacks,
                 )
                 plan = self._extract_plan(
                     data,
@@ -1511,7 +1939,15 @@ class AstraVLMClient:
                     aborted=aborted,
                     ts_info=ts_info,
                 )
+                if self.model_profile.name == "deepseek":
+                    plan = self._recover_deepseek(plan, payload, max_phases=cap, **callbacks)
+                    if plan.attempts > 1 and published and plan.parse_ok and not plan.aborted:
+                        if prefix_changed or plan.args.get("phases", [])[:len(published)] != published:
+                            plan.parse_ok = False
+                            plan.args = {"error": "Recovery disagrees with streamed phases"}
             except Exception as exc:
+                if handle.aborted:
+                    return
                 done_ts = time.perf_counter()
                 if handle.decode_done_monotonic == 0.0:
                     handle.decode_done_monotonic = done_ts
@@ -1534,12 +1970,20 @@ class AstraVLMClient:
                     decode_done_monotonic=handle.decode_done_monotonic,
                 )
 
-            def _finish() -> None:
-                phase_queue.put_nowait(None)
-                if not final_plan_fut.done():
-                    final_plan_fut.set_result(plan)
+            handle._finish(plan)
 
-            loop.call_soon_threadsafe(_finish)
+        def _run() -> None:
+            try:
+                _worker()
+            finally:
+                with self._streams_lock:
+                    self._streams.discard(handle)
 
-        self._executor.submit(_worker)
+        with self._streams_lock:
+            if self._closed:
+                raise RuntimeError("Client closed")
+            self._streams.add(handle)
+            self._executor.submit(_run)
         return handle
+
+    plan_stream = stream_phases

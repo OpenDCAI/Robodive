@@ -64,9 +64,11 @@ def build_ablation_config(
     max_turns: int = 25,
     max_tokens: int = 1000,
     enable_midflight_hotswap: bool = False,
+    loop_mode: str = "streaming_v4",
     verbose: bool = False,
 ) -> HarnessConfig:
     """Return a HarnessConfig for a named benchmark/ablation preset."""
+    use_async_3clock = (loop_mode == "async_3clock") or (name in ("C0_skydive_v5_async_3clock", "v5_async_3clock"))
     if name in ("A0_single_move_legacy", "A0_baseline_single_move"):
         return _make_harness_config(
             max_turns=max_turns,
@@ -78,6 +80,7 @@ def build_ablation_config(
             enable_streaming_liftoff=False,
             enable_otg_servo=False,
             enable_midflight_hotswap=False,
+            enable_async_3clock=False,
             max_phases_per_turn=1,
             max_tokens=min(max_tokens, 320),
             force_effort="low",
@@ -94,6 +97,7 @@ def build_ablation_config(
             enable_streaming_liftoff=False,
             enable_otg_servo=False,
             enable_midflight_hotswap=False,
+            enable_async_3clock=False,
             max_phases_per_turn=1,
             max_tokens=min(max_tokens, 320),
             force_effort="low",
@@ -110,6 +114,7 @@ def build_ablation_config(
             enable_streaming_liftoff=False,
             enable_otg_servo=False,
             enable_midflight_hotswap=False,
+            enable_async_3clock=False,
             max_phases_per_turn=4,
             max_tokens=min(max_tokens, 480),
             force_effort="low",
@@ -126,12 +131,13 @@ def build_ablation_config(
             enable_streaming_liftoff=False,
             enable_otg_servo=True,
             enable_midflight_hotswap=False,
+            enable_async_3clock=False,
             max_phases_per_turn=16,
             max_tokens=max_tokens,
             force_effort=None,
             verbose=verbose,
         )
-    if name in ("A2_skydive_rua_full", "A2_full_skydive", "B1_skydive_v4_streaming"):
+    if name in ("A2_skydive_rua_full", "A2_full_skydive", "B1_skydive_v4_streaming", "C0_skydive_v5_async_3clock", "v5_async_3clock"):
         return _make_harness_config(
             max_turns=max_turns,
             enable_preview=True,
@@ -142,6 +148,7 @@ def build_ablation_config(
             enable_streaming_liftoff=True,
             enable_otg_servo=True,
             enable_midflight_hotswap=enable_midflight_hotswap,
+            enable_async_3clock=use_async_3clock,
             max_phases_per_turn=16,
             max_tokens=max_tokens,
             force_effort=None,
@@ -150,7 +157,7 @@ def build_ablation_config(
     raise ValueError(
         f"Unknown ablation preset '{name}'. Valid: "
         "A0_single_move_legacy, A1_multimove_4phase, B0_turn_batch, "
-        "A2_skydive_rua_full, B1_skydive_v4_streaming, "
+        "A2_skydive_rua_full, B1_skydive_v4_streaming, C0_skydive_v5_async_3clock, "
         "A0_baseline_single_move, A1_multimove_3d, A2_full_skydive, A0_no_3d"
     )
 
@@ -166,6 +173,7 @@ DEFAULT_ABLATION_ORDER = [
     "A2_skydive_rua_full",
     "A2_full_skydive",
     "B1_skydive_v4_streaming",
+    "C0_skydive_v5_async_3clock",
 ]
 
 DEFAULT_3WAY_ABLATION = [
@@ -588,6 +596,16 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     stream_abort_count = sum(int(r.get("stream_abort_count") or 0) for r in records)
     midflight_hotswaps = sum(int(r.get("total_midflight_hotswaps") or 0) for r in records)
     ep_stream_hidden_ms = [float(r.get("total_streaming_decode_hidden_ms") or 0.0) for r in records]
+    # v5.0 3-Clock Async telemetry
+    fast_hz_vals = [float(r.get("fast_hz_avg") or 0.0) for r in records if float(r.get("fast_hz_avg") or 0.0) > 0]
+    med_hz_vals = [float(r.get("medium_hz_avg") or 0.0) for r in records if float(r.get("medium_hz_avg") or 0.0) > 0]
+    inter_turn_pause_vals = [float(r.get("inter_turn_pause_ms_total") or 0.0) for r in records]
+    min_turn_speed_vals = [float(r.get("min_turn_speed_mps") or 0.0) for r in records if float(r.get("min_turn_speed_mps") or 0.0) > 0]
+    async_3clock_eps = sum(1 for r in records if r.get("async_3clock_mode"))
+    queue_revs_total = sum(int(r.get("queue_revisions") or 0) for r in records)
+    roi_updates_total = sum(int(r.get("roi_anchor_updates") or 0) for r in records)
+    commit_guards_total = sum(int(r.get("commit_guard_activations") or 0) for r in records)
+    http_protos = sorted({str(r.get("vlm_http_protocol", "")) for r in records if r.get("vlm_http_protocol")})
     ep_exec_s = [
         sum(float(t.get("exec_wall_ms") or 0.0) for t in (r.get("turns") or [])) / 1000.0
         for r in records
@@ -743,6 +761,17 @@ def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             "midflight_hotswaps": midflight_hotswaps,
             "decode_hidden_per_ep_ms": round(_mean(ep_stream_hidden_ms), 1),
         },
+        "async_3clock": {
+            "episodes_async_3clock": async_3clock_eps,
+            "fast_hz_mean": round(_mean(fast_hz_vals), 2),
+            "medium_hz_mean": round(_mean(med_hz_vals), 2),
+            "queue_revisions_total": queue_revs_total,
+            "roi_anchor_updates_total": roi_updates_total,
+            "commit_guard_activations_total": commit_guards_total,
+            "inter_turn_pause_ms_mean": round(_mean(inter_turn_pause_vals), 1),
+            "min_turn_speed_mps_mean": round(_mean(min_turn_speed_vals), 4),
+            "http_protocols": http_protos,
+        },
         "prompt_cache": {
             "total_prompt_tokens": total_prompt,
             "total_cached_tokens": total_cached,
@@ -860,12 +889,14 @@ def build_summary_and_report(
 
     md: List[str] = []
     mode_tag = "PURE VISUAL RGB-D + SAM3 (0% SIM ORACLE)" if perc_modes == ["visual_rgbd"] else ", ".join(perc_modes)
-    md.append(f"# Skydive-RUA v4 (Streaming) — LIBERO Benchmark & Ablation Report ({mode_tag})")
+    loop_tag = str((run_meta or {}).get("loop_mode", "streaming_v4"))
+    ver_tag = "v5.0 (3-Clock Async)" if loop_tag == "async_3clock" else "v4 (Streaming)"
+    md.append(f"# Skydive-RUA {ver_tag} — LIBERO Benchmark & Ablation Report ({mode_tag})")
     md.append("")
     md.append(f"- **Generated (UTC)**: `{summary['generated_utc']}`")
     if run_meta:
         md.append(
-            f"- **Perception**: `{mode_tag}` | **Mode**: `{run_meta.get('mode', '')}` | "
+            f"- **Perception**: `{mode_tag}` | **Loop Mode**: `{loop_tag}` | **Mode**: `{run_meta.get('mode', '')}` | "
             f"**Model**: `{run_meta.get('model', 'openai/gpt-6.2-astra')}` | "
             f"**GPUs**: `{run_meta.get('gpus', [0])}`"
         )
@@ -907,6 +938,22 @@ def build_summary_and_report(
             f"{sw['preview_rejections']} |"
         )
     md.append("")
+    has_async3 = any((conditions_summary[c].get("async_3clock") or {}).get("episodes_async_3clock", 0) > 0 for c in ordered_conds)
+    if has_async3:
+        md.append("### 1b. Skydive-RUA v5.0 3-Clock Async Telemetry")
+        md.append("")
+        md.append("| Condition | Async Eps | Fast Hz | Med ROI Hz | Queue Revs | ROI Updates | Commit Guards | Inter-Turn Pause (ms) | Min Turn Speed (m/s) | HTTP Protocol |")
+        md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for c in ordered_conds:
+            a3 = conditions_summary[c].get("async_3clock") or {}
+            md.append(
+                f"| `{c}` | {a3.get('episodes_async_3clock', 0)} | {a3.get('fast_hz_mean', 0.0):.1f} | "
+                f"{a3.get('medium_hz_mean', 0.0):.1f} | {a3.get('queue_revisions_total', 0)} | "
+                f"{a3.get('roi_anchor_updates_total', 0)} | {a3.get('commit_guard_activations_total', 0)} | "
+                f"{a3.get('inter_turn_pause_ms_mean', 0.0):.0f} | {a3.get('min_turn_speed_mps_mean', 0.0):.3f} | "
+                f"{','.join(a3.get('http_protocols') or []) or 'n/a'} |"
+            )
+        md.append("")
 
     md.append("## 2. Per-Suite LIBERO Breakdown (Completion Rate & Completion Time)")
     md.append("")
@@ -1113,6 +1160,7 @@ def run_parallel_coordinator(
 
     run_meta = {
         "mode": args.mode,
+        "loop_mode": args.loop_mode,
         "perception_mode": args.perception_mode,
         "allow_sim_oracle": args.perception_mode == "oracle_sim",
         "conditions": conditions,
@@ -1167,6 +1215,7 @@ def run_parallel_coordinator(
             "-u",
             str(Path(__file__).resolve()),
             "--mode", args.mode,
+            "--loop-mode", args.loop_mode,
             "--perception-mode", args.perception_mode,
             "--vision-server-url", vision_url,
             "--output-dir", str(out_dir),
@@ -1302,6 +1351,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
 
     run_meta = {
         "mode": args.mode,
+        "loop_mode": args.loop_mode,
         "perception_mode": args.perception_mode,
         "allow_sim_oracle": allow_sim_oracle,
         "conditions": conditions,
@@ -1340,6 +1390,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     max_turns=args.max_turns,
                     max_tokens=args.max_tokens,
                     enable_midflight_hotswap=args.enable_midflight_hotswap,
+                    loop_mode=args.loop_mode,
                     verbose=args.verbose,
                 )
             cfg = cfg_cache[cond]
@@ -1545,8 +1596,14 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Skydive-RUA v4 (Streaming · Real2Real) LIBERO Benchmark & Ablation Runner")
+    p = argparse.ArgumentParser(description="Skydive-RUA v5.0 (3-Clock Async & v4 Streaming · Real2Real) LIBERO Benchmark & Ablation Runner")
     p.add_argument("--mode", choices=["smoke", "benchmark", "ablation", "single"], default="smoke")
+    p.add_argument(
+        "--loop-mode",
+        choices=["streaming_v4", "async_3clock"],
+        default="streaming_v4",
+        help="Execution loop topology: 'streaming_v4' (proven v4 SSE streaming) or 'async_3clock' (v5.0 3-clock non-turn-bounded async)",
+    )
     p.add_argument(
         "--perception-mode",
         choices=["visual_rgbd", "oracle_sim"],

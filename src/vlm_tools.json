@@ -1,0 +1,122 @@
+[
+  {
+    "name": "execute_trajectory",
+    "description": "Execute 1 to {cap} sequential TCP waypoints in robot_base frame (m, rad). Emit `phases` FIRST for streaming liftoff. Use an anchored mapping or compact CSV: 'c,x,y,z,yaw,g,s[,h]' (top-down roll=3.1416,pitch=0) OR 'c,x,y,z,r,p,y,g,s[,h]' (6-DoF). c: a=approach,d=descend,g=grasp,l=lift,m=move,r=release,p=push,x=align; g: 0(close)|1(open); s: f=fast,n=normal,p=precise; optional ',h' if expect_holding.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "phases": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "tcp_pose": {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    }
+                  },
+                  "gripper": {
+                    "type": "number"
+                  },
+                  "speed": {
+                    "type": "string"
+                  },
+                  "expect_holding": {
+                    "type": "boolean"
+                  },
+                  "anchor_id": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "tcp_pose",
+                  "gripper"
+                ]
+              }
+            ]
+          },
+          "description": "Emit phases first. Use CSV or a mapping with a visible anchor_id."
+        },
+        "subgoal_summary": {
+          "type": "string",
+          "description": "Ultra-short label for current motion, <= 4 words."
+        },
+        "updated_belief": {
+          "type": "string",
+          "description": "Ultra-terse task state, <= 6 words."
+        },
+        "end_after_macro": {
+          "type": "boolean",
+          "description": "True only after visual confirmation of all requested conditions."
+        }
+      },
+      "required": [
+        "phases",
+        "subgoal_summary",
+        "updated_belief"
+      ]
+    }
+  },
+  {
+    "name": "query_3d_point",
+    "description": "Fallback tool when an unlabeled point/part/compartment needs exact 3D base coordinates from pixel (u, v) on camera_id (native camera image pixel coordinates).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "camera_id": {
+          "type": "string",
+          "enum": [
+            "third_person",
+            "wrist"
+          ]
+        },
+        "u": {
+          "type": "integer"
+        },
+        "v": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "camera_id",
+        "u",
+        "v"
+      ]
+    }
+  },
+  {
+    "name": "finish_task",
+    "description": "Call only when visual evidence confirms all task conditions are satisfied.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "success",
+            "unrecoverable"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status",
+        "reason"
+      ]
+    }
+  }
+]

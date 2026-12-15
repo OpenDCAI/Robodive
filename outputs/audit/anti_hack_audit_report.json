@@ -1,0 +1,157 @@
+{
+  "verdict": "PASS",
+  "blocking_issue_count": 0,
+  "summary": "Static inspection of all nine supplied Python runtime modules and vlm_tools.json identifies no demonstrated simulator-state oracle access under the intended oracle-disabled configuration and no LIBERO-specific manipulation rule hacks. The v5 implementation contains genuine incremental SSE streaming, persistent OTG control, RGB-D tracking and multi-provider profiles. Streaming fidelity remains partial, with significant safety, scheduling, contact-commit, anchor-freshness and terminal-verification defects. The inspected working tree differs from HEAD b3e3a49 and requires untracked runtime files. No simulator or physical-robot experiments were performed. The model identifier is the requested report designation and was not independently authenticated.",
+  "model": "gpt-6.3-astra",
+  "reasoning_effort": "high",
+  "sim_oracle_issues": [],
+  "overfitting_rule_hacks": [],
+  "real_robot_transferability": {
+    "score_1_to_10": 5,
+    "skydive_streaming_status": "partial",
+    "strengths": [
+      "Explicit oracle gating protects scene entity enumeration, mesh geometry and diagnostic bounding-box reconstruction.",
+      "Calibrated RGB-D unprojection, multiview point-cloud fusion and robot self-masking support sensor-derived manipulation.",
+      "Robot-indexed encoder inputs, finite-difference acceleration and scratch-state inverse dynamics avoid demonstrated live whole-scene inertia reads.",
+      "The supplied policy paths contain no simulator success-predicate calls.",
+      "Geometry-based grasp synthesis and mechanism hypotheses contain no demonstrated benchmark asset dictionary or fixed furniture actuation recipe.",
+      "Persistent jerk-limited OTG maintains internal motion state across target updates.",
+      "Incremental SSE parsing publishes validated individual phase representations before complete response decoding.",
+      "Astra and DeepSeek ModelProfile implementations separate provider behavior from manipulation policy.",
+      "The asynchronous harness implements horizon-triggered replanning, user-intent overrides and contact-aware queue replacement.",
+      "The vision backend implements full-frame and ROI segmentation with persistent model residency and text embedding caching."
+    ],
+    "gaps": [
+      {
+        "severity": "critical",
+        "file": "src/visual_perception.py",
+        "line_or_symbol": "1037-1109, VisualRGBDPerception._synthesize_grasp_from_pointcloud",
+        "issue": "Candidates failing finger-entry, hand-housing or aperture collision checks remain eligible for fallback and can ultimately be labeled grasp_feasible=true.",
+        "recommendation": "Make collision rejection mandatory. Return NO_COLLISION_FREE_GRASP when every candidate fails and request another view or a separately validated manipulation strategy."
+      },
+      {
+        "severity": "critical",
+        "file": "src/fast_controller.py",
+        "line_or_symbol": "642-647, 1036-1069; src/libero_env.py:1046-1047,1079-1081; src/harness_loop.py:3162-3165,3300-3310,3362-3374; src/streaming_otg.py:1320-1355,1622-1669",
+        "issue": "Missing force estimation can become zero, invalid force samples can be attenuated by filtering, force freshness is optional, and watchdog recovery automatically resets safety state before replanning.",
+        "recommendation": "Require valid timestamped force telemetry, independent raw-overload and sensor-invalid protection, calibrated hardware limits and explicit verified fault recovery."
+      },
+      {
+        "severity": "high",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "3380-3395, _ThreeClockEpisode.step; src/async_clocks.py:320-349,381-397",
+        "issue": "The dedicated RGB-D acquisition stride limits fresh observations to approximately 2.5-3.1 Hz at nominal 20-50 Hz control frequencies, below the advertised 5-20 Hz medium-clock contract.",
+        "recommendation": "Use an independent timestamped camera producer at the required observation rate and measure successful fresh-frame tracking updates separately from scheduler invocations."
+      },
+      {
+        "severity": "high",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "3001,3076-3080,3345-3413,3447-3495; src/vlm_client.py:1782-1813; src/libero_env.py:563-574,739-771,1053-1070",
+        "issue": "The Fast Clock shares a cooperative event loop with synchronous rendering, control stepping, admission checks, serialization and HUD work. Perception and force estimation can also contend for the same IK lock.",
+        "recommendation": "Isolate the periodic motion controller from perception, network and rendering work. Measure cycle-time distributions, jitter and deadline misses using a monotonic clock."
+      },
+      {
+        "severity": "high",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "1236-1271,1310-1317,1537-1548,1570-1576,2964-2985,3280-3298",
+        "issue": "Touchdown, mechanical-stop and low-force stall heuristics can advance execution while the TCP remains 65-80 mm from its requested position, without sufficient independent evidence of successful contact or mechanism travel.",
+        "recommendation": "Separate convergence from obstruction, load transfer and verified mechanical end-stop arrival. Require directional force and fresh visual evidence before advancing dependent contact actions."
+      },
+      {
+        "severity": "high",
+        "file": "src/streaming_otg.py",
+        "line_or_symbol": "420-426,474-504,534-599,792-845,897-980; src/harness_loop.py:3255-3274,3362-3365",
+        "issue": "Contact-commit protection expires according to wall time and can lapse before measured jaw settlement. Some command mutation APIs do not enforce the guard.",
+        "recommendation": "Implement a completion-driven contact state machine with timeout-to-fault behavior and enforce the same commit invariant across every command mutation API."
+      },
+      {
+        "severity": "high",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "2907,2946-2963,3362-3365; src/vlm_client.py:498-518,567-583; src/vlm_tools.json:12-47",
+        "issue": "Gripper transitions on phases other than grasp or release bypass commit protection. Omitted expect_holding values normalize to false and can suppress empty-grasp detection.",
+        "recommendation": "Derive contact transitions from physical and commanded gripper state, require explicit contact semantics and reject inconsistent phase/gripper combinations."
+      },
+      {
+        "severity": "high",
+        "file": "src/async_clocks.py",
+        "line_or_symbol": "320-365, MediumClockROIServo.step_once_sync; src/visual_perception.py:1571-1599; src/streaming_otg.py:792-895; src/harness_loop.py:2894-2917",
+        "issue": "Delayed ROI results are applied by anchor ID without mandatory plan-generation, phase-identity or frame-age validation. Detection IDs can be reassigned after a new perception pass.",
+        "recommendation": "Use persistent target identities, plan generation numbers, source-frame timestamps and compare-and-swap validation before publishing tracking results."
+      },
+      {
+        "severity": "high",
+        "file": "src/streaming_otg.py",
+        "line_or_symbol": "820-895, SharedControlState.update_anchor; src/async_clocks.py:351-365; src/harness_loop.py:3140-3165; src/visual_perception.py:1979-1999",
+        "issue": "ROI target changes directly modify active and queued poses after initial motion admission. The tracker checks horizontal displacement without equivalent full three-dimensional motion validation.",
+        "recommendation": "Apply local three-dimensional innovation bounds, reachability checks and swept-volume validation to every proposed target revision."
+      },
+      {
+        "severity": "high",
+        "file": "src/streaming_otg.py",
+        "line_or_symbol": "1205-1230,1437-1456,1466-1476,1574-1620",
+        "issue": "The emitted command undergoes nonlinear safety projection after jerk-limited integration, allowing divergence between internal derivatives and actual commands. Sequential projections can also invalidate previously enforced geometric constraints.",
+        "recommendation": "Generate trajectories inside the joint feasible constraint set and validate final emitted command derivatives and geometric constraints across boundary and reversal cases."
+      },
+      {
+        "severity": "medium",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "3240-3248; src/visual_perception.py:229-276; src/vlm_tools.json:73-97; src/prompts.py:160",
+        "issue": "The asynchronous point-query handler calls a missing perception.query_3d_point method, ignores camera_id and reports QUERY_3D_OK even when the tool is unavailable.",
+        "recommendation": "Share the validated unproject_pixel handler across both runtime modes and return QUERY_OK with point_3d only after successful source-frame unprojection."
+      },
+      {
+        "severity": "medium",
+        "file": "src/prompts.py",
+        "line_or_symbol": "245-275,361-367,419-425; src/vlm_tools.json:73-97; src/visual_perception.py:253-271",
+        "issue": "The VLM receives resized images while the point-query schema requires native camera pixel coordinates. The necessary coordinate mapping is not communicated.",
+        "recommendation": "Record native and transmitted image dimensions and supply an explicit pixel transformation tied to each source frame."
+      },
+      {
+        "severity": "medium",
+        "file": "src/visual_perception.py",
+        "line_or_symbol": "1914-1964,1973-1999, VisualRGBDPerception.track_anchor_roi; src/async_clocks.py:351-365",
+        "issue": "The depth fallback aggregates nearby foreground points without explicit instance separation and assigns a fixed confidence of 0.85, allowing distractors to shift the estimated anchor.",
+        "recommendation": "Use connected-component segmentation, target registration, association uncertainty and confidence-based rejection before applying depth-only anchor updates."
+      },
+      {
+        "severity": "medium",
+        "file": "src/vlm_client.py",
+        "line_or_symbol": "198-216,313-330,924-938,1093-1102; src/async_clocks.py:448-465; src/harness_loop.py:3082-3098,3415-3433",
+        "issue": "HTTP/2 is reported according to client configuration. Synchronous response closure and event-loop polling prevent establishing an end-to-end sub-millisecond cancellation bound from the supplied source.",
+        "recommendation": "Record negotiated transport protocols, invalidate stale generations locally before asynchronous transport cleanup and measure cancellation latency percentiles under realistic concurrent load."
+      },
+      {
+        "severity": "medium",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "2733-2743,3234-3253,3457-3469; src/prompts.py:172; src/vlm_tools.json:60-63; src/vlm_client.py:616-628",
+        "issue": "A pre-action end_after_macro flag can authorize success after clean execution without a fresh terminal observation. The undocumented finish_if_clean alias also lacks equivalent Boolean validation.",
+        "recommendation": "Require fresh post-action sensor evidence for successful termination and reject undocumented or improperly typed termination fields."
+      },
+      {
+        "severity": "medium",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "237-241,1900-1903,2872-2875,3412-3413,3516-3544; src/async_clocks.py:337-349; src/vlm_client.py:924-938; src/vision_server.py:828-846",
+        "issue": "Asynchronous provenance defaults to visual perception without propagating actual oracle configuration. Reported clock rates, streaming liftoff, HTTP protocol and vision model metadata can differ from effective execution.",
+        "recommendation": "Record actual perception and oracle configuration, negotiated protocols, model revisions, successful tracking events and independently measured actuator command intervals."
+      },
+      {
+        "severity": "low",
+        "file": "src/harness_loop.py",
+        "line_or_symbol": "184-186,1813-1831,3055-3068,3385; src/async_clocks.py:153-173,387-393; src/libero_env.py:10-13,81-83",
+        "issue": "Secondary inconsistencies include an undefined telemetry property, omitted asynchronous configuration forwarding, HUD stride mismatch, mutable frame contents, suppressed tracker exceptions and stale workspace documentation.",
+        "recommendation": "Introduce typed contracts, shared runtime configuration validation, explicit tracker error reporting, immutable observation ownership and cross-mode regression tests."
+      }
+    ],
+    "module_assessments": {
+      "src/visual_perception.py": "6/10. General sensor-derived RGB-D geometry with strong grasp and mechanism reasoning. Obstructed-grasp fallback, unstable identities and ambiguous depth association limit physical reliability.",
+      "src/prompts.py": "8/10. General manipulation instructions without demonstrated LIBERO task recipes. Coordinate mapping and terminal evidence contracts require improvement.",
+      "src/harness_loop.py": "4/10. Genuine concurrent phase streaming and horizon-based planning. Scheduling isolation, contact semantics, query integration and safety recovery remain incomplete.",
+      "src/libero_env.py": "6/10. Explicit diagnostic oracle gating and robot-indexed state reconstruction. Physical deployment requires an independent hardware adapter and stronger sensor-validity enforcement.",
+      "src/fast_controller.py": "5/10. Robot-indexed OSC and encoder-derived dynamics are conceptually transferable. Simulator-specific stepping, filtered overload detection and automatic fallback behavior require validation.",
+      "src/vlm_client.py": "7/10. Real incremental SSE decoding, reusable HTTP connections and provider profiles. Negotiated-protocol reporting and cancellation guarantees remain incomplete.",
+      "src/streaming_otg.py": "6/10. Standalone jerk-limited integration and atomic command snapshots. Post-integration projections and expiring commit guards weaken emitted-command guarantees.",
+      "src/async_clocks.py": "5/10. Useful asynchronous coordination primitives and visual tracking. Frame freshness, generation consistency and effective clock-rate guarantees remain insufficient.",
+      "src/vision_server.py": "7/10. General open-vocabulary segmentation with implemented ROI acceleration. Shared worker scheduling, fixed model reporting and CUDA-hook correctness require independent validation."
+    }
+  }
+}

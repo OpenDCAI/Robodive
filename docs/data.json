@@ -1,0 +1,523 @@
+{
+  "allow_sim_oracle": false,
+  "best": {
+    "per_suite": [
+      {
+        "suite": "libero_spatial",
+        "n_episodes": 10,
+        "env_success_count": 10,
+        "env_success_rate": 1.0,
+        "avg_turns": 1.1,
+        "avg_wall_s": 7.39,
+        "avg_success_wall_s": 7.39,
+        "avg_visible_pause_ms": 5170.1,
+        "avg_vlm_wall_ms": 5874.5
+      },
+      {
+        "suite": "libero_object",
+        "n_episodes": 10,
+        "env_success_count": 9,
+        "env_success_rate": 0.9,
+        "avg_turns": 1.2,
+        "avg_wall_s": 8.15,
+        "avg_success_wall_s": 8.19,
+        "avg_visible_pause_ms": 5169.8,
+        "avg_vlm_wall_ms": 5850.9
+      },
+      {
+        "suite": "libero_goal",
+        "n_episodes": 10,
+        "env_success_count": 7,
+        "env_success_rate": 0.7,
+        "avg_turns": 3.5,
+        "avg_wall_s": 23.65,
+        "avg_success_wall_s": 18.53,
+        "avg_visible_pause_ms": 6677.1,
+        "avg_vlm_wall_ms": 7051.2
+      },
+      {
+        "suite": "libero_10",
+        "n_episodes": 10,
+        "env_success_count": 7,
+        "env_success_rate": 0.7,
+        "avg_turns": 4.2,
+        "avg_wall_s": 30.45,
+        "avg_success_wall_s": 17.69,
+        "avg_visible_pause_ms": 5656.8,
+        "avg_vlm_wall_ms": 5797.8
+      }
+    ],
+    "avg_wall_s": 17.41,
+    "avg_success_wall_s": 12.16,
+    "env_success_count": 33
+  },
+  "fast": {
+    "per_suite": [
+      {
+        "suite": "libero_spatial",
+        "n_episodes": 10,
+        "env_success_count": 10,
+        "env_success_rate": 1.0,
+        "avg_turns": 1.1,
+        "avg_wall_s": 7.79,
+        "avg_success_wall_s": 7.79,
+        "avg_visible_pause_ms": 5530.2,
+        "avg_vlm_wall_ms": 6115.8
+      },
+      {
+        "suite": "libero_object",
+        "n_episodes": 10,
+        "env_success_count": 9,
+        "env_success_rate": 0.9,
+        "avg_turns": 1.2,
+        "avg_wall_s": 6.66,
+        "avg_success_wall_s": 6.69,
+        "avg_visible_pause_ms": 4179.8,
+        "avg_vlm_wall_ms": 4836.1
+      },
+      {
+        "suite": "libero_goal",
+        "n_episodes": 10,
+        "env_success_count": 7,
+        "env_success_rate": 0.7,
+        "avg_turns": 2.9,
+        "avg_wall_s": 15.22,
+        "avg_success_wall_s": 9.78,
+        "avg_visible_pause_ms": 4125.2,
+        "avg_vlm_wall_ms": 4518.5
+      },
+      {
+        "suite": "libero_10",
+        "n_episodes": 10,
+        "env_success_count": 4,
+        "env_success_rate": 0.4,
+        "avg_turns": 3.8,
+        "avg_wall_s": 20.93,
+        "avg_success_wall_s": 12.43,
+        "avg_visible_pause_ms": 4506.5,
+        "avg_vlm_wall_ms": 4701.4
+      }
+    ],
+    "avg_wall_s": 12.65,
+    "avg_success_wall_s": 8.54,
+    "env_success_count": 30
+  },
+  "tasks": [
+    {
+      "suite": "libero_10",
+      "task_id": 0,
+      "task_instruction": "put both the alphabet soup and the tomato sauce in the basket",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 12.88
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 1,
+      "task_instruction": "put both the cream cheese box and the butter in the basket",
+      "env_success": true,
+      "total_turns": 6,
+      "total_wall_s": 44.0
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 2,
+      "task_instruction": "turn on the stove and put the moka pot on it",
+      "env_success": true,
+      "total_turns": 3,
+      "total_wall_s": 18.26
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 3,
+      "task_instruction": "put the black bowl in the bottom drawer of the cabinet and close it",
+      "env_success": false,
+      "total_turns": 10,
+      "total_wall_s": 63.74
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 4,
+      "task_instruction": "put the white mug on the left plate and put the yellow and white mug on the right plate",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 8.9
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 5,
+      "task_instruction": "pick up the book and place it in the back compartment of the caddy",
+      "env_success": false,
+      "total_turns": 3,
+      "total_wall_s": 16.02
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 6,
+      "task_instruction": "put the white mug on the plate and put the chocolate pudding to the right of the plate",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 13.71
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 7,
+      "task_instruction": "put both the alphabet soup and the cream cheese box in the basket",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 11.89
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 8,
+      "task_instruction": "put both moka pots on the stove",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 14.2
+    },
+    {
+      "suite": "libero_10",
+      "task_id": 9,
+      "task_instruction": "put the yellow and white mug in the microwave and close it",
+      "env_success": false,
+      "total_turns": 10,
+      "total_wall_s": 100.9
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 0,
+      "task_instruction": "open the middle drawer of the cabinet",
+      "env_success": false,
+      "total_turns": 3,
+      "total_wall_s": 14.3
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 1,
+      "task_instruction": "put the bowl on the stove",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.61
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 2,
+      "task_instruction": "put the wine bottle on top of the cabinet",
+      "env_success": true,
+      "total_turns": 5,
+      "total_wall_s": 37.0
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 3,
+      "task_instruction": "open the top drawer and put the bowl inside",
+      "env_success": true,
+      "total_turns": 7,
+      "total_wall_s": 47.55
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 4,
+      "task_instruction": "put the bowl on top of the cabinet",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 4.67
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 5,
+      "task_instruction": "push the plate to the front of the stove",
+      "env_success": false,
+      "total_turns": 5,
+      "total_wall_s": 32.15
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 6,
+      "task_instruction": "put the cream cheese in the bowl",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 8.02
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 7,
+      "task_instruction": "turn on the stove",
+      "env_success": false,
+      "total_turns": 10,
+      "total_wall_s": 60.35
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 8,
+      "task_instruction": "put the bowl on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 22.38
+    },
+    {
+      "suite": "libero_goal",
+      "task_id": 9,
+      "task_instruction": "put the wine bottle on the rack",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 4.49
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 0,
+      "task_instruction": "pick up the alphabet soup and place it in the basket",
+      "env_success": false,
+      "total_turns": 1,
+      "total_wall_s": 7.78
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 1,
+      "task_instruction": "pick up the cream cheese and place it in the basket",
+      "env_success": true,
+      "total_turns": 3,
+      "total_wall_s": 22.76
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 2,
+      "task_instruction": "pick up the salad dressing and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.53
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 3,
+      "task_instruction": "pick up the bbq sauce and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 4.8
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 4,
+      "task_instruction": "pick up the ketchup and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 10.96
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 5,
+      "task_instruction": "pick up the tomato sauce and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 8.52
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 6,
+      "task_instruction": "pick up the butter and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.23
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 7,
+      "task_instruction": "pick up the milk and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.47
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 8,
+      "task_instruction": "pick up the chocolate pudding and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.05
+    },
+    {
+      "suite": "libero_object",
+      "task_id": 9,
+      "task_instruction": "pick up the orange juice and place it in the basket",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.36
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 0,
+      "task_instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 7.28
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 1,
+      "task_instruction": "pick up the black bowl next to the ramekin and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 6.86
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 2,
+      "task_instruction": "pick up the black bowl from table center and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 6.42
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 3,
+      "task_instruction": "pick up the black bowl on the cookie box and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 6.94
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 4,
+      "task_instruction": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
+      "env_success": true,
+      "total_turns": 2,
+      "total_wall_s": 12.0
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 5,
+      "task_instruction": "pick up the black bowl on the ramekin and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 7.14
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 6,
+      "task_instruction": "pick up the black bowl next to the cookie box and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 6.76
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 7,
+      "task_instruction": "pick up the black bowl on the stove and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 7.18
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 8,
+      "task_instruction": "pick up the black bowl next to the plate and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 7.35
+    },
+    {
+      "suite": "libero_spatial",
+      "task_id": 9,
+      "task_instruction": "pick up the black bowl on the wooden cabinet and place it on the plate",
+      "env_success": true,
+      "total_turns": 1,
+      "total_wall_s": 5.96
+    }
+  ],
+  "ablation": [
+    {
+      "env_success_count": 4,
+      "avg_wall_s": 55.03,
+      "prompt_cache": {
+        "total_prompt_tokens": 592547,
+        "total_cached_tokens": 387816,
+        "hit_ratio": 0.6545
+      }
+    },
+    {
+      "env_success_count": 9,
+      "avg_wall_s": 7.2,
+      "prompt_cache": {
+        "total_prompt_tokens": 53515,
+        "total_cached_tokens": 48590,
+        "hit_ratio": 0.908
+      }
+    },
+    {
+      "env_success_count": 10,
+      "avg_wall_s": 5.97,
+      "prompt_cache": {
+        "total_prompt_tokens": 53515,
+        "total_cached_tokens": 48696,
+        "hit_ratio": 0.91
+      }
+    },
+    {
+      "env_success_count": 10,
+      "avg_wall_s": 7.76,
+      "inter_turn_pause_ms": 0.0,
+      "fast_hz_mean": 52.49,
+      "prompt_cache": {
+        "total_prompt_tokens": 30059,
+        "total_cached_tokens": 28799,
+        "hit_ratio": 0.9581
+      }
+    }
+  ],
+  "robodojo": {
+    "image": "./assets/robodojo_dual_arm_rtx.png",
+    "engine": "IsaacSim 5.1 RTX",
+    "robot": "ARX X5 双臂",
+    "tasks": 47,
+    "perception": "纯 RGB-D + SAM 3",
+    "status": "多机联调中"
+  },
+  "intent": {
+    "video": "./assets/demos/demo7_midflight_intent_override.mp4",
+    "frames": [
+      "./assets/snapshots_demo7/01_target_a_flight.png",
+      "./assets/snapshots_demo7/02_override_trigger.png",
+      "./assets/snapshots_demo7/03_target_b_c2_curve.png",
+      "./assets/snapshots_demo7/04_final_verdict.png"
+    ],
+    "duration_s": 10.35,
+    "stream_abort_ms_list": [
+      1.2476644478738308
+    ],
+    "min_turn_speed_mps": 0.07276317750071114,
+    "fast_hz_avg": 40.35,
+    "inter_turn_speed_zero_stop": false,
+    "queue_revisions": 47
+  },
+  "chase": {
+    "video": "./assets/demos/demo6_midflight_chase_hotswap.mp4",
+    "frames": [
+      "./assets/snapshots_demo6/01_initial_approach.png",
+      "./assets/snapshots_demo6/02_midflight_hotswap_arc.png",
+      "./assets/snapshots_demo6/03_curved_regrasp.png",
+      "./assets/snapshots_demo6/04_task_solved_1turn.png"
+    ],
+    "duration_s": 3.88,
+    "tracked_shift_cm": 13.78,
+    "ctrl_hotswap_ms": 0.036,
+    "min_turn_speed_mps": 0.127,
+    "policy_wall_s": 7.075,
+    "total_vlm_turns": 1
+  },
+  "race": {
+    "video": "./assets/demos/demo5_race_legacy_vs_skydive.mp4",
+    "frames": [],
+    "duration_s": 47.5,
+    "left_wall_s": 45.15,
+    "right_wall_s": 6.61,
+    "left_turns": 8,
+    "right_turns": 1,
+    "speedup_x": 6.83
+  },
+  "gallery": [
+    "./assets/demos/demo1_oneshot_sub8s_spatial_preview.gif",
+    "./assets/demos/demo2_disturbance_recovery_preview.gif",
+    "./assets/demos/demo3_articulated_drawer_stove_preview.gif",
+    "./assets/demos/demo4_longhorizon_lookahead_preview.gif"
+  ]
+}

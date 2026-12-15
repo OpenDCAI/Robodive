@@ -13,6 +13,14 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import FrozenInstanceError
+import os
+import threading
+import time
+import unittest
+from unittest.mock import patch
 import io
 import json
 from pathlib import Path
@@ -26,6 +34,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from prompts import (  # noqa: E402
+    DEFAULT_TOP_DOWN_RPY,
     STATIC_SYSTEM_PROMPT,
     STATIC_TOOLS,
     build_observation_json,
@@ -37,11 +46,13 @@ from prompts import (  # noqa: E402
 )
 from vlm_client import (  # noqa: E402
     AstraVLMClient,
+    StreamPlanHandle,
     StreamedPhaseEvent,
     VLMPlan,
     _IncrementalPhasesParser,
     _normalize_reasoning_effort,
     _validate_and_normalize_tool_call,
+    get_model_profile,
     select_reasoning_effort,
 )
 
@@ -61,9 +72,10 @@ def test_unit_all() -> None:
     # 1. Dual-tier routing + effective effort normalization
     assert select_reasoning_effort(0, 0, {"status": "INIT"}) == "low"
     assert select_reasoning_effort(1, 0, {"status": "OK"}) == "low"
-    assert select_reasoning_effort(2, 1, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "low"
-    assert select_reasoning_effort(3, 2, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "high"
-    assert select_reasoning_effort(1, 0, {"status": "EARLY_STOP_COLLISION"}) == "high"
+    assert select_reasoning_effort(1, 1, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "low"
+    assert select_reasoning_effort(1, 0, {"status": "EARLY_STOP_COLLISION"}) == "low"
+    assert select_reasoning_effort(3, 2, {"status": "EARLY_STOP_EMPTY_GRASP"}) == "medium"
+    assert select_reasoning_effort(2, 0, {"status": "EARLY_STOP_COLLISION"}) == "medium"
     assert _normalize_reasoning_effort("none") == "low"
     assert _normalize_reasoning_effort("minimal") == "low"
     assert _normalize_reasoning_effort("medium") == "medium"
@@ -218,6 +230,371 @@ def test_unit_all() -> None:
     print("[UNIT] v4 streaming-first schema, general concepts, 1-char incremental parser, selective crops PASSED", flush=True)
 
 
+class BlockingResponse:
+    status_code = 200
+
+    def __init__(self):
+        self.reading = threading.Event()
+        self.closed = threading.Event()
+        self.exited = threading.Event()
+
+    def iter_lines(self, **kwargs):
+        self.reading.set()
+        self.closed.wait(3)
+        self.exited.set()
+        raise ConnectionError("stream closed")
+        yield  # pragma: no cover
+
+    def close(self):
+        self.closed.set()
+
+
+DEEPSEEK = "deepseek/deepseek-v4.1-flash-1214"
+ASTRA = "openai/gpt-6.2-astra"
+
+
+class SSEStream:
+    status_code = 200
+
+    def __init__(self, *events):
+        self.events = events
+
+    def iter_lines(self, **kwargs):
+        for event in self.events:
+            yield "data: " + json.dumps(event)
+        yield "data: [DONE]"
+
+    def close(self):
+        pass
+
+
+class ModelProfileTests(unittest.TestCase):
+    def test_registry(self):
+        astra = get_model_profile(ASTRA)
+        deepseek = get_model_profile(DEEPSEEK)
+        self.assertEqual((astra.name, deepseek.name), ("astra", "deepseek"))
+        self.assertIs(get_model_profile("custom/DeepSeek-preview"), deepseek)
+        self.assertIs(get_model_profile("unknown"), astra)
+        self.assertEqual((deepseek.thinking_effort_min_tokens, deepseek.high_effort_min_tokens), (4096, 4096))
+        self.assertEqual((deepseek.thinking_cap, deepseek.default_normal_effort, deepseek.escalation_effort), (4096, "low", "high"))
+        self.assertIn("Keep internal thinking concise", deepseek.developer_prompt_suffix)
+        self.assertEqual(astra.developer_prompt_suffix, "")
+        with self.assertRaises(FrozenInstanceError):
+            deepseek.name = "changed"
+
+    def test_payload_policy(self):
+        success = {"output": [{"type": "function_call", "name": "finish_task",
+                               "arguments": {"status": "success"}}]}
+        cases = [
+            (ASTRA, "none", 650, False, None, None, 0, "low", "required", 850),
+            (ASTRA, "minimal", 650, True, None, None, 0, "low", "required", 640),
+            (ASTRA, "high", 650, False, None, None, 0, "high", "required", 2048),
+            (ASTRA, "high", 650, True, 777, None, 0, "high", "required", 777),
+            (DEEPSEEK, "none", 32, False, None, None, 0, "none", "required", 32),
+            (DEEPSEEK, "none", 5000, False, None, None, 0, "none", "required", 1024),
+            # All normal planning turns (INIT, OK, QUERY_OK, retries) use thinking effort="low" + 4096 budget
+            (DEEPSEEK, "low", 650, False, None, {"status": "INIT"}, 0, "low", "auto", 4096),
+            (DEEPSEEK, "low", 650, False, None, None, 0, "low", "auto", 4096),
+            (DEEPSEEK, "low", 650, False, None, {"status": "EARLY_STOP_EMPTY_GRASP"}, 20, "low", "auto", 4096),
+            (DEEPSEEK, "low", 850, False, None, {"status": "OK"}, 40, "low", "auto", 4096),
+            (DEEPSEEK, "low", 850, False, None, {"status": "QUERY_OK"}, 40, "low", "auto", 4096),
+            (DEEPSEEK, "low", 650, False, None, None, 40, "low", "auto", 4096),
+            # Escalations & medium/high efforts use thinking effort="high" + 4096 budget
+            (DEEPSEEK, "low", 650, False, None, {"status": "EARLY_STOP_COLLISION"}, 20, "high", "auto", 4096),
+            (DEEPSEEK, "medium", 3020, False, None, {"status": "OK"}, 20, "high", "auto", 4096),
+            (DEEPSEEK, "high", 650, False, None, {"status": "OK"}, 20, "high", "auto", 4096),
+            (DEEPSEEK, "minimal", 650, False, None, {"status": "OK"}, 20, "minimal", "auto", 4096),
+            # Cruise mode still uses fast effort="none", tool_choice="required"
+            (DEEPSEEK, "low", 650, True, 777, {"status": "INIT"}, 0, "none", "required", 777),
+        ]
+        for model, raw, req, cruise, override, receipt, step, effort, choice, budget in cases:
+            with self.subTest(model=model, raw=raw, req=req, receipt=receipt, step=step), AstraVLMClient(api_key="test", model=model) as client:
+                self.assertIs(client.model_profile, get_model_profile(model))
+                with patch.object(client, "_post_sync", return_value=(success, 1, 1, 0, False, {})) as post:
+                    plan = client.plan(
+                        receipt=receipt, step=step, reasoning_effort=raw, max_tokens=req,
+                        cruise_mode=cruise, max_tokens_override=override,
+                    )
+                post.assert_called_once()
+                payload = post.call_args.args[0]
+                expected_dev = STATIC_SYSTEM_PROMPT + client.model_profile.developer_prompt_suffix
+                self.assertEqual(payload["input"][0], {"role": "developer", "content": expected_dev})
+                self.assertEqual(payload["prompt_cache_key"], "skydive-rua-v4-stream")
+                self.assertEqual(payload["reasoning"], {"effort": effort})
+                self.assertEqual((payload["tool_choice"], payload["max_output_tokens"]), (choice, budget))
+                self.assertEqual((plan.effort, plan.attempts, plan.cruise_mode), (effort, 1, cruise))
+
+    def test_csv_shorthand(self):
+        raw = {"phases": ["m,1,2,3,1", "g,1,2,3,0,p,h", "a,1,2,3,0.7,0,1", "l,1,2,3,-0.5,0,0,f,h"]}
+        _, args, ok, err = _validate_and_normalize_tool_call("execute_trajectory", raw)
+        self.assertTrue(ok, err)
+        phases = args["phases"]
+        self.assertEqual(phases, _IncrementalPhasesParser().feed(json.dumps(raw)))
+        self.assertEqual(phases[0]["tcp_pose"], [1, 2, 3, *DEFAULT_TOP_DOWN_RPY])
+        self.assertEqual(phases[2]["tcp_pose"], [1, 2, 3, DEFAULT_TOP_DOWN_RPY[0], 0, 0.7])
+        self.assertEqual(phases[3]["tcp_pose"][-1], -0.5)
+        for idx, speed in [(1, "precise"), (3, "fast")]:
+            self.assertEqual(phases[idx]["speed"], speed)
+            self.assertTrue(phases[idx]["expect_holding"])
+        parser = _IncrementalPhasesParser()
+        self.assertEqual(parser.feed('{"phases":["m,1,2,3,0.7,0.2,1"]}'), [])
+        self.assertTrue(parser.faulted)
+
+    def test_incomplete_details_without_recovery(self):
+        details = {"reason": "max_output_tokens", "extra": "preserved"}
+        stream = SSEStream({"type": "response.incomplete", "response": {"incomplete_details": details}})
+        with AstraVLMClient(api_key="test", model=DEEPSEEK) as client:
+            method = "send" if client.http_protocol == "h2" else "post"
+            with patch.object(client._session, method, return_value=stream) as send:
+                plan = client.plan_stream(reasoning_effort="none").final_plan.result(timeout=2)
+            send.assert_called_once()
+            self.assertFalse(plan.parse_ok)
+            self.assertEqual(plan.finish_status, "incomplete")
+            self.assertEqual(plan.incomplete_details, details)
+            self.assertEqual(plan.incomplete_reason, "max_output_tokens")
+
+    def test_sse_direct_fallback_recovery(self):
+        def terminal(status, n):
+            return {"type": "response." + status, "response": {
+                "status": status, "usage": {
+                    "input_tokens": 100 * n, "output_tokens": 20 * n,
+                    "input_tokens_details": {"cached_tokens": 30 * n, "cache_write_tokens": n},
+                    "output_tokens_details": {"reasoning_tokens": 2 * n},
+                },
+            }}
+
+        added = {"type": "response.output_item.added", "item": {"type": "function_call", "name": "execute_trajectory"}}
+        reasoning = {"type": "response.reasoning_content.delta", "delta": "ignore this"}
+        prefix = {"type": "response.function_call_arguments.delta", "delta": '{"phases":["m,1,2,3,1"'}
+        suffix = {"type": "response.function_call_arguments.delta", "delta": ',"g,1,2,3,0,p,h"]}'}
+        esc_receipt = {"status": "EARLY_STOP_EMPTY_GRASP"}
+        for streaming in (False, True):
+            streams = [
+                SSEStream(added, prefix, terminal("incomplete", 1)),
+                SSEStream(added, prefix, reasoning, suffix, terminal("completed", 2)),
+            ]
+            with self.subTest(streaming=streaming), AstraVLMClient(api_key="test", model=DEEPSEEK) as client:
+                method = "send" if client.http_protocol == "h2" else "post"
+                original = client._post_sync
+                durations = iter([11, 22])
+
+                def timed_post(*args, **kwargs):
+                    data, _, ttft, first, aborted, ts = original(*args, **kwargs)
+                    return data, next(durations), ttft, first, aborted, ts
+
+                with patch.object(client._session, method, side_effect=streams), \
+                        patch.object(client, "_post_sync", side_effect=timed_post) as post:
+                    if streaming:
+                        handle = client.plan_stream(receipt=esc_receipt)
+                        plan = handle.final_plan.result(timeout=2)
+                        self.assertEqual([handle.pop_phase().index, handle.pop_phase().index], [0, 1])
+                        self.assertIsNone(handle.pop_phase())
+                    else:
+                        plan = client.plan(receipt=esc_receipt)
+                payloads = [call.args[0] for call in post.call_args_list]
+                self.assertEqual(
+                    [(p["reasoning"]["effort"], p["tool_choice"], p["max_output_tokens"]) for p in payloads],
+                    [("low", "auto", 4096), ("none", "required", 1024)],
+                )
+                self.assertTrue(plan.parse_ok, plan.args)
+                self.assertEqual((plan.effort, plan.finish_status, plan.attempts), ("none", "completed", 2))
+                self.assertEqual((plan.latency_ms, plan.wall_ms), (33, 33))
+                self.assertEqual((plan.prompt_tokens, plan.cached_tokens, plan.completion_tokens), (300, 90, 60))
+                self.assertEqual((plan.reasoning_tokens, plan.cache_write_tokens), (6, 3))
+
+    def test_recovery_boundaries(self):
+        success = {"output": [{"type": "function_call", "name": "finish_task",
+                               "arguments": {"status": "success"}}]}
+        esc = {"status": "EARLY_STOP_EMPTY_GRASP"}
+        for effort, receipt, step, data, aborted, expected in [
+            ("low", {"status": "INIT"}, 0, {"incomplete_details": {"reason": "max_output_tokens"}}, False, [4096, 1024]),
+            ("low", esc, 20, {"incomplete_details": {"reason": "max_output_tokens"}}, False, [4096, 1024]),
+            ("high", {"status": "OK"}, 20, {"status": "incomplete"}, False, [4096, 1024]),
+            ("low", esc, 20, {"status": "completed"}, False, [4096, 1024]),
+            ("low", esc, 20, {"status": "incomplete", **success}, False, [4096]),
+            ("low", esc, 20, {"status": "incomplete"}, True, [4096]),
+            ("low", {"status": "OK"}, 20, {"status": "completed", **success}, False, [4096]),
+            ("none", {"status": "OK"}, 20, {"status": "completed", **success}, False, [650]),
+        ]:
+            with self.subTest(effort=effort, receipt=receipt, step=step, data=data), AstraVLMClient(api_key="test", model=DEEPSEEK, stream=False) as client:
+                replies = [(data, 7, 1, 0, aborted, {}), (success, 9, 2, 0, False, {})]
+                with patch.object(client, "_post_sync", side_effect=replies) as post:
+                    plan = client.plan(receipt=receipt, step=step, reasoning_effort=effort)
+                self.assertEqual([c.args[0]["max_output_tokens"] for c in post.call_args_list], expected)
+                self.assertEqual(plan.attempts, len(expected))
+                self.assertTrue(plan.parse_ok)
+
+    def test_recovery_exhaustion_and_astra_legacy_retry(self):
+        response = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}
+        esc = {"status": "EARLY_STOP_EMPTY_GRASP"}
+        ok_rcpt = {"status": "OK"}
+        for model, streaming, receipt, step, budgets in [
+            (DEEPSEEK, False, ok_rcpt, 20, [4096, 1024]),
+            (DEEPSEEK, True, ok_rcpt, 20, [4096, 1024]),
+            (DEEPSEEK, False, {"status": "INIT"}, 0, [4096, 1024]),
+            (DEEPSEEK, True, esc, 20, [4096, 1024]),
+            (ASTRA, False, None, 0, [850, 1700]),
+            (ASTRA, True, None, 0, [850]),
+        ]:
+            with self.subTest(model=model, streaming=streaming, receipt=receipt), AstraVLMClient(api_key="test", model=model) as client:
+                with patch.object(client, "_post_sync", return_value=(response, 5, 1, 0, False, {})) as post:
+                    plan = (
+                        client.plan_stream(receipt=receipt, step=step).final_plan.result(timeout=2)
+                        if streaming
+                        else client.plan(receipt=receipt, step=step)
+                    )
+                self.assertFalse(plan.parse_ok)
+                self.assertEqual(plan.incomplete_reason, "max_output_tokens")
+                self.assertEqual([c.args[0]["max_output_tokens"] for c in post.call_args_list], budgets)
+                self.assertEqual(plan.latency_ms, len(budgets) * 5)
+                self.assertEqual(plan.attempts, len(budgets) if model == DEEPSEEK else 1)
+
+    def test_abort_stops_recovery(self):
+        stream = BlockingResponse()
+        with AstraVLMClient(api_key="test", model=DEEPSEEK) as client:
+            method = "send" if client.http_protocol == "h2" else "post"
+            with patch.object(client._session, method, return_value=stream) as send:
+                handle = client.plan_stream(receipt={"status": "EARLY_STOP_EMPTY_GRASP"})
+                self.assertTrue(stream.reading.wait(1))
+                handle.abort()
+                self.assertTrue(handle.final_plan.result(timeout=1).aborted)
+                self.assertTrue(stream.exited.wait(1))
+                send.assert_called_once()
+
+
+class ClientTests(unittest.TestCase):
+    def test_transport(self):
+        with AstraVLMClient(api_key="test", proxy="off") as client:
+            self.assertIn(client.http_protocol, {"http/1.1", "h2"})
+            session = client._session
+            with patch.object(session, "close", wraps=session.close) as close:
+                client.close()
+                client.close()
+                close.assert_called_once()
+        with patch("vlm_client.httpx", None), AstraVLMClient(api_key="test") as client:
+            self.assertEqual(client.http_protocol, "http/1.1")
+            adapter = client._session.get_adapter("https://")
+            self.assertEqual((adapter._pool_connections, adapter._pool_maxsize), (16, 16))
+
+    def test_abort_blocked_readers(self):
+        with AstraVLMClient(api_key="test") as client, ThreadPoolExecutor(2) as consumers:
+            streams = [BlockingResponse(), BlockingResponse()]
+            method = "send" if client.http_protocol == "h2" else "post"
+            with patch.object(client._session, method, side_effect=streams) as send:
+                handles = [client.plan_stream(cruise_mode=True) for _ in streams]
+                for stream in streams:
+                    self.assertTrue(stream.reading.wait(1))
+                pop = consumers.submit(handles[0].pop_phase, 2)
+                done = consumers.submit(handles[0].wait_until_done, 2)
+                start = time.perf_counter()
+                latencies = client.abort_active_streams("redirect")
+                self.assertLess((time.perf_counter() - start) * 1000, 5)
+                self.assertEqual(len(latencies), 2)
+                self.assertIsNone(pop.result(timeout=1))
+                self.assertTrue(done.result(timeout=1))
+                for stream, handle in zip(streams, handles):
+                    self.assertTrue(stream.closed.is_set())
+                    self.assertTrue(stream.exited.wait(1))
+                    self.assertTrue(handle.aborted and handle.is_aborted)
+                    self.assertIn(handle.abort_latency_ms, latencies)
+                    self.assertLess(handle.abort_latency_ms, 5)
+                    self.assertEqual(handle.abort("second"), handle.abort_latency_ms)
+                    self.assertEqual(handle.abort_reason, "redirect")
+                    plan = handle.final_plan.result(timeout=1)
+                    self.assertTrue(plan.aborted and plan.cruise_mode)
+                self.assertEqual(client.abort_active_streams(), [])
+                self.assertEqual(send.call_count, 2)
+
+    def test_early_abort_and_async_waiters(self):
+        handle = StreamPlanHandle()
+        latency = handle.abort()
+        stream = BlockingResponse()
+        handle._bind_response(stream)
+        self.assertTrue(stream.closed.is_set())
+        self.assertEqual(handle.abort_reason, "intent_override")
+        self.assertEqual(handle.abort(), latency)
+
+        async def run():
+            with AstraVLMClient(api_key="test") as client:
+                response = BlockingResponse()
+                method = "send" if client.http_protocol == "h2" else "post"
+                with patch.object(client._session, method, return_value=response):
+                    handle = client.stream_phases()
+                    waiter = asyncio.create_task(handle.phase_queue.get())
+                    await asyncio.sleep(0)
+                    self.assertTrue(await asyncio.to_thread(response.reading.wait, 1))
+                    await asyncio.to_thread(handle.abort)
+                    self.assertIsNone(await asyncio.wait_for(waiter, 1))
+                    self.assertTrue((await asyncio.wait_for(handle.final_plan, 1)).aborted)
+                    self.assertTrue(handle.phase_queue.empty())
+        asyncio.run(run())
+
+    def test_cruise_and_cache(self):
+        data = {"output": [{"type": "function_call", "name": "finish_task",
+                            "arguments": {"status": "success"}}]}
+        with AstraVLMClient(api_key="test", stream=False) as client:
+            with patch.object(client, "_post_sync", return_value=(data, 1, 1, 1, False, {})) as post:
+                normal = asyncio.run(client.call_with_cache())
+                cruise = client.plan(cruise_mode=True, user_intent_override="redirect")
+                handle = client.plan_stream(cruise_mode=True)
+                streamed = handle.final_plan.result(timeout=1)
+                handle.abort()
+                self.assertFalse(handle.aborted)
+                client.plan(cruise_mode=True, max_tokens_override=777, reasoning_effort="medium")
+                payloads = [call.args[0] for call in post.call_args_list]
+            self.assertFalse(normal.cruise_mode)
+            self.assertTrue(cruise.cruise_mode and streamed.cruise_mode)
+            self.assertEqual([p["max_output_tokens"] for p in payloads], [850, 640, 640, 777])
+            self.assertEqual([p["reasoning"]["effort"] for p in payloads], ["low"] * 3 + ["medium"])
+            for payload in payloads:
+                self.assertEqual(payload["input"][0]["content"], STATIC_SYSTEM_PROMPT)
+                self.assertEqual(payload["tools"], payloads[0]["tools"])
+                self.assertNotIn("service_tier", payload)
+            self.assertIn("redirect", payloads[1]["input"][1]["content"][0]["text"])
+
+    def test_anchor(self):
+        phase = dict(name="move", tcp_pose=[0, 0, 0, 0], gripper=1, target_object_id=9)
+        for key in ("anchor_id", "target_id"):
+            raw = {"phases": [{**phase, key: 4}]}
+            streamed = _IncrementalPhasesParser().feed(json.dumps(raw))[0]
+            _, args, ok, _ = _validate_and_normalize_tool_call("execute_trajectory", raw)
+            self.assertTrue(ok)
+            self.assertEqual(streamed, args["phases"][0])
+            self.assertEqual(streamed.anchor_id, "4")
+            self.assertEqual(streamed.target_object_id, 9)
+
+    def test_dynamic_context_and_purity(self):
+        motion = dict(user_intent_override="change direction", in_flight_cruise=True,
+                      tcp_velocity_mps=0.25, queue_horizon_s=0.0)
+        self.assertEqual(json.loads(build_user_content({}, {}, **motion)[0]["text"]), motion)
+        self.assertEqual(build_user_content({}, {})[0]["text"], "{}")
+        obs = build_observation_json(step=0, task_instruction="", robot_tcp=[], gripper_width_m=0,
+                                     last_execution_receipt=None, scene_objects_3d=[], task_belief="", **motion)
+        self.assertEqual({k: obs[k] for k in motion}, motion)
+        for limit in (1, 4, 8, 16):
+            self.assertEqual(build_system_prompt(limit), STATIC_SYSTEM_PROMPT)
+        banned = r"(?i)\b(libero|robosuite|libero_spatial|libero_object|libero_goal|libero_10)\b"
+        self.assertNotRegex(STATIC_SYSTEM_PROMPT, banned)
+        for filename in ("prompts.py", "vlm_client.py"):
+            source = (SRC_DIR / filename).read_text()
+            self.assertNotRegex(source, banned)
+
+    def test_image_bounds_and_quality(self):
+        images = {"third_person": make_jpeg_bytes(800, 600, (70, 80, 90))}
+        for options, expected in [({}, (512, 384)), ({"image_max_dim": 400}, (400, 300)),
+                                  ({"image_size": (640, 480), "jpeg_quality": 91}, (640, 480))]:
+            with AstraVLMClient(api_key="test", **options) as client:
+                with patch.object(client, "_post_sync", return_value=({}, 1, 1, 1, False, {})) as post:
+                    client.plan(images=images)
+                part = post.call_args.args[0]["input"][1]["content"][-1]
+                raw = base64.b64decode(part["image_url"].split(",")[1])
+                with Image.open(io.BytesIO(raw)) as frame:
+                    self.assertEqual(frame.size, expected)
+                    reference = io.BytesIO()
+                    Image.new("RGB", (8, 8)).save(reference, "JPEG", quality=options.get("jpeg_quality", 75))
+                    self.assertEqual(frame.quantization, Image.open(reference).quantization)
+
+
 async def test_live_streaming_liftoff() -> None:
     tp_bytes = make_jpeg_bytes(640, 480, (205, 195, 182))
     cr_bytes = make_jpeg_bytes(384, 384, (195, 190, 180))
@@ -354,6 +731,15 @@ async def test_live_streaming_liftoff() -> None:
         print("[LIVE] ALL 3 SSE STREAMING LIFTOFF + ABORT TESTS PASSED!", flush=True)
     finally:
         client.close()
+
+
+# Keep the live coroutine callable directly and run it under pytest only by opt-in.
+test_live_streaming_liftoff.__test__ = False
+
+
+@unittest.skipUnless(os.getenv("RUN_LIVE_VLM") == "1", "requires live API access")
+def test_live_api():
+    asyncio.run(test_live_streaming_liftoff())
 
 
 if __name__ == "__main__":

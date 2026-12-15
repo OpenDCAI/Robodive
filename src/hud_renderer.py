@@ -144,6 +144,47 @@ class HUDState:
     alert_banner: str = ""
     alert_banner_level: str = "alert"  # "alert" | "warn" | "ok" | "prefetch"
 
+    # Optional v5 telemetry, appended to preserve positional v4 construction.
+    async_3clock_mode: bool = False
+    fast_hz: float = 0.0
+    medium_hz: float = 0.0
+    slow_hz: float = 0.0
+    slow_status: str = ""
+    queue_revision: int = 0
+    queue_horizon_s: float = 0.0
+    v_tcp_mps: float = 0.0
+    min_turn_speed_mps: Optional[float] = None
+    commit_guard_active: bool = False
+    active_anchor_id: str = ""
+    anchor_locked: bool = False
+    anchor_roi_ms: float = 0.0
+    intent_override_text: str = ""
+    intent_override_active: bool = False
+    stream_abort_ms: Optional[float] = None
+    inter_turn_pause_ms: float = 0.0
+    ghost_arc_3d: Optional[List[List[float]]] = None
+    ghost_target_3d: Optional[List[float]] = None
+    locked_target_3d: Optional[List[float]] = None
+
+
+def _show_clock_strip(state: HUDState) -> bool:
+    return state.async_3clock_mode or state.fast_hz > 0 or state.stream_abort_ms is not None
+
+
+def _fit_text(text: str, font: ImageFont.ImageFont, width: int) -> str:
+    """Keep dynamic labels on one line within their pixel budget."""
+    text = " ".join(text.splitlines())
+    if font.getlength(text) <= width:
+        return text
+    lo, hi = 0, len(text)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if font.getlength(text[:mid] + "...") <= width:
+            lo = mid
+        else:
+            hi = mid
+    return text[:lo] + "..."
+
 
 def _load_font(size: int, bold: bool = False, mono: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates: List[str] = []
@@ -311,6 +352,8 @@ class HUDRecorder:
         self.last_frame_rgb: Optional[np.ndarray] = None
         self.saved_snapshots: List[str] = []
         self._tcp_trail_3d: List[List[float]] = []
+
+        self._ar_labels: Optional[List[Tuple[int, int, str, Tuple[int, int, int]]]] = None
 
         # Load fonts once
         self.f_title = _load_font(17, bold=True)
@@ -508,15 +551,25 @@ class HUDRecorder:
         draw.rectangle([0, 0, self.WIDTH, 46], fill=HEADER_BG)
         draw.line([(0, 46), (self.WIDTH, 46)], fill=CARD_BORDER_HI, width=1)
 
-        # Brand pill
-        _draw_rounded_rect(draw, (16, 10, 244, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
-        draw.text((25, 16), "SKYDIVE-RUA v4 | STREAM", font=self.f_h2, fill=TEXT_PRIMARY)
+        clocks = state.async_3clock_mode or state.fast_hz > 0
+        strip = _show_clock_strip(state)
+        override = state.intent_override_active or bool(state.intent_override_text)
+        enhanced = (strip or override or state.ghost_arc_3d is not None
+                    or state.ghost_target_3d is not None or state.locked_target_3d is not None)
 
-        # Task instruction
+        brand = "SKYDIVE-RUA v5 | 3-CLOCK ASYNC" if clocks else "SKYDIVE-RUA v4 | STREAM"
+        brand_end = round(self.f_h2.getlength(brand)) + 36 if clocks else 244
+        _draw_rounded_rect(draw, (16, 10, brand_end, 36), radius=6, fill=BLUE_DARK, outline=CYAN, width=1)
+        draw.text((25, 16), brand, font=self.f_h2, fill=TEXT_PRIMARY)
+
         task_txt = state.task_instruction.strip() or "LIBERO 7-DoF Manipulation"
         if len(task_txt) > 60:
             task_txt = task_txt[:57] + "..."
-        draw.text((256, 14), f"TASK: {task_txt}", font=self.f_title, fill=TEXT_PRIMARY)
+        task_x = brand_end + 12
+        title = f"TASK: {task_txt}"
+        if enhanced:
+            title = _fit_text(title, self.f_title, 898 - task_x)
+        draw.text((task_x, 14), title, font=self.f_title, fill=TEXT_PRIMARY)
 
         # Right-side turn/step/completion timer + status pill
         status_map = {
@@ -527,7 +580,10 @@ class HUDRecorder:
         }
         s_bg, s_fg, s_lbl = status_map.get(state.episode_status, (BLUE_DARK, SKY, state.episode_status))
         _draw_rounded_rect(draw, (1178, 10, 1266, 36), radius=12, fill=s_bg, outline=s_fg, width=2)
-        draw.text((1194, 15), s_lbl, font=self.f_h2, fill=TEXT_PRIMARY)
+        if enhanced:
+            draw.text((1222, 23), _fit_text(s_lbl, self.f_h2, 80), anchor="mm", font=self.f_h2, fill=TEXT_PRIMARY)
+        else:
+            draw.text((1194, 15), s_lbl, font=self.f_h2, fill=TEXT_PRIMARY)
 
         # Prominent real-time stopwatch & turn/step indicator
         sw_mins = int(state.elapsed_wall_s // 60)
@@ -554,6 +610,11 @@ class HUDRecorder:
         # Overlay real SAM3 segmentation mask contours (if supplied separately from camera image)
         self._draw_sam3_masks(canvas, draw, state)
 
+        # In v5 place all camera labels together after drawing the geometry.
+        self._ar_labels = [] if enhanced else None
+        if enhanced and project_fn is not None:
+            self._draw_ghost_path(canvas, state, project_fn)
+
         # Overlay RGB-D depth-normal affordance vectors (e.g. drawer pull_axis / stove knob)
         self._draw_affordance_vectors(draw, state, project_fn)
 
@@ -564,6 +625,10 @@ class HUDRecorder:
         # Overlay glowing 3D planned multi-phase waypoints, vectors & live TCP motion trail
         self._draw_3d_waypoints(canvas, draw, state, project_fn)
 
+        reserved = []
+        if enhanced and project_fn is not None:
+            reserved = self._draw_targets(canvas, state, project_fn)
+
         # Top-left camera perception provenance badge
         if not state.sim_oracle_allowed:
             badge_txt = "PURE RGB-D + SAM3 · 0% SIM ORACLE"
@@ -573,16 +638,17 @@ class HUDRecorder:
             badge_txt = "GLOBAL CAM · ORACLE CEILING + 3D"
             badge_bg, badge_bd, badge_fg = (50, 34, 12), AMBER, AMBER
             badge_w = 298
+        badge_y = self.CAM_Y + (66 if override else 10)
         _draw_rounded_rect(
             draw,
-            (self.CAM_X + 10, self.CAM_Y + 10, self.CAM_X + 10 + badge_w, self.CAM_Y + 34),
+            (self.CAM_X + 10, badge_y, self.CAM_X + 10 + badge_w, badge_y + 24),
             radius=5,
             fill=badge_bg,
             outline=badge_bd,
             width=1,
         )
         draw.text(
-            (self.CAM_X + 18, self.CAM_Y + 16),
+            (self.CAM_X + 18, badge_y + 6),
             badge_txt,
             font=self.f_small_bold,
             fill=badge_fg,
@@ -604,6 +670,12 @@ class HUDRecorder:
         canvas.paste(wrist_pil, (pip_x, pip_y))
         draw.text((pip_x + 8, pip_y + pip_size + 3), "WRIST CAM (512px)", font=self.f_small_bold, fill=TEXT_PRIMARY)
 
+        if override:
+            self._draw_override(canvas, state, pip_x - 10)
+        if self._ar_labels is not None:
+            self._place_ar_labels(draw, reserved, badge_y + 30, pip_x, pip_y + pip_size + 20, bool(state.alert_banner))
+            self._ar_labels = None
+
         # Prominent alert banner overlay at bottom of camera view if active
         if state.alert_banner:
             b_colors = {
@@ -616,7 +688,10 @@ class HUDRecorder:
             bx0, by0 = self.CAM_X + 16, self.CAM_Y + self.CAM_H - 48
             bx1, by1 = self.CAM_X + self.CAM_W - 16, self.CAM_Y + self.CAM_H - 10
             _draw_rounded_rect(draw, (bx0, by0, bx1, by1), radius=8, fill=bg_c, outline=fg_c, width=2)
-            draw.text((bx0 + 16, by0 + 10), state.alert_banner[:68], font=self.f_banner, fill=TEXT_PRIMARY)
+            alert = state.alert_banner[:68]
+            if enhanced:
+                alert = _fit_text(alert, self.f_banner, bx1 - bx0 - 32)
+            draw.text((bx0 + 16, by0 + 10), alert, font=self.f_banner, fill=TEXT_PRIMARY)
 
         # Left bottom telemetry strip (y: 596..708)
         self._draw_left_footer(draw, state)
@@ -625,15 +700,160 @@ class HUDRecorder:
         # 3. Right Live Telemetry HUD Pane (x: 736..1266, y: 58..708)
         # ------------------------------------------------------------------
         rx0, rx1 = 736, 1266
+        gap = 6 if strip else 10
         y_cursor = 58
+        if strip:
+            y_cursor = self._draw_clock_strip(canvas, rx0, y_cursor, rx1, state) + gap
         y_cursor = self._draw_routing_gateway_card(draw, rx0, y_cursor, rx1, state)
-        y_cursor = self._draw_latency_card(draw, rx0, y_cursor + 10, rx1, state)
-        y_cursor = self._draw_phases_card(draw, rx0, y_cursor + 10, rx1, state)
-        self._draw_belief_footer_card(draw, rx0, y_cursor + 10, rx1, 708, state)
+        y_cursor = self._draw_latency_card(draw, rx0, y_cursor + gap, rx1, state)
+        y_cursor = self._draw_phases_card(draw, rx0, y_cursor + gap, rx1, state)
+        self._draw_belief_footer_card(draw, rx0, y_cursor + gap, rx1, 708, state)
 
         arr = np.asarray(canvas, dtype=np.uint8)
         self.last_frame_rgb = arr
         return arr
+
+    def _draw_clock_strip(self, canvas: Image.Image, x: int, y: int, right: int, state: HUDState) -> int:
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        draw.rounded_rectangle((x, y, right, y + 58), 8, fill=HEADER_BG + (220,), outline=CARD_BORDER_HI)
+        slow = state.slow_status.strip().upper() or "IDLE"
+        if state.slow_hz > 0:
+            slow += f" {state.slow_hz:g}Hz"
+        rates = f"FAST {state.fast_hz:g}Hz | MED ROI {state.medium_hz:g}Hz | SLOW {slow}"
+        plan = (f"REV #{state.queue_revision} | HORIZ {state.queue_horizon_s:.1f}s | "
+                f"v_tcp {state.v_tcp_mps:.2f} m/s")
+        guard = "COMMIT GUARD" if state.commit_guard_active else "FREE FLIGHT"
+        guard_color = AMBER if state.commit_guard_active else EMERALD
+        abort = f"ABORT {state.stream_abort_ms:.2f}ms" if state.stream_abort_ms is not None else ""
+        for top, label, color, chip, accent in (
+            (y + 5, rates, CYAN, abort, CYAN),
+            (y + 32, plan, TEXT_PRIMARY, guard, guard_color),
+        ):
+            end = right - 10
+            if chip:
+                left = end - 134
+                draw.rounded_rectangle((left, top, end, top + 21), 6,
+                                       fill=accent + (26,), outline=accent)
+                if chip == abort:
+                    draw.line((left + 6, top + 5, left + 6, top + 16), fill=(247, 87, 184), width=2)
+                chip = _fit_text(chip, self.f_mono_bold, 112)
+                draw.text((left + 67, top + 11), chip, anchor="mm", font=self.f_mono_bold, fill=accent)
+                end = left - 8
+            if top == y + 5:
+                draw.rounded_rectangle((x + 9, top, end, top + 21), 6, fill=CYAN_DARK + (90,), outline=CYAN_DARK)
+            label = _fit_text(label, self.f_mono_bold, end - x - 24)
+            draw.text((x + 16, top + 3), label, font=self.f_mono_bold, fill=color)
+        return y + 58
+
+    def _draw_override(self, canvas: Image.Image, state: HUDState, right: int) -> None:
+        x, y = self.CAM_X + 10, self.CAM_Y + 10
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        draw.rounded_rectangle((x, y, right, y + 49), 7, fill=(44, 20, 41, 226), outline=AMBER)
+        draw.line((x + 6, y + 8, x + 6, y + 41), fill=(247, 87, 184), width=3)
+        title = f"LIVE INTENT OVERRIDE: {state.intent_override_text.strip()}"
+        abort = "--" if state.stream_abort_ms is None else f"{state.stream_abort_ms:.2f}"
+        detail = f"ABORT {abort}ms | C2 MID-AIR SPLICE | v_tcp={state.v_tcp_mps:.2f} m/s (ZERO STOP)"
+        for offset, label, font, color in ((5, title, self.f_badge, AMBER), (27, detail, self.f_mono_bold, TEXT_PRIMARY)):
+            draw.text((x + 15, y + offset), _fit_text(label, font, right - x - 24), font=font, fill=color)
+
+    def _draw_ghost_path(self, canvas: Image.Image, state: HUDState, project_fn: Callable) -> None:
+        if state.ghost_arc_3d is None or len(state.ghost_arc_3d) < 2:
+            return
+        points = self._project_points(state.ghost_arc_3d, project_fn)
+        camera = canvas.crop((self.CAM_X, self.CAM_Y, self.CAM_X + self.CAM_W, self.CAM_Y + self.CAM_H))
+        draw = ImageDraw.Draw(camera, "RGBA")
+        # Carry dash phase across sample boundaries, even for subpixel OTG steps.
+        phase = 0.0
+        visible = []
+        for a, b in zip(points, points[1:]):
+            if not self._in_cam_bounds(a) or not self._in_cam_bounds(b):
+                phase = 0.0
+                continue
+            assert a is not None and b is not None
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length = float(np.hypot(dx, dy))
+            if length < 1e-6:
+                continue
+            visible.append(a)
+            pos = -phase
+            while pos < length:
+                if pos + 9 > 0:
+                    t0, t1 = max(0, pos) / length, min(length, pos + 9) / length
+                    segment = [(a[0] + dx * t - self.CAM_X, a[1] + dy * t - self.CAM_Y)
+                               for t in (t0, t1)]
+                    draw.line(segment, fill=CARD_BORDER_HI + (155,), width=5)
+                    draw.line(segment, fill=AMBER + (165,), width=2)
+                pos += 15
+            phase = (phase + length) % 15
+        if visible and self._ar_labels is not None:
+            canvas.paste(camera, (self.CAM_X, self.CAM_Y))
+            x, y = visible[len(visible) // 2]
+            self._ar_labels.append((int(x), int(y) - 26, "OLD PATH -> A", AMBER))
+
+    def _draw_targets(
+        self, canvas: Image.Image, state: HUDState, project_fn: Callable,
+    ) -> List[Tuple[int, int, int, int]]:
+        assert self._ar_labels is not None
+        reserved = []
+        if state.ghost_target_3d is None and state.locked_target_3d is None:
+            return reserved
+        camera = canvas.crop((self.CAM_X, self.CAM_Y, self.CAM_X + self.CAM_W, self.CAM_Y + self.CAM_H))
+        draw = ImageDraw.Draw(camera, "RGBA")
+        for live, target in ((False, state.ghost_target_3d), (True, state.locked_target_3d)):
+            if target is None or len(target) < 3:
+                continue
+            points = self._project_points([target[:3]], project_fn)
+            if not points or not self._in_cam_bounds(points[0]):
+                continue
+            px, py = map(round, points[0])
+            radius = 24 if live else 19
+            reserved.append((px - radius, py - radius, px + radius, py + radius))
+            x, y = px - self.CAM_X, py - self.CAM_Y
+            if live:
+                for sx in (-1, 1):
+                    for sy in (-1, 1):
+                        corner = [(x + sx * 10, y + sy * 22), (x + sx * 22, y + sy * 22),
+                                  (x + sx * 22, y + sy * 10)]
+                        draw.line(corner, fill=CYAN_DARK + (150,), width=6)
+                        draw.line(corner, fill=CYAN, width=3)
+                label = "ROI LOCK" if state.anchor_locked else "ACQUIRING"
+                self._ar_labels.insert(0, (px + 28, py - 10, label, CYAN))
+            else:
+                for angle in range(0, 360, 36):
+                    draw.arc((x - 17, y - 17, x + 17, y + 17), angle, angle + 22, fill=AMBER + (185,), width=2)
+                self._ar_labels.insert(0, (px + 23, py + 8, "PREV TARGET", AMBER))
+        canvas.paste(camera, (self.CAM_X, self.CAM_Y))
+        return reserved
+
+    def _place_ar_labels(
+        self, draw: ImageDraw.ImageDraw, occupied: List[Tuple[int, int, int, int]],
+        top: int, pip_x: int, pip_bottom: int, alert: bool,
+    ) -> None:
+        """Reserve the wrist inset, banner and alert, then try nearby rows in distance order."""
+        assert self._ar_labels is not None
+        right = self.CAM_X + self.CAM_W - 6
+        bottom = self.CAM_Y + self.CAM_H - (54 if alert else 6)
+        occupied.append((pip_x - 2, top, right, pip_bottom))
+        for x, y, label, color in self._ar_labels:
+            label = _fit_text(label, self.f_small_bold, 185)
+            w = round(self.f_small_bold.getlength(label)) + 14
+            x = max(self.CAM_X + 6, min(x, right - w))
+            y = max(top, min(y, bottom - 20))
+            for offset in range(0, bottom - top, 24):
+                for row in (y - offset, y + offset):
+                    if row < top or row + 20 > bottom:
+                        continue
+                    if any(x < r + 3 and x + w > l - 3 and row < b + 3 and row + 20 > t - 3
+                           for l, t, r, b in occupied):
+                        continue
+                    box = (x, row, x + w, row + 20)
+                    occupied.append(box)
+                    _draw_rounded_rect(draw, box, 5, BG_DARK, color)
+                    draw.text((x + 7, row + 3), label, font=self.f_small_bold, fill=color)
+                    break
+                else:
+                    continue
+                break
 
     def _draw_sam3_masks(
         self,
@@ -736,8 +956,11 @@ class HUDRecorder:
                 lbl = str(vec.get("label", "PULL AXIS"))[:20]
                 lx = int(np.clip(pts_px[1][0] + 6, self.CAM_X + 6, self.CAM_X + self.CAM_W - 140))
                 ly = int(np.clip(pts_px[1][1] - 12, self.CAM_Y + 38, self.CAM_Y + self.CAM_H - 22))
-                _draw_rounded_rect(draw, (lx, ly, lx + 128, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
-                draw.text((lx + 6, ly + 2), lbl, font=self.f_small_bold, fill=col)
+                if self._ar_labels is not None:
+                    self._ar_labels.append((lx, ly, lbl, col))
+                else:
+                    _draw_rounded_rect(draw, (lx, ly, lx + 128, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
+                    draw.text((lx + 6, ly + 2), lbl, font=self.f_small_bold, fill=col)
 
     def _draw_otg_arc(
         self,
@@ -759,11 +982,17 @@ class HUDRecorder:
 
         glow = Image.new("RGBA", (self.WIDTH, self.HEIGHT), (0, 0, 0, 0))
         gd = ImageDraw.Draw(glow)
-        for i in range(len(valid_px) - 1):
-            p0, p1 = valid_px[i], valid_px[i + 1]
-            assert p0 is not None and p1 is not None
-            gd.line([p0, p1], fill=(34, 211, 238, 125), width=8)
-            gd.line([p0, p1], fill=(224, 252, 255, 220), width=3)
+        if self._ar_labels is not None:
+            # Draw complete layers so dense samples never paint halo over the core.
+            gd.line(valid_px, fill=CYAN + (58,), width=11, joint="curve")
+            gd.line(valid_px, fill=CYAN + (210,), width=6, joint="curve")
+            gd.line(valid_px, fill=(224, 252, 255, 235), width=2, joint="curve")
+        else:
+            for i in range(len(valid_px) - 1):
+                p0, p1 = valid_px[i], valid_px[i + 1]
+                assert p0 is not None and p1 is not None
+                gd.line([p0, p1], fill=(34, 211, 238, 125), width=8)
+                gd.line([p0, p1], fill=(224, 252, 255, 220), width=3)
         blended = Image.alpha_composite(canvas.convert("RGBA"), glow).convert("RGB")
         canvas.paste(blended)
         if len(valid_px) >= 2 and valid_px[-2] is not None and valid_px[-1] is not None:
@@ -826,8 +1055,11 @@ class HUDRecorder:
                 lbl = state.hotswap_label[:30]
                 lx = int(np.clip(nx + 22, self.CAM_X + 8, self.CAM_X + self.CAM_W - 210))
                 ly = int(np.clip(ny - 24, self.CAM_Y + 40, self.CAM_Y + self.CAM_H - 26))
-                _draw_rounded_rect(draw, (lx, ly, lx + 200, ly + 20), radius=5, fill=CYAN_DARK, outline=CYAN, width=2)
-                draw.text((lx + 7, ly + 3), lbl, font=self.f_small_bold, fill=TEXT_PRIMARY)
+                if self._ar_labels is not None:
+                    self._ar_labels.append((lx, ly, lbl, CYAN))
+                else:
+                    _draw_rounded_rect(draw, (lx, ly, lx + 200, ly + 20), radius=5, fill=CYAN_DARK, outline=CYAN, width=2)
+                    draw.text((lx + 7, ly + 3), lbl, font=self.f_small_bold, fill=TEXT_PRIMARY)
 
     def _draw_3d_waypoints(
         self,
@@ -953,8 +1185,11 @@ class HUDRecorder:
             lx = int(np.clip(cx + off_x, self.CAM_X + 6, self.CAM_X + self.CAM_W - 96))
             ly = int(np.clip(cy + off_y, self.CAM_Y + 38, self.CAM_Y + self.CAM_H - 24))
             tag = f"{idx + 1}:{pname[:8]}"
-            _draw_rounded_rect(draw, (lx, ly, lx + 86, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
-            draw.text((lx + 5, ly + 2), tag, font=self.f_small_bold, fill=TEXT_PRIMARY)
+            if self._ar_labels is not None:
+                self._ar_labels.append((lx, ly, tag, col))
+            else:
+                _draw_rounded_rect(draw, (lx, ly, lx + 86, ly + 18), radius=4, fill=(11, 17, 32), outline=col, width=1)
+                draw.text((lx + 5, ly + 2), tag, font=self.f_small_bold, fill=TEXT_PRIMARY)
 
             prev_px = cur_px
 
@@ -1087,9 +1322,10 @@ class HUDRecorder:
 
         # Visible pause highlight chip on top-right of card
         vp_col = EMERALD if state.visible_pause_ms <= 2000 else (AMBER if state.visible_pause_ms <= 3500 else ROSE)
-        _draw_rounded_rect(draw, (x1 - 190, y0 + 5, x1 - 12, y0 + 26), radius=5, fill=(15, 23, 42), outline=vp_col, width=1)
+        pause_x = x1 - (204 if _show_clock_strip(state) else 190)
+        _draw_rounded_rect(draw, (pause_x, y0 + 5, x1 - 12, y0 + 26), radius=5, fill=(15, 23, 42), outline=vp_col, width=1)
         draw.text(
-            (x1 - 182, y0 + 9),
+            (pause_x + 8, y0 + 9),
             f"VISIBLE PAUSE: {state.visible_pause_ms:6.0f} ms",
             font=self.f_mono_bold,
             fill=vp_col,
@@ -1137,6 +1373,8 @@ class HUDRecorder:
         sg = state.subgoal_summary.strip() or "(idle)"
         if len(sg) > 64:
             sg = sg[:61] + "..."
+        if _show_clock_strip(state):
+            sg = _fit_text(sg, self.f_body_bold, x1 - x0 - 24)
         draw.text((x0 + 12, y0 + 26), sg, font=self.f_body_bold, fill=TEXT_PRIMARY)
 
         py = y0 + 50
@@ -1172,6 +1410,8 @@ class HUDRecorder:
 
                 draw.text((x0 + 18, py + 5), badge_txt, font=self.f_mono_bold, fill=badge_col)
                 draw.ellipse([x0 + 66, py + 7, x0 + 76, py + 17], fill=col)
+                if _show_clock_strip(state):
+                    pname = _fit_text(pname, self.f_mono_bold, 74)
                 draw.text((x0 + 82, py + 5), f"{idx + 1}.{pname:<8s}", font=self.f_mono_bold, fill=TEXT_PRIMARY)
 
                 pose_str = f"({pose[0]:+.2f},{pose[1]:+.2f},{pose[2]:+.2f})" if len(pose) >= 3 else ""
@@ -1248,9 +1488,12 @@ class HUDRecorder:
             draw.text((x1 - 155, y0 + 9), "LIBERO SUCCESS: NO", font=self.f_small_bold, fill=TEXT_SECONDARY)
 
         belief_txt = (state.belief or "(no belief yet)").replace("\n", " ").strip()
-        wrapped = textwrap.wrap(belief_txt, width=68)[:5]
+        rows = min(5, (y1 - y0 - 54) // 17)
+        wrapped = textwrap.wrap(belief_txt, width=68)[:rows]
         by = y0 + 30
         for line in wrapped:
+            if rows < 5:
+                line = _fit_text(line, self.f_body, x1 - x0 - 24)
             draw.text((x0 + 12, by), line, font=self.f_body, fill=TEXT_PRIMARY)
             by += 17
 
