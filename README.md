@@ -1,7 +1,7 @@
 # Robodive: Real-Time Zero-Oracle Robot-Use Agent Harness
 
 <p align="center">
-  <a href="https://visionchengzhuo.github.io/skydive-embodied-harness/"><img src="https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB.svg" alt="Project Page"/></a>
+  <a href="https://robodives.github.io/"><img src="https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB.svg" alt="Project Page"/></a>
   <a href="#zero-oracle-equivalence--adversarial-audits"><img src="https://img.shields.io/badge/Sim_Oracle-0%25_(Pure_RGB--D_+_Encoder_FK)-059669.svg" alt="Zero Sim Oracle"/></a>
   <a href="#unified-five-benchmark-evaluation"><img src="https://img.shields.io/badge/Unified_Codebase-5_Embodied_Benchmarks-4F46E5.svg" alt="5 Embodied Benchmarks"/></a>
   <a href="#unified-five-benchmark-evaluation"><img src="https://img.shields.io/badge/Dual_VLM-GPT--6.2_Astra_%7C_DeepSeek--V4.1--Flash-0891B2.svg" alt="Dual VLM"/></a>
@@ -41,7 +41,7 @@ The same unified pure-visual harness executing dual-arm manipulation with closed
 |---|---|---|
 | ![RoboDojo stack_blocks](cases/robodojo/stack_blocks_preview.gif) | ![RoboDojo cover_blocks](cases/robodojo/cover_blocks_preview.gif) | ![RoboDojo arrange_largest_number](cases/robodojo/arrange_largest_number_preview.gif) |
 
-> Browse the complete sanitized trace archive, high-resolution MP4 rollouts, disturbance recovery clips, and articulated-object demos in [**`cases/README.md`**](cases/README.md), or explore the interactive showcase on the [**Project Page**](https://visionchengzhuo.github.io/skydive-embodied-harness/).
+> Browse the complete sanitized trace archive, high-resolution MP4 rollouts, disturbance recovery clips, and articulated-object demos in [**`cases/README.md`**](cases/README.md), or explore the interactive showcase on the [**Project Page**](https://robodives.github.io/).
 
 ---
 
