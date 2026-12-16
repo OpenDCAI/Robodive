@@ -40,4 +40,4 @@ Each JSON bundle below includes verified run summaries together with complete pe
 
 ---
 
-Repository: [OpenDCAI/Robodive](https://github.com/OpenDCAI/Robodive) · Project Page: [robodives.github.io](https://robodives.github.io/)
+Repository: [OpenDCAI/Robodive](https://github.com/OpenDCAI/Robodive) · Project Page: [robodives.github.io](https://robodives.github.io/) · Core Contributors: [Yancheng Li](https://github.com/yanchengli3372637603-art), [Chengzhuo Tong](https://github.com/VisionChengzhuo), [Zhipeng Xu](https://github.com/ZhipengXx), [Lingfeng He](https://github.com/HHHLF)
