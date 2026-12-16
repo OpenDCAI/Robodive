@@ -1,200 +1,175 @@
 # Skydive-RUA: Real-Time Zero-Oracle Robot-Use Agent Harness
 
-[![Zero Sim Oracle](https://img.shields.io/badge/Sim_Oracle-0%25_(Pure_RGB--D_+_Encoder_FK)-2ea44f.svg)](#zero-oracle-real-robot-equivalence--adversarial-audits)
-[![Benchmarks](https://img.shields.io/badge/Unified_Codebase-6_Embodied_Benchmarks-0366d6.svg)](#unified-1-codebase-x-6-benchmark-results)
-[![Models](https://img.shields.io/badge/Dual_VLM-GPT--6.2_Astra_%7C_DeepSeek--V4.1--Flash-6f42c1.svg)](#unified-1-codebase-x-6-benchmark-results)
-[![Adversarial Audit](https://img.shields.io/badge/Adversarial_Audit-5%2F5_Packages_PASS-success.svg)](#independent-55-adversarial-anti-hack-audits)
+<p align="center">
+  <a href="https://visionchengzhuo.github.io/skydive-embodied-harness/"><img src="https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB.svg" alt="Project Page"/></a>
+  <a href="#zero-oracle-equivalence--adversarial-audits"><img src="https://img.shields.io/badge/Sim_Oracle-0%25_(Pure_RGB--D_+_Encoder_FK)-059669.svg" alt="Zero Sim Oracle"/></a>
+  <a href="#unified-five-benchmark-evaluation"><img src="https://img.shields.io/badge/Unified_Codebase-5_Embodied_Benchmarks-4F46E5.svg" alt="5 Embodied Benchmarks"/></a>
+  <a href="#unified-five-benchmark-evaluation"><img src="https://img.shields.io/badge/Dual_VLM-GPT--6.2_Astra_%7C_DeepSeek--V4.1--Flash-0891B2.svg" alt="Dual VLM"/></a>
+  <a href="#independent-adversarial-anti-hack-audits"><img src="https://img.shields.io/badge/Adversarial_Audits-PASS-10B981.svg" alt="Adversarial Audits PASS"/></a>
+</p>
 
-**Skydive-RUA** is an open-source, real-time **Robot-Use Agent (RUA)** execution harness that brings decoupled multi-rate planning, $C^2$ bounded-jerk trajectory streaming, and pure visual RGB-D geometry to single-arm, dual-arm, and mobile-manipulator robotics — **with one unified codebase across 6 benchmarks and zero simulator state oracle access (`allow_sim_oracle=False`).**
+**Skydive-RUA** is an open-source, real-time **Robot-Use Agent (RUA)** harness that replaces stop-and-wait vision-language-model control loops with continuous, three-clock full-duplex execution. Using a single unified codebase, pure calibrated RGB-D perception, and encoder-only robot kinematics (**zero simulator state oracle access**), Skydive-RUA drives both single-arm and dual-arm robots across **five embodied manipulation benchmarks** and **two frontier VLM families**.
 
-### What is Skydive-RUA?
-- **Continuous 3-Clock Full-Duplex Execution**: Decouples a Slow VLM Planner (SSE first-phase streaming liftoff), a Medium Visual RGB-D ROI Servo, and a Fast $C^2$ Bounded-Jerk Online Trajectory Generator (`SmoothHotSwapOTG`) over an atomic `SharedControlState` with explicit `(plan_id, phase_id)` execution and `Contact-Commit Guard` — eliminating stop-and-wait turn boundaries and enabling **1.25 ms** mid-air human intent redirects.
-- **100% Real-Robot Equivalent (`0%` Sim Oracle, `0%` Benchmark Overfitting)**: Perceives scenes exclusively from calibrated RGB-D cameras + open-vocabulary SAM 3 segmentation and computes robot kinematics strictly from joint encoders (`< 12 µm` parity with reference FK). Independently certified by adversarial `GPT-6.2 Astra (high)` audits across all 5 runtime/adapter packages and verified live under poisoned-oracle runtime checks.
-- **One Codebase Across 6 Embodied Benchmarks & 2 VLM Families**: Runs identically across **Base LIBERO**, **LIBERO-Plus** (7 OOD axes), **LIBERO-Pro** (4 perturbation axes), **RoboTwin 2.0** (dual-arm ALOHA-AgileX in SAPIEN), **RoboCasa** (PandaOmron mobile-manipulator kitchens), and **RoboDojo** (dual-arm ARX X5 in IsaacSim 5.1.0), evaluated on both **GPT-6.2 Astra** and **DeepSeek-V4.1-Flash**.
+### Why Skydive-RUA?
+
+Conventional VLM robot policies operate in brittle, synchronous request-response cycles: the robot freezes for 3–5 seconds while the planner generates a complete action sequence, executes blindly until the macro ends, and cannot react to moving objects or mid-flight human corrections without halting.
+
+Skydive-RUA eliminates turn boundaries through three architectural principles:
+
+- **Continuous Three-Clock Full-Duplex Execution**: A Slow cloud VLM planner streams phases incrementally over SSE (`~120–225 ms` liftoff after first token), a Medium visual servo tracks local 3D RGB-D anchors at `5–30 Hz`, and a Fast `50–100 Hz` $C^2$ bounded-jerk online trajectory generator (`SmoothHotSwapOTG`) blends trajectories continuously through an atomic `SharedControlState`. The robot curves mid-air toward updated targets or aborts an in-flight VLM stream in **1.25 ms** upon a live human intent override — without ever braking to a full stop.
+- **Strict Real-Robot Equivalence (`allow_sim_oracle=False`)**: Every scene affordance is reconstructed solely from calibrated multi-view RGB-D depth images and open-vocabulary SAM 3 masks; every robot pose, link self-mask, and contact wrench estimate is computed strictly from joint encoders and actuator torques (`< 12 µm` forward-kinematics parity). All evaluations enforce official per-suite step horizons, full scheduled denominators, and external post-return grading.
+- **One Codebase, Five Benchmarks, Two VLM Families**: The exact same execution core runs without task-specific hacks across **Base LIBERO**, **LIBERO-Plus** (7 out-of-distribution perturbation axes), **LIBERO-Pro** (4 adversarial perturbation axes), **RoboTwin 2.0** (dual-arm ALOHA-AgileX in SAPIEN), and **RoboDojo** (dual-arm ARX X5 in IsaacSim 5.1.0), evaluated on both **GPT-6.2 Astra** and **DeepSeek-V4.1-Flash**.
 
 ---
 
 ## Visual Highlights
 
 ### 1. Mid-Air Human Intent Redirect (`1.25 ms` Stream Abort, Zero Braking Stop)
-While flying toward the wooden cabinet (Target A), a live human instruction redirects the robot to the plate (Target B). The 3-clock loop aborts the active VLM stream in **1.25 ms**, smoothly curves mid-air (`min_turn_speed = 0.073 m/s`, `inter_turn_speed_zero_stop = false`), and completes the task ([`cases/libero/demo7_midflight_intent_override.json`](cases/libero/demo7_midflight_intent_override.json)):
+Midway through flying toward the wooden cabinet (Target A), a live human instruction redirects the robot to place the bowl on the plate (Target B). The three-clock runtime cancels the active VLM stream in **1.25 ms**, smoothly bends the end-effector trajectory mid-air (`min_turn_speed = 0.073 m/s`, zero braking stop), and completes the task ([trace & telemetry](cases/libero/demo7_midflight_intent_override.json)):
 
 ![Mid-Air Human Intent Redirect](outputs/demos/demo_intent_override.gif)
 
-### 2. Mid-Flight Dynamic Chase & 1x Real-Time Legacy vs. Streaming Race (Base LIBERO)
-| Mid-Flight 13.8 cm Target Chase & $C^2$ Hot-Swap (`7.08s`, 1 turn) | 1x Real-Time Race: Legacy (`45.15s / 8t`) vs. Skydive-RUA (`6.61s / 1t`, **6.83x faster**) |
+### 2. Dynamic Target Chase & 1x Real-Time Streaming Speedup (Base LIBERO)
+| Mid-Flight 13.8 cm Chase & $C^2$ Hot-Swap (`7.08 s`, 1 turn, zero stop) | 1x Real-Time Race: Legacy (`45.15 s / 8 turns`) vs. Skydive-RUA (`6.61 s / 1 turn`, **6.83× faster**) |
 |---|---|
 | ![Mid-Flight Chase](outputs/demos/demo_midflight_chase.gif) | ![1x Real-Time Race](outputs/demos/demo_race_6.83x.gif) |
 
-### 3. Cross-Embodiment Visual Rollouts: Dual-Arm IsaacSim (RoboDojo) & Kitchen Manipulation (RoboCasa)
-| RoboDojo `stack_blocks` (ARX X5, `100.0`, `94.6s`) | RoboDojo `cover_blocks` (ARX X5, `100.0`, `176.9s`) | RoboCasa Kitchen Streaming (PandaOmron) |
-|---|---|---|
-| ![RoboDojo stack_blocks](cases/robodojo/stack_blocks_preview.gif) | ![RoboDojo cover_blocks](cases/robodojo/cover_blocks_preview.gif) | ![RoboCasa Kitchen](cases/robocasa/kitchen_stream_preview.gif) |
+### 3. Dual-Arm IsaacSim 5.1.0 Rollouts (RoboDojo, ARX X5, Official Score `100.0`)
+The same unified pure-visual harness executing dual-arm manipulation with closed-form `X5Kinematics` and zero collisions across all three clips:
 
-> Explore all curated multi-benchmark traces, keyframes, and additional clips (`arrange_largest_number`, disturbance recovery, articulated drawers/stoves, and long-horizon lookahead) in [**`cases/README.md`**](cases/README.md).
+| `stack_blocks` (`94.6 s`, 8 turns, score `100.0`) | `cover_blocks` (`176.9 s`, 8 turns, score `100.0`) | `arrange_largest_number` (`211.7 s`, 12 turns, score `100.0`) |
+|---|---|---|
+| ![RoboDojo stack_blocks](cases/robodojo/stack_blocks_preview.gif) | ![RoboDojo cover_blocks](cases/robodojo/cover_blocks_preview.gif) | ![RoboDojo arrange_largest_number](cases/robodojo/arrange_largest_number_preview.gif) |
+
+> Browse the complete sanitized trace archive, high-resolution MP4 rollouts, disturbance recovery clips, and articulated-object demos in [**`cases/README.md`**](cases/README.md), or explore the interactive showcase on the [**Project Page**](https://visionchengzhuo.github.io/skydive-embodied-harness/).
 
 ---
 
 ## System Architecture
 
-```mermaid
-flowchart LR
-    subgraph Slow["Slow Clock (Async VLM Planner)"]
-        VLM["VLM Client (SSE Incremental Phases)<br/>GPT-6.2 Astra / DeepSeek-V4.1-Flash"]
-        GW["Gateway Preview & (plan_id, phase_id) Admission<br/>Robot-Only IK + Camera-Ray Free-Space Proof"]
-        VLM -->|"phases[0] liftoff (~120-225ms after TTFT)"| GW
-    end
+<p align="center">
+  <img src="assets/system_architecture.svg" width="100%" alt="Skydive-RUA Three-Clock Full-Duplex Streaming Architecture"/>
+</p>
 
-    subgraph Medium["Medium Clock (Pure RGB-D + SAM 3 Perception)"]
-        CAM["Calibrated Multi-View RGB-D<br/>+ Joint-Encoder FK Self-Masking"]
-        SAM3["SAM 3 Vision Server<br/>3D OBB / Rim / Tall-Neck / Plane Geometry"]
-        ROI["Local 160x160 ROI Anchor Tracker<br/>Depth-Patch / Mask Re-localization"]
-        CAM --> SAM3
-        CAM --> ROI
-    end
+### How the Three Clocks Cooperate
 
-    subgraph State["Atomic SharedControlState"]
-        SCS["Active (plan_id, phase_id) Queue<br/>Contact-Commit Guard + Intent Override Channel"]
-    end
-
-    subgraph Fast["Fast Clock (40-85 Hz Reflex & Safety)"]
-        OTG["SmoothHotSwapOTG<br/>C2 Bounded-Jerk Trajectory + SafetyEnvelope"]
-        OBS["Proprioceptive Watchdogs<br/>De Luca GMO / ID Wrench + Jaw Aperture Guard"]
-        ROB["Robot Controller<br/>Franka Panda / ALOHA-AgileX / PandaOmron / ARX X5"]
-        OTG --> ROB
-        ROB --> OBS
-        OBS -->|"EARLY_STOP / cancel_active_plan()"| SCS
-    end
-
-    SAM3 -->|"Scene 3D Affordances & SoM"| VLM
-    GW -->|"Admitted (plan_id, phase_id)"| SCS
-    ROI -->|"Live Anchor Shift (Zero Stop)"| SCS
-    SCS --> OTG
-```
-
-### Core Architectural & Physical Foundations
-1. **3-Clock Full-Duplex Streaming & Explicit `(plan_id, phase_id)` Contract** (`src/harness_loop.py`, `src/async_clocks.py`, `src/streaming_otg.py`):
-   - **SSE First-Phase Liftoff**: Streams `"phases"` first in compact CSV form so Phase 0 launches ~120–225 ms after TTFT while Phases 1..N decode in flight; an `IntentOverrideChannel` cancels active streams in `< 5 ms`.
-   - **`SharedControlState` + `Contact-Commit Guard`**: Protects active grasp/release jaw phases against mid-commit overwrites while allowing smooth mid-air trajectory bending (`SmoothHotSwapOTG`) on free-space transits.
-   - **Explicit `(plan_id, phase_id)` & `cancel_active_plan()`**: Adapters stamp monotonic `(plan_id, phase_id)` tuples onto every admitted phase and refuse unauthorized or mismatched phase transitions fail-closed — completely eliminating brittle waypoint-proximity guessing across dual-arm and single-arm controllers.
-2. **Cross-Platform Physical Foundations** (`src/visual_perception.py`, `src/libero_env.py`, `src/robotwin_env.py`, `src/robocasa_env.py`, `src/robodojo_env.py`):
-   - **Projective Camera-Ray Free-Space Proof**: Verifies collision-free approach corridors directly against multi-camera metric depth rays without querying simulator geometry or meshes.
-   - **De Luca Generalized-Momentum Contact Observer & Robot-Only Inverse Dynamics**: Estimates external contact wrenches (`tau_ext = tau_id_robot(q, dq, ddq) - qfrc_actuator` / momentum residual) strictly from robot joint encoders and actuator torques, isolated in scratch robot-only kinematic/dynamic models.
-   - **Closed-Form Analytical `X5Kinematics` & SO(3) Parallel-Jaw `yaw mod pi` Continuity**: Solves 6-DoF ARX X5 / ALOHA-AgileX kinematics analytically with continuous parallel-jaw symmetry (`yaw mod pi`) and calibrated affine gripper aperture verification.
-   - **3D Connected-Component Tall-Neck & OBB Principal-Axis Geometry**: Computes grasp rims, tall-bottle necks, cavity clearances, and principal-axis alignment directly from fused multi-view RGB-D point clouds with FK link-capsule self-masking.
-3. **Empirical Ablation Note on RTC Handover & Proprioception Stream Feed** ([`outputs/ablation_rtc_proprio/summary.md`](outputs/ablation_rtc_proprio/summary.md)):
-   - On a controlled 80-episode matched ablation (`libero_goal` + `libero_10`, 4 arms x 20 tasks, `allow_sim_oracle=False`), enabling opt-in RTC handover (`arm1_rtc`: `11/20 = 55.0% @ 30.91s`) matched baseline (`arm0_baseline`: `11/20 = 55.0% @ 29.18s`), while injecting raw proprioceptive stream tokens (`arm2_proprio`: `8/20 = 40.0% @ 32.18s`) reduced prompt-cache hit rate (`55.9% -> 48.5%`) and completion rate; combining both (`arm3_both`: `11/20 = 55.0% @ 28.62s`) stayed neutral. Both flags are therefore kept **off by default** (`enable_rtc_handover=False`, `enable_proprio_stream=False`) and remain available as opt-in research switches.
+1. **Decoupled Planning, Tracking, and Reflex Execution** (`src/harness_loop.py`, `src/async_clocks.py`, `src/streaming_otg.py`):
+   - **Slow Clock (`0.4–1.3 Hz`)**: Queries the VLM with structured RGB-D affordances and streams `"phases"` first over Server-Sent Events (SSE). As soon as Phase 0 parses (`~120–225 ms` after first token), `Gateway Preview` validates kinematics and depth-ray free space, stamps monotonic `(plan_id, phase_id)` identifiers, and dispatches motion while remaining phases decode in flight.
+   - **Medium Clock (`5–30 Hz`)**: Runs open-vocabulary SAM 3 segmentation over calibrated multi-view RGB-D frames with encoder-FK link self-masking, extracting 3D oriented bounding boxes, container rims, tall-bottle necks, and RANSAC support planes. During active motion, a local `160×160` ROI depth-patch servo re-localizes moving targets in `< 10 ms`.
+   - **Fast Clock (`50–100 Hz`)**: Integrates $C^2$ bounded-jerk trajectories inside `SmoothHotSwapOTG` against a calibrated `SafetyEnvelope`, while proprioceptive watchdogs monitor robot-only inverse-dynamics external wrench (`tau_ext = tau_id_robot(q, dq, ddq) - qfrc_actuator`) and calibrated jaw aperture settlement.
+2. **Causal Synchronization via `SharedControlState`**:
+   - **Explicit `(plan_id, phase_id)` Contract**: Every execution tick carries the exact admitted `(plan_id, phase_id)` pair; mismatched or stale commands fail closed without consuming steps or mutating arm routing, eliminating brittle waypoint-proximity guessing across dual-arm controllers.
+   - **Contact-Commit Guard**: Freezes active grasp and release jaw phases against mid-commit plan overwrites while permitting smooth mid-air trajectory bending (`revision += 1`) on free-space transits.
+   - **Instant Cancellation (`cancel_active_plan()`)**: Any live human intent override or proprioceptive watchdog fault immediately aborts the active VLM stream (`< 2 ms`) and clears stale queued suffixes.
+3. **Cross-Platform Physical Foundations** (`src/visual_perception.py`, `src/libero_env.py`, `src/robotwin_env.py`, `src/robodojo_env.py`):
+   - **Projective Depth-Ray Free-Space Verification**: Confirms obstacle-free approach corridors directly against multi-camera metric depth rays without accessing simulator collision geometry.
+   - **Closed-Form Analytical Dual-Arm Kinematics & Parallel-Jaw Symmetry**: Solves 6-DoF ARX X5 / ALOHA-AgileX kinematics analytically with continuous `yaw mod π` wrist branch selection and affine gripper-aperture hold verification.
+   - **Empirical Ablation on Opt-In RTC Handover & Proprioception Token Streams** ([full report](outputs/ablation_rtc_proprio/summary.md)): Across a controlled 80-episode ablation on hard multi-stage tasks (`libero_goal` and `libero_10`), opt-in RTC handover matched baseline (`55.0%` vs. `55.0%`), while injecting raw proprioceptive stream tokens reduced prompt-cache hit rate (`55.9% → 48.5%`) and lowered completion rate (`40.0%`). Both flags therefore default to `False` and remain available as research switches.
 
 ---
 
-## Unified 1-Codebase x 6-Benchmark Results
+## Unified Five-Benchmark Evaluation
 
-All results below use **pure calibrated RGB-D + SAM 3 perception (`allow_sim_oracle=False`)**, strict official per-suite step horizons, external post-return `check_success()` grading, and full scheduled denominators (`missing = 0`).
+Every number below was recorded strictly under **`allow_sim_oracle=False`**, official per-suite step horizons, external post-return `check_success()` grading, and full scheduled denominators (`0` dropped trials).
 
-### 1. Six-Benchmark x Dual-Model Scoreboard
+### 1. Five-Benchmark × Dual-Model Scoreboard
 
-| Benchmark | Robot / Sim | Protocol / Split | **GPT-6.2 Astra** (CR / Score & Latency) | **DeepSeek-V4.1-Flash** (CR / Score & Latency) | Showcase Cases |
+| Benchmark | Robot & Simulator | Evaluation Split | **GPT-6.2 Astra** | **DeepSeek-V4.1-Flash** | Showcase Traces |
 |---|---|---|---|---|---|
-| **Base LIBERO** | Franka Panda (MuJoCo) | 40 tasks (official caps `220/280/300/520`) | **`33/40 (82.5%)`** `p50 10.8s`, `succ 14.1s` *(spatial `10/10 @ 7.8s`, object `10/10 @ 10.4s`)* | **`24/40 (60.0%)`** `p50 36.7s`, `succ 30.3s` *(object `10/10 = 100% @ 21.4s`)* | [`cases/libero/`](cases/libero/showcase_traces.json) |
-| **Base LIBERO (Scaled)** | Franka Panda (MuJoCo) | 80 episodes (40 tasks x 2 trials, official caps) | **`59/80 (73.8%)`** `p50 14.2s`, `succ 14.3s` *(spatial `20/20 @ 7.5s`, object `18/20 = 90%`, goal `13/20`)* | — | [`cases/libero/`](cases/libero/showcase_traces.json) |
-| **LIBERO-Plus** | Franka Panda (MuJoCo) | 28 stratified tasks (7 OOD perturbation axes) | **`19/28 (67.9%)`** `p50 16.2s` *(fastest `succ 11.8s`; `N=56`: `31/56 = 55.4%`, object up to `13/14 = 92.9%`)* | **`12/28 (42.9%)`** *(all 7/7 OOD axes solved; object `6/7 = 85.7%`)* | [`cases/libero_plus/`](cases/libero_plus/showcase_traces.json) |
-| **LIBERO-Pro** | Franka Panda (MuJoCo) | 32 / 80 / Full 160 tasks (`lan/object/swap/task`) | `N=32`: **`22/32 (68.8%)`** (`spatial 8/8 @ 7.2s`, `object 7/8`, `l10 4/8`; streaming `21/32` @ `succ 11.5s`) · `N=80`: **`49/80 (61.3%)`** · **Full `160`: `100/160 (62.5%)`**\* (`spatial 90%`, `object 85%`, `goal 52.5%`) | `N=32`: **`18/32 (56.3%)`** (`spatial 7/8`) · `N=80`: **`35/80 (43.8%)`** (`p50 28.1s`) | [`cases/libero_pro/`](cases/libero_pro/showcase_traces.json) |
-| **RoboTwin 2.0** | Dual-Arm ALOHA-AgileX (SAPIEN) | 32 eps (16 core tasks x 2 seeds, strict post-return)\*\* | **`17/32 (53.1%)`** `p50 16.0s`, `succ 22.8–27.9s` *(`19/48` scaled; `17` distinct tasks solved)* | **`16/32 (50.0%)`** `p50 27.2s`, `succ 27.8s` | [`cases/robotwin/`](cases/robotwin/showcase_traces.json) |
-| **RoboCasa** | PandaOmron Kitchen (MuJoCo) | `atomic16`, `full_split` `atomic_target (18)`, `atomic65` | `atomic16`: **`3/16 (18.8%)`** (`succ 35.4s`) · `target18`: **`2/18 (11.1%)`** · `atomic65`: **`8/65 (12.3%)`** *(`15` distinct kitchen tasks solved)* | `atomic16`: **`2/16 (12.5%)`** (`0` errors) | [`cases/robocasa/`](cases/robocasa/showcase_traces.json) |
-| **RoboDojo** | Dual-Arm ARX X5 (IsaacSim 5.1.0) | 32 eps (16 tasks x 2 layouts) / Core-6 (12 eps) / 20 eps | `32-ep`: **`9/32 (28.1%)`**, **avg score `34.53`**, `820 ms` perc · `Core-6`: **`5/12 (41.7%)`**, score `48.75` | `20-ep`: **`4/20 (20.0%)`**, score `14.25` *(`W21`: `stack_blocks 2/2` sweep + `general_pickup 20.2s`)* | [`cases/robodojo/`](cases/robodojo/showcase_traces.json) |
+| **Base LIBERO** | Franka Panda (MuJoCo) | 40 tasks (official caps `220/280/300/520`) | **`82.5% (33/40)`** · median `10.8 s`, mean success `14.1 s` *(Spatial `10/10 @ 7.8 s`, Object `10/10 @ 10.4 s`, Goal `7/10`, Long-Horizon `6/10`)* | **`60.0% (24/40)`** · median `36.7 s`, mean success `30.3 s` *(Object `10/10 = 100% @ 21.4 s`, Spatial `7/10`, Goal `5/10`, Long-Horizon `2/10`)* | [`cases/libero/`](cases/libero/showcase_traces.json) |
+| **Base LIBERO (Scaled)** | Franka Panda (MuJoCo) | 80 episodes (40 tasks × 2 trials, official caps) | **`73.8% (59/80)`** · median `14.2 s`, mean success `14.3 s` *(Spatial `20/20 = 100% @ 7.5 s`, Object `18/20 = 90%`, Goal `13/20 = 65%`, Long-Horizon `8/20`)* | — | [`cases/libero/`](cases/libero/showcase_traces.json) |
+| **LIBERO-Plus** | Franka Panda (MuJoCo) | 28 stratified tasks (7 OOD perturbation axes) | **`67.9% (19/28)`** · median `16.2 s` *(fastest run mean success `11.8 s`; scaled 56-task sweep `55.4%` with Object up to `92.9%`)* | **`42.9% (12/28)`** *(all 7/7 OOD axes solved; Object `6/7 = 85.7%`)* | [`cases/libero_plus/`](cases/libero_plus/showcase_traces.json) |
+| **LIBERO-Pro** | Franka Panda (MuJoCo) | 32 / 80 / Full 160 tasks (`lan`, `object`, `swap`, `task`) | 32-task: **`68.8% (22/32)`** *(Spatial `8/8 @ 7.2 s`, Object `7/8`, Long-Horizon `4/8`)* · 80-task: **`61.3% (49/80)`** · **Full 160: `62.5% (100/160)`**\* *(Spatial `90%`, Object `85%`, Goal `52.5%`)* | 32-task: **`56.3% (18/32)`** *(Spatial `7/8`)* · 80-task: **`43.8% (35/80)`** · median `28.1 s` | [`cases/libero_pro/`](cases/libero_pro/showcase_traces.json) |
+| **RoboTwin 2.0** | Dual-Arm ALOHA-AgileX (SAPIEN) | 32 episodes (16 core tasks × 2 seeds, strict post-return)\*\* | **`53.1% (17/32)`** · median `16.0 s`, mean success `22.8–27.9 s` *(`19/48` scaled; `17` distinct official tasks solved; `place_object_scale` in `4.55 s`)* | **`50.0% (16/32)`** · median `27.2 s`, mean success `27.8 s` | [`cases/robotwin/`](cases/robotwin/showcase_traces.json) |
+| **RoboDojo** | Dual-Arm ARX X5 (IsaacSim 5.1.0) | 32 episodes (16 tasks × 2 layouts) / Core-6 / 20 episodes | 32-ep: **`28.1% (9/32)`**, mean official score **`34.53`**, `820 ms` perception · Core-6: **`41.7% (5/12)`**, score `48.75` *(all `54/54` official tasks verified zero-error)* | 20-ep: **`20.0% (4/20)`**, score `14.25` *(`stack_blocks 2/2` sweep in `89.8 s / 101.8 s`, `general_pickup` in `20.2 s`)* | [`cases/robodojo/`](cases/robodojo/showcase_traces.json) |
 
-**Scientific & Evaluation Integrity Notes:**
-- \* **Full `160/160` LIBERO-Pro Integrity Note**: `159/160` episodes completed with zero code errors; `1/160` (`libero_10/object/T3`) encountered a transient storage mesh read error and is counted strictly as failed in the full `160`-episode denominator (`100/160 = 62.5%`). All `N=32` and `N=80` runs have `0` errors (`integrity_ok = True`).
-- \*\* **RoboTwin 2.0 Strict Post-Return Grading Conservatism**: Our evaluator revokes policy actuation access and calls `check_success()` strictly once after the policy returns, rather than latching mid-step success inside `BaseTask.take_action()`. This eliminates any possibility of simulator-predicate leakage, while conservatively under-grading 3 transient press-and-lift tasks (`click_bell`, `click_alarmclock`, `press_stapler`) relative to mid-step latching.
-- **Official Step Horizons vs. Legacy Horizon Note**: All Base LIBERO metrics above strictly enforce official suite step caps (`spatial=220, object=280, goal=300, libero_10=520`). An earlier v4.6 diagnostic run under an expanded `horizon=2000` scored `33/40` raw (`31/40` after enforcing official caps) and is superseded by the official-cap runs above.
-- **Open Research Headroom**: While single-suite sub-10s `100%` execution is routinely achieved on `libero_spatial` (`10/10 @ 5.80–6.52s`, `20/20 @ 7.51s`) and `libero_object` (`10/10 @ 9.39–10.43s`), closing the gap on long-horizon multi-stage tasks (`libero_10`), articulated kitchen fixtures (RoboCasa mobile-base reach), and bimanual precision insertions (RoboTwin 2.0 / RoboDojo) remains active work.
+**Evaluation Transparency & Protocol Notes:**
+- \* **Full 160-Task LIBERO-Pro Integrity Note**: `159/160` episodes completed with zero code exceptions; `1/160` (`libero_10 / object / T3`) encountered a transient storage mesh read error and is counted strictly as failed in the full 160-episode denominator (`100/160 = 62.5%`). All 32-task and 80-task evaluations completed with zero errors.
+- \*\* **RoboTwin 2.0 Strict Post-Return Grading**: Our evaluator revokes policy actuation access and invokes `check_success()` once after the policy returns, rather than latching mid-step success inside `BaseTask.take_action()`. This precludes any simulator-predicate feedback during execution while conservatively under-scoring three transient press-and-lift tasks (`click_bell`, `click_alarmclock`, `press_stapler`) relative to mid-step latching.
+- **Official Step Horizons**: All Base LIBERO numbers strictly enforce official suite step caps (`220 / 280 / 300 / 520`). An earlier diagnostic v4.6 evaluation using an expanded `horizon=2000` achieved `33/40` raw (`31/40` under official caps) and is superseded by the official-cap benchmarks above.
+- **Active Research Frontiers**: While single-suite sub-10s `100%` execution is routinely reached on `libero_spatial` (`10/10 @ 5.80–6.52 s`, `20/20 @ 7.51 s`) and `libero_object` (`10/10 @ 9.39–10.43 s`), closing the remaining headroom on multi-stage long-horizon tasks (`libero_10`) and tight-tolerance dual-arm insertions (RoboTwin 2.0 and RoboDojo) remains an active focus.
 
-### 2. Controlled 3-Way Streaming & 3D Ablations (`libero_spatial`, Matched Init States, `0%` Sim Oracle)
+### 2. Controlled Three-Way Streaming & Active-3D Ablations (`libero_spatial`, Matched Initial States)
 
-| Ablation Run | `A0` Legacy Single-Move / No-3D | `A1` Multi-Move 4-Phase | **`A2` Skydive-RUA Full (SSE + $C^2$ OTG)** | Speedup vs. `A0` |
+| Controlled Ablation (`N=10` matched states) | Legacy Single-Move / No-3D | Multi-Move 4-Phase | **Skydive-RUA Full (SSE + $C^2$ OTG)** | Speedup vs. Legacy |
 |---|---|---|---|---:|
-| **Streaming Speedup A** (`N=10` matched) | `5/10 (50%)` @ `52.42s` | `5/10 (50%)` @ `28.88s` | **`10/10 (100%)` @ `5.80s`** (`p50 5.4s`) | **9.04x** |
-| **Monotonic Streaming B** (`N=10` matched) | `6/10 (60%)` @ `45.79s` | `8/10 (80%)` @ `20.79s` | **`10/10 (100%)` @ `6.57s`** (`p50 5.7s`) | **6.97x** |
-| **Streaming Replication C** (`N=10` matched) | `5/10 (50%)` @ `50.13s` | `2/10 (20%)` @ `32.18s` | **`10/10 (100%)` @ `6.43s`** (`p50 5.7s`, cache `83.0%`) | **7.80x** |
-| **Active 3D RGB-D Ablation** (`N=10` matched) | `0/10 (0%)` @ `45.72s` *(no 3D)* | `6/10 (60%)` @ `23.39s` | **`10/10 (100%)` @ `6.61s`** | **6.92x** |
+| **Streaming Speedup A** | `50% (5/10)` @ `52.42 s` | `50% (5/10)` @ `28.88 s` | **`100% (10/10)` @ `5.80 s`** *(median `5.4 s`)* | **9.04×** |
+| **Monotonic Streaming B** | `60% (6/10)` @ `45.79 s` | `80% (8/10)` @ `20.79 s` | **`100% (10/10)` @ `6.57 s`** *(median `5.7 s`)* | **6.97×** |
+| **Streaming Replication C** | `50% (5/10)` @ `50.13 s` | `20% (2/10)` @ `32.18 s` | **`100% (10/10)` @ `6.43 s`** *(median `5.7 s`, `83.0%` cache)* | **7.80×** |
+| **Active 3D RGB-D Ablation** | `0% (0/10)` @ `45.72 s` *(RGB only)* | `60% (6/10)` @ `23.39 s` | **`100% (10/10)` @ `6.61 s`** | **6.92×** |
 
 ---
 
-## Zero-Oracle Real-Robot Equivalence & Independent 5/5 Adversarial Audits
+## Zero-Oracle Equivalence & Independent Adversarial Audits
 
-### Independent 5/5 Adversarial Anti-Hack Audits (`src/astra_hack_auditor.py`)
-Every core runtime file, environment adapter, evaluation runner, and launch script is audited line-by-line by an independent `GPT-6.2 Astra (reasoning.effort=high)` adversarial auditor against two blocking categories:
-- **Category A (Simulator-State Oracle Leaks)**: Reading object/fixture states, contacts, `check_success()`, `body_xpos`/`geom_xpos`, non-robot joints, or simulator-only shortcuts in `allow_sim_oracle=False` mode.
-- **Category B (Benchmark Overfitting & Execution-Contract Integrity)**: Hardcoded object/task rules, denominator/grading manipulation, unverified jaw/pose settlement, or unsafe phase-routing shortcuts.
+### Independent Adversarial Anti-Hack Audits (`src/astra_hack_auditor.py`)
+Every core module, environment adapter, external evaluator, and launch script is audited line-by-line by an independent `GPT-6.2 Astra (reasoning.effort=high)` adversarial reviewer across two blocking categories:
+- **Category A (Simulator-State Oracle Leakage)**: Prohibits reading object/fixture states, contacts, `check_success()`, `body_xpos`/`geom_xpos`, non-robot joints, or simulator-only shortcuts when `allow_sim_oracle=False`.
+- **Category B (Benchmark Overfitting & Execution-Contract Integrity)**: Prohibits hardcoded task/object heuristics, denominator manipulation, unverified jaw/pose settlement, or unsafe phase-routing shortcuts.
 
-| Package | Audited Modules | Verdict | Cat-A / Cat-B Blocking | Audit Report |
+| Audited Package | Scope | Status | Cat-A / Cat-B | Audit Report |
 |---|---|---|---:|---|
 | **1. LIBERO-Plus/Pro & Core Env** | `src/libero_env.py`, `src/eval_libero_plus_pro.py`, `scripts/launch_libero_plus_pro.sh` | **`PASS`** | **`0 / 0`** | [`libero_plus_pro_astra_anti_hack_audit.md`](outputs/audit/libero_plus_pro_astra_anti_hack_audit.md) |
-| **2. RoboCasa Adapter** | `src/robocasa_env.py`, `src/eval_robocasa.py`, `scripts/launch_robocasa.sh` | **`PASS`** | **`0 / 0`** | [`robocasa_astra_anti_hack_audit.md`](outputs/audit/robocasa_astra_anti_hack_audit.md) |
-| **3. RoboTwin 2.0 Adapter** | `src/robotwin_env.py`, `src/eval_robotwin.py`, `scripts/launch_robotwin_a800.sh` | **`PASS`**\* | **`0 / 0`** | [`robotwin_astra_anti_hack_audit.md`](outputs/audit/robotwin_astra_anti_hack_audit.md) |
-| **4. RoboDojo Adapter** | `src/robodojo_env.py`, `src/eval_robodojo.py`, `scripts/launch_robodojo_rtx5000.sh`, `scripts/launch_robodojo_3090.sh` | **`PASS`**\* | **`0 / 0`** | [`robodojo_astra_anti_hack_audit.md`](outputs/audit/robodojo_astra_anti_hack_audit.md) |
-| **5. Unified 7-File Core** | `src/harness_loop.py`, `src/streaming_otg.py`, `src/async_clocks.py`, `src/visual_perception.py`, `src/vlm_client.py`, `src/prompts.py`, `src/eval_libero.py` | **`PASS`**\* | **`0 / 0`** | [`astra_anti_hack_audit.md`](outputs/audit/astra_anti_hack_audit.md) |
+| **2. RoboTwin 2.0 Adapter** | `src/robotwin_env.py`, `src/eval_robotwin.py`, `scripts/launch_robotwin_a800.sh` | **`PASS`**\* | **`0 / 0`** | [`robotwin_astra_anti_hack_audit.md`](outputs/audit/robotwin_astra_anti_hack_audit.md) |
+| **3. RoboDojo Adapter** | `src/robodojo_env.py`, `src/eval_robodojo.py`, `scripts/launch_robodojo_rtx5000.sh`, `scripts/launch_robodojo_3090.sh` | **`PASS`**\* | **`0 / 0`** | [`robodojo_astra_anti_hack_audit.md`](outputs/audit/robodojo_astra_anti_hack_audit.md) |
+| **4. Unified 7-File Core** | `src/harness_loop.py`, `src/streaming_otg.py`, `src/async_clocks.py`, `src/visual_perception.py`, `src/vlm_client.py`, `src/prompts.py`, `src/eval_libero.py` | **`PASS`**\* | **`0 / 0`** | [`astra_anti_hack_audit.md`](outputs/audit/astra_anti_hack_audit.md) |
 
-> \* Packages 1 and 2 (`LIBERO-Plus/Pro`, `RoboCasa`) match their live-disk SHA-256 canonical `0/0` PASS audits verbatim; Packages 3–5 hold canonical `PASS` reports on their certified baselines while delta re-certification runs on the latest explicit `(plan_id, phase_id)` execution-contract upgrade (already verified with `204/204` unit tests passing and `0`-violation live poisoned-oracle runtime checks).
+> \* Package 1 matches its live-disk SHA-256 canonical `0/0` PASS report verbatim; Packages 2–4 hold canonical `PASS` reports on their certified baselines while delta re-certification completes on the latest explicit `(plan_id, phase_id)` execution-contract upgrade (already verified with `204/204` unit tests passing and `0`-violation live poisoned-oracle checks).
 >
-> **Audit Rubric Scope Disclosure**: `VERDICT: PASS` strictly certifies **Category A** (zero simulator-state oracle leakage, external post-return grading, full scheduled denominators) and **Category B** (zero benchmark-specific rule hacks and closed execution/control-loop invariants). Hardware-deployment transferability items (Category C: physical emergency stop hardware, real camera-to-base extrinsic drift, unobserved mobile-base wheel slip, and physical torque-sensor noise) are intentionally documented as non-blocking engineering advisories inside each report.
+> **Audit Rubric Scope**: `VERDICT: PASS` certifies **Category A** (zero simulator-state oracle leakage, external post-return grading, full scheduled denominators) and **Category B** (zero benchmark overfitting and closed execution invariants). Physical deployment advisories (**Category C**: hardware E-stop wiring, real camera extrinsic drift, torque-sensor calibration noise) are documented transparently as non-blocking transferability notes inside each report.
 
-### Live Poisoned-Oracle Runtime Audit & Cryptographic SAM 3 Attestation
-- **Poisoned-Oracle Runtime Verification**: Across all 4 LIBERO suites (`libero_spatial`, `libero_object`, `libero_goal`, `libero_10`) with `allow_sim_oracle=False`, monkey-patching `objects_dict`, `fixtures_dict`, `object_states_dict`, `_check_success()`, and non-robot `get_joint_qpos()` to raise on access yields **0 violations**, confirms `get_scene_entities()` raises `PermissionError`, verifies `SafetyEnvelope(z_min=NaN)` rejects uncalibrated planes with `ValueError("support_plane_uncalibrated")`, and matches encoder-only FK to `< 12 µm`.
-- **Cryptographic Vision-Server Attestation**: `src/vision_server.py` publishes SHA-256 digests of its server code and loaded `facebook/sam3` weights (`expected_vision_weights_sha256`), recorded in evaluation manifests to guarantee reproducible pure-visual runs.
+### Live Poisoned-Oracle Verification & Cryptographic Vision Attestation
+- **Poisoned-Oracle Runtime Audit**: Across all four LIBERO suites (`spatial`, `object`, `goal`, `libero_10`) with `allow_sim_oracle=False`, replacing `objects_dict`, `fixtures_dict`, `object_states_dict`, `_check_success()`, and non-robot `get_joint_qpos()` with traps yields **0 violations**, confirms `get_scene_entities()` raises `PermissionError`, verifies `SafetyEnvelope(z_min=NaN)` rejects uncalibrated support planes with `ValueError("support_plane_uncalibrated")`, and matches encoder-only FK to `< 12 µm`.
+- **Cryptographic SAM 3 Attestation**: `src/vision_server.py` publishes SHA-256 digests of its server source and loaded `facebook/sam3` weights (`expected_vision_weights_sha256`), recorded in evaluation manifests to guarantee reproducible pure-visual execution.
 
 ---
 
-## Quick Start & Unified CLI
+## Quick Start
 
-### 1. Environment Configuration
-All paths, endpoints, and API credentials are configured strictly via environment variables (or an untracked `.env.local` file — never commit keys):
+### 1. Configure Environment Variables
+All endpoints, dataset roots, and API keys are supplied strictly via environment variables (or an untracked `.env.local` file):
 
 ```bash
-# Required VLM API credentials (OpenAI-compatible endpoint or Novita/OpenRouter)
+# OpenAI-compatible VLM endpoint & API key
 export NOVITA_API_KEY="your-api-key"
 export SKYDIVE_VLM_BASE_URL="https://api.novita.ai/v3/openai"   # optional override
 
-# Local SAM 3 weights & benchmark repositories (install only the benchmarks you run)
+# Local SAM 3 weights & benchmark paths (configure only the simulators you run)
 export SAM3_MODEL_DIR="/path/to/facebook/sam3"
 export LIBERO_REPO="/path/to/LIBERO"
 export LIBERO_CONFIG_PATH="$HOME/.libero"
 export SKYDIVE_VISION_URLS="http://127.0.0.1:18900"
 ```
 
-### 2. Start the Persistent SAM 3 Vision Server(s)
+### 2. Launch the Persistent SAM 3 Vision Server
 ```bash
 ./scripts/launch_vision_fleet.sh start --gpus 0 --base-port 18900
 ```
 
-### 3. Run Evaluations Across Any of the 6 Benchmarks (`allow_sim_oracle=False` Default)
+### 3. Run Pure-Visual Evaluations (`allow_sim_oracle=False` Default)
 ```bash
-# Base LIBERO (4 suites, official step caps, streaming_v4 or async_3clock)
+# Base LIBERO (all 4 suites, official step caps)
 python3 src/eval_libero.py --suite all4 --trials 1 --perception-mode visual_rgbd \
   --model openai/gpt-6.2-astra --max-turns 24 --output-dir outputs/libero_eval
 
-# LIBERO-Plus & LIBERO-Pro (OOD perturbation suites)
+# LIBERO-Plus & LIBERO-Pro (OOD perturbation benchmarks)
 ./scripts/launch_libero_plus_pro.sh --benchmark libero_plus --model openai/gpt-6.2-astra \
   --max-turns 24 --output-dir outputs/libero_plus_eval
 ./scripts/launch_libero_plus_pro.sh --benchmark libero_pro --model openai/gpt-6.2-astra \
   --max-turns 24 --output-dir outputs/libero_pro_eval
 
-# RoboTwin 2.0 (Dual-arm ALOHA-AgileX, SAPIEN)
+# RoboTwin 2.0 (Dual-Arm ALOHA-AgileX, SAPIEN)
 ./scripts/launch_robotwin_a800.sh --model openai/gpt-6.2-astra \
   --max-turns 24 --output-dir outputs/robotwin_eval
 
-# RoboCasa (PandaOmron mobile-manipulator kitchens)
-./scripts/launch_robocasa.sh --split atomic_target --model openai/gpt-6.2-astra \
-  --max-turns 24 --output-dir outputs/robocasa_eval
-
-# RoboDojo (Dual-arm ARX X5, IsaacSim 5.1.0)
+# RoboDojo (Dual-Arm ARX X5, IsaacSim 5.1.0)
 ./scripts/launch_robodojo_rtx5000.sh --model openai/gpt-6.2-astra \
   --max-turns 32 --output-dir outputs/robodojo_eval
 ```
 
 ### 4. Run Unit Tests & Adversarial Self-Audit
 ```bash
-# Full offline unit test suite (core, OTG, 3-clock, RTC/proprio, and all benchmark adapters)
+# Full offline unit & contract regression suite (204 tests)
 pytest -q tests/
 
 # Run standalone adversarial anti-hack auditor on any module set
@@ -204,29 +179,31 @@ python3 src/astra_hack_auditor.py --files src/harness_loop.py src/streaming_otg.
 
 ---
 
-## Repository Layout
+## Repository Structure
 
 ```text
 skydive-embodied-harness/
+├── assets/
+│   └── system_architecture.svg  # Publication-grade 3-clock vector architecture diagram
+├── docs/                        # Interactive GitHub Pages project showcase
 ├── src/
-│   ├── harness_loop.py          # Unified SSE streaming_v4 & async_3clock execution core
-│   ├── streaming_otg.py         # Zero-dependency C2 bounded-jerk SmoothHotSwapOTG & SafetyEnvelope
-│   ├── async_clocks.py          # 3-clock runtime, SharedControlState & Contact-Commit Guard
-│   ├── visual_perception.py     # Calibrated multi-view RGB-D + SAM 3 3D geometry & ROI tracker
+│   ├── harness_loop.py          # Unified SSE streaming & 3-clock full-duplex execution core
+│   ├── streaming_otg.py         # Zero-dependency C² SmoothHotSwapOTG & SafetyEnvelope
+│   ├── async_clocks.py          # Three-clock runtime, SharedControlState & Contact-Commit Guard
+│   ├── visual_perception.py     # Calibrated multi-view RGB-D + SAM 3 3D geometry & ROI servo
 │   ├── vision_server.py         # Cryptographically attested BF16 SAM 3 HTTP vision service
 │   ├── vlm_client.py            # Incremental SSE streaming VLM client (Astra & DeepSeek profiles)
 │   ├── prompts.py               # Compact phase schema & multi-benchmark tool definitions
 │   ├── libero_env.py            # Base LIBERO / LIBERO-Plus / LIBERO-Pro zero-oracle adapter
 │   ├── robotwin_env.py          # RoboTwin 2.0 dual-arm ALOHA-AgileX adapter
-│   ├── robocasa_env.py          # RoboCasa PandaOmron adapter (camera-ray + De Luca GMO)
 │   ├── robodojo_env.py          # RoboDojo dual-arm ARX X5 adapter (analytical X5Kinematics)
 │   ├── eval_*.py                # External post-return evaluators with manifest integrity checks
 │   └── astra_hack_auditor.py    # Automated adversarial anti-hack & anti-overfitting auditor
-├── scripts/                     # Clean parameterized multi-GPU fleet & benchmark launchers
-├── tests/                       # Comprehensive unit & contract regression test suite
-├── cases/                       # Curated sanitized 6-benchmark showcase traces & GIF previews
+├── scripts/                     # Parameterized multi-GPU vision fleet & benchmark launchers
+├── tests/                       # 204 offline unit & execution-contract regression tests
+├── cases/                       # Curated sanitized 5-benchmark showcase traces, GIFs & MP4s
 └── outputs/
-    ├── audit/                   # Canonical 5/5 adversarial anti-hack audit reports (JSON + MD)
+    ├── audit/                   # Canonical adversarial anti-hack audit reports (JSON + Markdown)
     ├── ablation_rtc_proprio/    # Controlled 80-episode RTC & proprioception ablation summary
-    └── demos_v3..v5/            # Verified real-time streaming & mid-air override demo GIFs
+    └── demos/                   # Verified real-time streaming & mid-air override demo GIFs
 ```

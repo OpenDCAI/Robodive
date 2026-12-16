@@ -1,895 +1,2069 @@
-<!doctype html>
-<html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f7faff" />
-    <meta
-      name="description"
-      content="Skydive-RUA 具身智能研究展示。查看三时钟控制、纯视觉演示和严格零作弊 LIBERO 评测。"
-    />
-    <title>Skydive-RUA · 全双工流式具身智能系统</title>
-    <link
-      rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Cpath d='M0 4 20 12 40 4 20 23ZM4 19 20 28 36 19 20 37Z' fill='%23265fff'/%3E%3C/svg%3E"
-    />
-    <link rel="stylesheet" href="./styles.css" />
-    <script defer src="./app.js"></script>
-  </head>
-  <body>
-    <header>
-      <div class="wrap nav">
-        <a class="brand" href="#overview"
-          ><svg viewBox="0 0 40 40" aria-hidden="true">
-            <path fill="#245fff" d="M0 4 20 12 40 4 20 23Z" />
-            <path fill="#163dcd" d="M4 19 20 28 36 19 20 37Z" /></svg
-          >Skydive-RUA</a
-        >
-        <nav aria-label="页面导航">
-          <a href="#overview" class="current">系统概览</a><a href="#demos">演示剧场</a
-          ><a href="#benchmarks">基准评测</a><a href="#architecture">系统架构</a
-          ><a href="#quickstart">快速开始</a>
-        </nav>
-        <a class="repo" href="https://github.com/VisionChengzhuo/skydive-embodied-harness">
-          <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor">
-            <path
-              d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.8-.25.8-.56v-2.17c-3.23.7-3.92-1.36-3.92-1.36-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.07 1.78 1.19 1.78 1.19 1.03 1.78 2.72 1.26 3.38.97.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.73 0-1.27.46-2.3 1.2-3.11-.11-.3-.51-1.48.12-3.07 0 0 .97-.31 3.2 1.19a11.2 11.2 0 0 1 5.8 0c2.21-1.5 3.19-1.19 3.19-1.19.63 1.59.23 2.77.11 3.07a4.5 4.5 0 0 1 1.2 3.11c0 4.45-2.71 5.43-5.3 5.72.42.36.79 1.07.79 2.15v3.18c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"
-            /></svg
-          >GitHub
-          <svg class="arrow" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9" /></svg
-        ></a>
-      </div>
-    </header>
-    <main>
-      <section id="overview" class="hero">
-        <div class="wrap hero-layout">
-          <div class="intro">
-            <div class="eyebrow">EMBODIED AI RESEARCH</div>
-            <h1>Skydive<span>-RUA</span></h1>
-            <h2>全双工流式具身智能系统</h2>
-            <p>
-              让机器人边思考，边行动。依靠 RGB-D
-              纯视觉感知与三时钟协作，在运动中追踪目标、响应指令并修正轨迹。
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="description" content="Skydive-RUA is a real-time, zero-oracle robot-use agent harness combining streaming vision-language planning, RGB-D perception, and continuous motion control across five embodied benchmarks.">
+  <title>Skydive-RUA — Real-Time Zero-Oracle Robot-Use Agent Harness</title>
+  <style>
+    :root {
+      --white: #fff;
+      --paper: #f8fafc;
+      --ink: #0f172a;
+      --body: #475569;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --blue: #2563eb;
+      --blue-dark: #1d4ed8;
+      --blue-soft: #eff6ff;
+      --green: #059669;
+      --green-dark: #047857;
+      --green-soft: #ecfdf5;
+      --teal: #0d9488;
+      --radius: 18px;
+      --width: 1160px;
+      --shadow: 0 12px 36px rgba(15, 23, 42, .055), 0 2px 5px rgba(15, 23, 42, .025);
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; scroll-padding-top: 96px; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--white);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+      font-size: 16px;
+      line-height: 1.65;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    body.locked { overflow: hidden; }
+    button, a { -webkit-tap-highlight-color: transparent; }
+    button, input, select { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    a { color: inherit; text-decoration: none; }
+    button { border: 0; background: none; padding: 0; }
+    button:disabled { cursor: default; }
+    img, svg { display: block; max-width: 100%; }
+    h1, h2, h3, h4, p, figure, pre, ul, ol { margin: 0; }
+    h1, h2, h3, h4 { line-height: 1.2; text-wrap: balance; }
+    p { color: var(--body); }
+    code, pre { font-family: var(--mono); }
+    code { font-size: .9em; overflow-wrap: anywhere; }
+    strong { font-weight: 650; }
+    ::selection { background: #dbeafe; color: #1e3a8a; }
+    :focus-visible { outline: 3px solid #93c5fd; outline-offset: 4px; }
+    [hidden] { display: none !important; }
+    .wrap { width: min(var(--width), calc(100% - 64px)); margin-inline: auto; }
+    .icon { width: 18px; height: 18px; flex: none; }
+    .numeric { font-variant-numeric: tabular-nums; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+    .skip {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 1000;
+      padding: 10px 18px;
+      background: white;
+      border-radius: 8px;
+      transform: translateY(-150%);
+    }
+    .skip:focus { transform: translateY(0); }
+    .section { padding: 104px 0; border-top: 1px solid var(--line); }
+    .tinted { background: var(--paper); }
+    .kicker {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      color: var(--blue);
+      font-size: 11px;
+      line-height: 1.5;
+      font-weight: 700;
+      letter-spacing: .15em;
+      text-transform: uppercase;
+      margin-bottom: 16px;
+    }
+    .kicker::before {
+      content: "";
+      display: block;
+      width: 22px;
+      height: 2px;
+      background: currentColor;
+      border-radius: 2px;
+    }
+    .section-heading { margin-bottom: 36px; }
+    .section-heading h2 {
+      font-size: clamp(34px, 4.1vw, 48px);
+      font-weight: 650;
+      letter-spacing: -.052em;
+    }
+    .section-heading > p {
+      max-width: 710px;
+      margin-top: 15px;
+      font-size: 17px;
+      line-height: 1.7;
+    }
+    .heading-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 24px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 100px;
+      background: var(--green-soft);
+      color: var(--green-dark);
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.5;
+      white-space: nowrap;
+    }
+    .badge .icon { width: 15px; height: 15px; }
+    .badge.blue { background: var(--blue-soft); color: var(--blue-dark); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 9px;
+      padding: 12px 19px;
+      min-height: 46px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: white;
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 600;
+      line-height: 1.4;
+      transition: background .2s, border-color .2s, transform .2s, box-shadow .2s;
+    }
+    .btn:hover { background: var(--paper); border-color: #cbd5e1; transform: translateY(-1px); }
+    .btn.primary {
+      background: var(--blue);
+      color: white;
+      border-color: var(--blue);
+      box-shadow: 0 3px 7px rgba(37, 99, 235, .14);
+    }
+    .btn.primary:hover { background: var(--blue-dark); border-color: var(--blue-dark); }
+    .btn.dark { background: var(--ink); color: white; border-color: var(--ink); }
+    .btn.dark:hover { background: #1e293b; }
+    .text-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--blue);
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .text-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    /* Navigation */
+    .site-header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      border-bottom: 1px solid rgba(226, 232, 240, .88);
+      background: rgba(255, 255, 255, .88);
+      -webkit-backdrop-filter: blur(20px) saturate(165%);
+      backdrop-filter: blur(20px) saturate(165%);
+    }
+    .navbar { display: flex; height: 72px; align-items: center; gap: 26px; }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      white-space: nowrap;
+      font-weight: 700;
+      letter-spacing: -.045em;
+      font-size: 19px;
+    }
+    .brand-mark { width: 33px; height: 33px; flex: none; }
+    .nav-links { margin-left: auto; display: flex; align-items: center; gap: 26px; }
+    .nav-links a {
+      position: relative;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--body);
+      white-space: nowrap;
+      transition: color .2s;
+    }
+    .nav-links a:hover, .nav-links a.active { color: var(--blue); }
+    .nav-links a.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -25px;
+      height: 2px;
+      background: var(--blue);
+    }
+    .nav-github { padding: 9px 15px; min-height: 38px; font-size: 13px; }
+    .menu-toggle { display: none; padding: 7px; border-radius: 8px; }
+    .menu-toggle .icon { width: 23px; height: 23px; }
+
+    /* Overview */
+    .hero {
+      position: relative;
+      overflow: hidden;
+      background: radial-gradient(ellipse at 83% 35%, #eff6ff 0, rgba(248, 250, 252, .45) 32%, transparent 65%);
+    }
+    .hero-inner {
+      display: grid;
+      grid-template-columns: .97fr 1.03fr;
+      align-items: center;
+      gap: 54px;
+      padding-top: 96px;
+      padding-bottom: 85px;
+    }
+    .hero-copy { position: relative; z-index: 1; }
+    .hero-label { display: flex; align-items: center; gap: 12px; margin-bottom: 24px; }
+    .hero-label > span:last-child { color: var(--muted); font-size: 13px; }
+    .hero h1 {
+      font-weight: 700;
+      font-size: clamp(53px, 6.1vw, 80px);
+      letter-spacing: -.075em;
+      line-height: 1.03;
+      white-space: nowrap;
+    }
+    .hero h1 span { color: var(--blue); }
+    .hero-subtitle {
+      margin-top: 21px;
+      font-size: clamp(25px, 2.55vw, 33px);
+      line-height: 1.24;
+      letter-spacing: -.04em;
+      font-weight: 550;
+      text-wrap: balance;
+    }
+    .hero-description {
+      margin-top: 22px;
+      max-width: 505px;
+      line-height: 1.75;
+      font-size: 17px;
+    }
+    .hero-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 31px; }
+    .hero-secondary { display: flex; gap: 17px; align-items: center; margin-top: 22px; }
+    .hero-secondary span { color: #cbd5e1; }
+    .hero-secondary a { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); font-weight: 500; }
+    .hero-secondary a:hover { color: var(--blue); }
+    .hero-secondary .icon { width: 15px; height: 15px; }
+    .hero-visual { position: relative; min-width: 0; }
+    .hero-grid {
+      position: absolute;
+      inset: -76px -95px;
+      pointer-events: none;
+      opacity: .65;
+      background-image: radial-gradient(#bfdbfe 1px, transparent 1px);
+      background-size: 19px 19px;
+      mask-image: radial-gradient(ellipse, #000 20%, transparent 72%);
+    }
+    .hero-frame {
+      position: relative;
+      background: white;
+      border: 1px solid #dbe4f0;
+      border-radius: 21px;
+      padding: 10px;
+      box-shadow: 0 30px 65px -23px rgba(30, 64, 175, .2), 0 3px 10px rgba(15, 23, 42, .04);
+    }
+    .hero-media {
+      position: relative;
+      display: block;
+      width: 100%;
+      overflow: hidden;
+      border-radius: 13px;
+      background: #0f172a;
+      cursor: zoom-in;
+    }
+    .hero-media img { width: 100%; aspect-ratio: 1.43; object-fit: contain; }
+    .expand {
+      position: absolute;
+      right: 12px;
+      top: 12px;
+      display: grid;
+      place-items: center;
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: rgba(15, 23, 42, .62);
+      color: white;
+      backdrop-filter: blur(10px);
+      transition: background .2s, transform .2s;
+    }
+    button:hover .expand { background: var(--blue); transform: scale(1.05); }
+    .hero-caption { display: flex; align-items: center; gap: 14px; justify-content: space-between; padding: 17px 10px 9px; }
+    .hero-caption strong { font-size: 14px; letter-spacing: -.015em; display: block; }
+    .hero-caption p { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .signal { display: inline-flex; gap: 6px; align-items: center; font-size: 11px; font-weight: 600; color: var(--green-dark); white-space: nowrap; }
+    .signal::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+    .metric-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      border-top: 1px solid var(--line);
+      padding: 36px 0 42px;
+    }
+    .metric { padding: 0 32px; border-left: 1px solid var(--line); }
+    .metric:first-child { border-left: none; padding-left: 0; }
+    .metric:last-child { padding-right: 0; }
+    .metric strong { display: block; font-size: clamp(29px, 3.4vw, 41px); line-height: 1.15; letter-spacing: -.055em; font-weight: 650; }
+    .metric strong span { color: var(--blue); }
+    .metric > span { display: block; font-size: 13px; line-height: 1.5; margin-top: 8px; color: var(--muted); }
+    .metric small { display: block; color: var(--body); font-size: 13px; font-weight: 600; margin-top: 8px; }
+    .metric small + span { margin-top: 2px; }
+
+    /* Demonstrations */
+    .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 25px; }
+    .filter {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 9px 15px;
+      border-radius: 100px;
+      border: 1px solid var(--line);
+      background: white;
+      font-size: 13px;
+      color: var(--body);
+      font-weight: 500;
+      transition: all .2s;
+    }
+    .filter span { font-size: 11px; color: var(--muted); }
+    .filter:hover { border-color: #93c5fd; color: var(--blue); }
+    .filter[aria-pressed="true"] { background: var(--ink); color: white; border-color: var(--ink); }
+    .filter[aria-pressed="true"] span { color: #cbd5e1; }
+    .demo-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
+    .demo-card {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: var(--radius);
+      border: 1px solid var(--line);
+      background: white;
+      text-align: left;
+      transition: box-shadow .25s, transform .25s, border-color .25s;
+    }
+    .demo-card:hover { transform: translateY(-4px); border-color: #cbd5e1; box-shadow: var(--shadow); }
+    .demo-media { position: relative; width: 100%; background: #101827; overflow: hidden; }
+    .demo-media img { width: 100%; aspect-ratio: 1.6; object-fit: contain; }
+    .demo-media .expand { opacity: 0; }
+    .demo-card:hover .expand, .demo-card:focus-visible .expand { opacity: 1; }
+    .demo-content { display: flex; flex-direction: column; align-items: flex-start; flex: 1; width: 100%; padding: 20px 21px 21px; }
+    .demo-meta { display: flex; justify-content: space-between; align-items: center; width: 100%; gap: 10px; margin-bottom: 10px; }
+    .demo-category { font-size: 11px; color: var(--blue); font-weight: 650; letter-spacing: .05em; text-transform: uppercase; }
+    .demo-number { color: #94a3b8; font: 11px var(--mono); }
+    .demo-title { font-size: 18px; font-weight: 650; line-height: 1.4; letter-spacing: -.028em; }
+    .demo-desc { font-size: 14px; color: var(--body); margin: 8px 0 18px; line-height: 1.6; }
+    .demo-stats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+    .chip { border-radius: 6px; background: var(--paper); color: var(--body); border: 1px solid #edf1f6; padding: 4px 8px; font-size: 11.5px; font-weight: 550; line-height: 1.5; }
+    .chip.highlight { color: var(--blue-dark); background: var(--blue-soft); border-color: #dbeafe; }
+    .chip.verified { color: var(--green-dark); background: var(--green-soft); border-color: #d1fae5; }
+    .demo-note { margin-top: 20px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+
+    /* Architecture */
+    .architecture-frame {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .figure-top { display: flex; align-items: center; justify-content: space-between; padding: 15px 22px; border-bottom: 1px solid var(--line); }
+    .figure-top span { color: var(--muted); font-size: 12px; font-weight: 500; }
+    .figure-top button { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 550; color: var(--blue); }
+    .figure-top .icon { width: 15px; height: 15px; }
+    .architecture-image { padding: 28px; display: block; width: 100%; cursor: zoom-in; }
+    .architecture-image img { width: 100%; height: auto; }
+    .architecture-frame figcaption { padding: 17px 25px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+    .pillars { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 36px; margin-top: 38px; }
+    .pillar { position: relative; }
+    .pillar-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: var(--blue-soft); color: var(--blue); margin-bottom: 17px; }
+    .pillar-icon .icon { width: 23px; height: 23px; }
+    .pillar:nth-child(2) .pillar-icon { background: #f0fdfa; color: var(--teal); }
+    .pillar:nth-child(3) .pillar-icon { background: #f5f3ff; color: #7c3aed; }
+    .pillar h3 { font-size: 19px; letter-spacing: -.025em; margin-bottom: 10px; }
+    .pillar p { font-size: 14px; line-height: 1.75; }
+    .clock-name { display: block; font-size: 11px; text-transform: uppercase; color: var(--muted); font-weight: 600; letter-spacing: .1em; margin-bottom: 6px; }
+
+    /* Benchmark explorer */
+    .explorer { border: 1px solid var(--line); background: white; border-radius: 21px; box-shadow: var(--shadow); overflow: hidden; }
+    .explorer-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 27px; border-bottom: 1px solid var(--line); }
+    .toolbar-title { font-size: 14px; font-weight: 650; letter-spacing: -.015em; }
+    .segmented { display: inline-flex; padding: 4px; gap: 3px; background: #f1f5f9; border-radius: 11px; }
+    .segmented button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      border-radius: 8px;
+      padding: 8px 13px;
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 550;
+      white-space: nowrap;
+      transition: background .2s, color .2s, box-shadow .2s;
+    }
+    .segmented button:hover { color: var(--ink); }
+    .segmented button[aria-pressed="true"] { background: white; color: var(--ink); box-shadow: 0 1px 4px rgba(15, 23, 42, .1); }
+    .dot { width: 8px; height: 8px; background: var(--blue); display: inline-block; border-radius: 50%; flex: none; }
+    .dot.deep { background: var(--teal); }
+    .overview-chart { padding: 26px 28px 22px; }
+    .chart-legend { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 23px; }
+    .chart-legend > span { font-weight: 550; font-size: 13px; color: var(--body); }
+    .legend-models { display: flex; flex-wrap: wrap; gap: 17px; }
+    .legend-models span { display: inline-flex; gap: 7px; align-items: center; font-size: 12px; color: var(--muted); }
+    .chart-axis { display: grid; grid-template-columns: 160px 1fr 105px; align-items: center; margin-bottom: 5px; gap: 18px; }
+    .axis-ticks { display: flex; justify-content: space-between; font-size: 10.5px; color: #94a3b8; font-variant-numeric: tabular-nums; }
+    .chart-row {
+      display: grid;
+      grid-template-columns: 160px minmax(0, 1fr);
+      gap: 18px;
+      padding: 15px 0;
+      width: 100%;
+      text-align: left;
+      align-items: center;
+      border-bottom: 1px solid #f1f5f9;
+      border-radius: 5px;
+    }
+    .chart-row:last-child { border-bottom: 0; }
+    .chart-row:hover .chart-label, .chart-row.selected .chart-label { color: var(--blue); }
+    .chart-label { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; transition: color .2s; }
+    .chart-label .icon { width: 14px; height: 14px; opacity: 0; }
+    .chart-row:hover .icon, .chart-row.selected .icon { opacity: 1; }
+    .chart-bars { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .chart-bar { display: grid; grid-template-columns: minmax(0, 1fr) 105px; align-items: center; gap: 18px; }
+    .track { display: block; background: #f1f5f9; height: 10px; border-radius: 6px; overflow: hidden; }
+    .fill {
+      display: block;
+      height: 100%;
+      width: var(--value);
+      border-radius: inherit;
+      background: var(--blue);
+      transform-origin: left;
+      animation: grow .65s cubic-bezier(.2, .75, .25, 1) both;
+    }
+    .fill.deep { background: var(--teal); }
+    @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+    .chart-value { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.3; }
+    .chart-value small { color: var(--muted); font-size: 11px; font-weight: 400; }
+    .chart-note { font-size: 12px; line-height: 1.65; color: var(--muted); margin-top: 17px; }
+    .benchmark-tabs { display: flex; gap: 4px; overflow-x: auto; padding: 0 20px; background: #fbfdff; border-block: 1px solid var(--line); scrollbar-width: thin; }
+    .benchmark-tabs button, .code-tabs button {
+      position: relative;
+      white-space: nowrap;
+      padding: 16px 17px;
+      font-size: 13px;
+      font-weight: 550;
+      color: var(--muted);
+      transition: color .2s;
+    }
+    .benchmark-tabs button:hover, .benchmark-tabs button[aria-selected="true"],
+    .code-tabs button:hover, .code-tabs button[aria-selected="true"] { color: var(--blue); }
+    .benchmark-tabs button[aria-selected="true"]::after, .code-tabs button[aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 12px 0;
+      height: 2px;
+      background: var(--blue);
+      border-radius: 2px 2px 0 0;
+    }
+    .benchmark-panel { padding: 30px 28px; }
+    .benchmark-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .benchmark-title h3 { font-size: 25px; font-weight: 650; letter-spacing: -.04em; }
+    .benchmark-description { font-size: 14px; line-height: 1.7; margin-top: 10px; max-width: 880px; }
+    .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 19px; margin-top: 24px; align-items: start; }
+    .detail-grid.single { grid-template-columns: 1fr; }
+    .result-card { min-width: 0; border: 1px solid var(--line); border-radius: 15px; padding: 22px; }
+    .result-card h4 { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; letter-spacing: -.015em; }
+    .run { margin-top: 19px; }
+    .run + .run { border-top: 1px solid var(--line); padding-top: 21px; margin-top: 24px; }
+    .run-label { font-size: 12.5px; color: var(--muted); font-weight: 500; }
+    .result-number { display: flex; align-items: baseline; gap: 11px; margin: 7px 0 11px; font-variant-numeric: tabular-nums; }
+    .result-number strong { font-size: 34px; line-height: 1.2; font-weight: 650; letter-spacing: -.05em; }
+    .result-number span { font-size: 14px; color: var(--muted); }
+    .run + .run .result-number strong { font-size: 27px; }
+    .run > .track { height: 7px; }
+    .run-metrics { display: flex; flex-wrap: wrap; gap: 12px 25px; margin-top: 17px; }
+    .run-metrics div { display: flex; flex-direction: column; gap: 3px; }
+    .run-metrics span { color: var(--muted); font-size: 11.5px; }
+    .run-metrics strong { font-size: 16px; font-variant-numeric: tabular-nums; line-height: 1.4; }
+    .suite-list { display: grid; gap: 12px; margin-top: 20px; }
+    .suite { display: grid; grid-template-columns: minmax(92px, 1fr) minmax(35px, 1.2fr) minmax(92px, auto); align-items: center; gap: 12px; }
+    .suite > span:first-child { font-weight: 500; font-size: 12.5px; color: var(--body); }
+    .suite .track { height: 5px; }
+    .suite-value { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .suite-value small { font-size: 11px; color: var(--muted); margin-right: 5px; }
+    .suite-value strong { font-weight: 600; }
+    .run-note, .result-card > p { margin-top: 17px; font-size: 13px; line-height: 1.7; }
+    .result-card code, .detail-note code, .audit-card code, .ablation-note code {
+      background: #f1f5f9;
+      color: #334155;
+      border-radius: 4px;
+      padding: 2px 4px;
+    }
+    .detail-note { margin-top: 21px; padding: 15px 17px; display: flex; align-items: flex-start; gap: 11px; background: var(--paper); border-radius: 11px; color: var(--body); font-size: 13px; line-height: 1.7; }
+    .detail-note .icon { width: 17px; height: 17px; margin-top: 3px; color: var(--muted); }
+    .detail-note p { min-width: 0; }
+    .task-list { list-style: none; display: grid; gap: 9px; margin-top: 17px; }
+    .task-list li { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--body); }
+    .task-list li span { text-align: right; font-weight: 600; }
+    .task-list code { font-size: 11.5px; }
+    .ablation { margin-top: 64px; }
+    .ablation h3 { font-size: clamp(25px, 3vw, 32px); font-weight: 650; letter-spacing: -.04em; }
+    .ablation > p { margin-top: 11px; font-size: 15px; }
+    .ablation-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin-top: 23px; }
+    .ablation-card { position: relative; padding: 24px; border-radius: 16px; border: 1px solid var(--line); background: white; }
+    .ablation-card.featured { border-color: #bfdbfe; background: linear-gradient(135deg, #eff6ff, white); }
+    .ablation-card h4 { font-size: 15px; font-weight: 600; letter-spacing: -.015em; }
+    .ablation-card .step { display: inline-block; margin-bottom: 15px; color: var(--muted); font: 12px var(--mono); }
+    .ablation-card.featured .step { color: var(--blue); }
+    .ablation-card .badge { position: absolute; right: 17px; top: 18px; }
+    .ablation-result { display: flex; align-items: baseline; gap: 10px; margin: 17px 0 12px; }
+    .ablation-result strong { font-size: 34px; line-height: 1.1; font-weight: 650; letter-spacing: -.05em; }
+    .ablation-result span { font-size: 14px; color: var(--muted); }
+    .ablation-card.featured .ablation-result strong { color: var(--blue); }
+    .ablation-card .track { height: 6px; }
+    .ablation-card:not(.featured) .fill { background: #94a3b8; }
+    .ablation-card p { font-size: 13px; margin-top: 15px; }
+    .ablation-note { border-left: 2px solid #bfdbfe; padding-left: 17px; margin-top: 23px; font-size: 13px; line-height: 1.8; color: var(--body); }
+    .ablation-note strong { color: var(--ink); }
+
+    /* Verification */
+    .verification-summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; margin: 32px 0 23px; }
+    .verification-stat { border: 1px solid #d1fae5; background: #f7fefb; padding: 23px 25px; border-radius: 15px; }
+    .verification-stat strong { display: block; font-size: 33px; font-weight: 650; letter-spacing: -.045em; color: var(--green-dark); line-height: 1.2; }
+    .verification-stat span { display: block; margin-top: 7px; font-size: 13px; color: var(--body); }
+    .audit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .audit-card { padding: 26px; border-radius: 16px; border: 1px solid var(--line); }
+    .audit-card h3 { display: flex; align-items: center; gap: 11px; font-size: 18px; font-weight: 600; letter-spacing: -.025em; }
+    .audit-card h3 .icon { color: var(--green); width: 21px; height: 21px; }
+    .audit-card p { font-size: 14px; margin-top: 12px; line-height: 1.75; }
+    .rubric { display: grid; grid-template-columns: auto 1fr; gap: 15px; align-items: start; margin-top: 20px; padding: 22px 24px; border-radius: 14px; background: var(--paper); border: 1px solid var(--line); }
+    .rubric .icon { color: var(--muted); margin-top: 3px; }
+    .rubric h3 { font-size: 15px; font-weight: 600; }
+    .rubric p { margin-top: 6px; font-size: 13px; line-height: 1.75; }
+
+    /* Quick start */
+    .code-box { background: white; border: 1px solid var(--line); box-shadow: var(--shadow); border-radius: 18px; overflow: hidden; }
+    .code-tabs { display: flex; align-items: center; overflow-x: auto; padding: 0 16px; scrollbar-width: thin; }
+    .code-intro { padding: 19px 25px; border-top: 1px solid var(--line); font-size: 14px; line-height: 1.7; }
+    .code-intro code { color: var(--ink); }
+    .terminal { color: #e2e8f0; background: #0f172a; }
+    .terminal-bar { display: flex; align-items: center; justify-content: space-between; padding: 15px 23px; border-bottom: 1px solid #25334b; }
+    .terminal-language { display: flex; align-items: center; gap: 8px; color: #94a3b8; font-size: 12px; font-family: var(--mono); }
+    .terminal-language .icon { width: 16px; height: 16px; }
+    .copy-button { display: inline-flex; align-items: center; gap: 7px; color: #e2e8f0; border: 1px solid #334155; padding: 6px 11px; border-radius: 7px; font-size: 12px; font-weight: 500; }
+    .copy-button .icon { width: 15px; height: 15px; }
+    .copy-button:hover { background: #1e293b; }
+    .copy-button.copied { color: #6ee7b7; border-color: #065f46; }
+    .terminal pre { padding: 23px 25px 28px; overflow-x: auto; font-size: 13px; line-height: 1.9; tab-size: 2; scrollbar-color: #475569 #0f172a; }
+    .terminal pre code { font-size: inherit; overflow-wrap: normal; }
+    .terminal .comment { color: #94a3b8; }
+    .terminal .command { color: #93c5fd; }
+    .terminal .argument { color: #a7f3d0; }
+    .quick-foot { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-top: 22px; }
+    .quick-foot p { max-width: 730px; color: var(--muted); font-size: 13px; }
+    .quick-foot .text-link { flex: none; }
+    footer { border-top: 1px solid var(--line); padding: 36px 0; }
+    .footer-inner { display: flex; align-items: center; justify-content: space-between; gap: 22px; }
+    .footer-brand { display: flex; align-items: center; flex-wrap: wrap; gap: 14px; }
+    .footer-brand .brand { font-size: 17px; }
+    .footer-brand .brand-mark { width: 28px; height: 28px; }
+    .footer-brand p { font-size: 12px; color: var(--muted); }
+    .footer-links { display: flex; align-items: center; gap: 22px; font-size: 13px; color: var(--body); }
+    .footer-links a { display: inline-flex; gap: 6px; align-items: center; }
+    .footer-links a:hover { color: var(--blue); }
+
+    /* Focus view */
+    dialog {
+      position: fixed;
+      inset: 0;
+      margin: auto;
+      padding: 0;
+      width: min(1040px, calc(100% - 40px));
+      max-width: none;
+      max-height: calc(100dvh - 40px);
+      border: 1px solid rgba(255, 255, 255, .3);
+      overflow: auto;
+      border-radius: 20px;
+      box-shadow: 0 35px 100px rgba(0, 0, 0, .35);
+      color: var(--ink);
+      background: white;
+    }
+    dialog::backdrop { background: rgba(15, 23, 42, .76); backdrop-filter: blur(8px); }
+    .focus-top { padding: 14px 21px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+    .focus-top h3 { font-size: 17px; line-height: 1.4; letter-spacing: -.025em; }
+    .close-button, .focus-nav button { display: grid; place-items: center; width: 35px; height: 35px; border: 1px solid var(--line); border-radius: 9px; flex: none; }
+    .close-button:hover, .focus-nav button:hover { background: var(--paper); }
+    .focus-media { display: flex; justify-content: center; align-items: center; background: #0f172a; }
+    .focus-media img { width: 100%; max-height: 69dvh; object-fit: contain; }
+    .focus-media.diagram { background: white; overflow: auto; display: block; padding: 20px; }
+    .focus-media.diagram img { min-width: 850px; max-height: none; }
+    .focus-bottom { display: flex; gap: 20px; align-items: center; justify-content: space-between; padding: 19px 22px; }
+    .focus-bottom p { font-size: 14px; }
+    .focus-nav { display: flex; align-items: center; gap: 11px; flex: none; }
+    .focus-nav span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .focus-nav button:disabled { opacity: .35; }
+    .media-error { display: grid; place-items: center; min-height: 180px; padding: 25px; color: #cbd5e1; background: #1e293b; text-align: center; font-size: 13px; }
+
+    @media (max-width: 1050px) {
+      .nav-links { gap: 17px; }
+      .navbar { gap: 19px; }
+      .hero-inner { gap: 32px; }
+      .hero h1 { font-size: clamp(48px, 6vw, 65px); }
+      .hero-subtitle { font-size: 27px; }
+      .hero-description { font-size: 16px; }
+      .metric { padding-inline: 22px; }
+      .demo-grid { gap: 16px; }
+      .demo-content { padding: 17px; }
+      .suite { grid-template-columns: 95px minmax(20px, 1fr) auto; gap: 8px; }
+      .result-card { padding: 18px; }
+      .benchmark-tabs button { padding-inline: 14px; }
+    }
+    @media (max-width: 910px) {
+      .nav-links {
+        position: absolute;
+        top: 100%;
+        left: 0;
+        right: 0;
+        margin: 0;
+        display: none;
+        background: white;
+        padding: 12px 32px 22px;
+        border-bottom: 1px solid var(--line);
+        box-shadow: 0 18px 25px rgba(15, 23, 42, .07);
+      }
+      .nav-links.open { display: grid; gap: 0; }
+      .nav-links a { font-size: 15px; padding: 12px 0; }
+      .nav-links a.active::after { display: none; }
+      .nav-github { margin-left: auto; }
+      .menu-toggle { display: block; }
+      .hero-inner { grid-template-columns: 1fr; padding: 72px 0 60px; gap: 45px; }
+      .hero-copy { max-width: 680px; }
+      .hero h1 { font-size: clamp(55px, 9vw, 78px); }
+      .hero-subtitle { font-size: 31px; }
+      .hero-description { max-width: 630px; font-size: 17px; }
+      .hero-visual { max-width: 720px; width: 100%; }
+      .hero-media img { aspect-ratio: 1.65; }
+      .demo-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .section { padding: 78px 0; }
+      .section-heading h2 { font-size: 40px; }
+      .metric { padding-inline: 16px; }
+      .metric small, .metric > span { font-size: 12px; }
+      .pillars { gap: 22px; }
+      .explorer-toolbar { align-items: flex-start; flex-direction: column; }
+      .detail-grid { grid-template-columns: 1fr; }
+      .result-card { padding: 22px; }
+      .suite { grid-template-columns: 115px minmax(30px, 1fr) 125px; gap: 16px; }
+      .ablation-card { padding: 20px; }
+      .ablation-card .badge { position: static; margin-left: 8px; padding: 3px 7px; font-size: 11px; }
+      .ablation-result { flex-wrap: wrap; }
+      .ablation-result strong { font-size: 30px; }
+      .chart-axis { grid-template-columns: 130px 1fr 95px; gap: 14px; }
+      .chart-row { grid-template-columns: 130px minmax(0, 1fr); gap: 14px; }
+      .chart-bar { grid-template-columns: minmax(0, 1fr) 95px; gap: 14px; }
+      .footer-inner { align-items: flex-start; }
+      .footer-brand { flex-direction: column; align-items: flex-start; gap: 5px; }
+    }
+    @media (max-width: 640px) {
+      .wrap { width: calc(100% - 36px); }
+      .navbar { height: 62px; gap: 12px; }
+      .brand { font-size: 17px; gap: 7px; }
+      .brand-mark { width: 29px; height: 29px; }
+      .nav-github { padding: 8px 11px; min-height: 35px; }
+      .nav-links { padding-inline: 20px; }
+      .nav-github .icon { width: 16px; height: 16px; }
+      .hero-inner { padding: 54px 0 45px; gap: 36px; }
+      .hero-label { gap: 9px; margin-bottom: 19px; }
+      .hero-label > span:last-child { font-size: 12px; }
+      .hero h1 { font-size: clamp(43px, 11.8vw, 65px); }
+      .hero-subtitle { font-size: clamp(23px, 6vw, 30px); margin-top: 16px; }
+      .hero-description { font-size: 15.5px; margin-top: 18px; }
+      .hero-actions { margin-top: 24px; gap: 9px; }
+      .hero-actions .btn { padding: 11px 14px; font-size: 13px; }
+      .hero-secondary { margin-top: 18px; }
+      .hero-frame { padding: 7px; border-radius: 16px; }
+      .hero-media { border-radius: 10px; }
+      .hero-media img { aspect-ratio: 1.4; }
+      .hero-caption { padding: 13px 6px 7px; gap: 7px; }
+      .hero-caption strong { font-size: 13px; }
+      .hero-caption p { font-size: 11px; }
+      .hero-caption .signal { display: none; }
+      .metric-strip { grid-template-columns: 1fr 1fr; gap: 25px 0; padding: 27px 0 35px; }
+      .metric { padding: 0 0 0 17px; }
+      .metric:nth-child(odd) { padding-left: 0; border-left: 0; padding-right: 10px; }
+      .metric strong { font-size: 33px; }
+      .section { padding: 65px 0; }
+      .kicker { margin-bottom: 13px; }
+      .section-heading { margin-bottom: 26px; }
+      .section-heading h2 { font-size: 34px; }
+      .section-heading > p { font-size: 15px; line-height: 1.7; margin-top: 12px; }
+      .heading-row { display: block; }
+      .heading-row .badge { margin-top: 16px; }
+      .filters { gap: 7px; margin-bottom: 20px; }
+      .filter { padding: 7px 11px; font-size: 12px; gap: 6px; }
+      .demo-grid { grid-template-columns: 1fr; gap: 18px; }
+      .demo-content { padding: 19px; }
+      .demo-media .expand { opacity: 1; }
+      .architecture-image { padding: 10px; }
+      .figure-top { padding: 13px 15px; }
+      .architecture-frame figcaption { padding: 15px; font-size: 12px; }
+      .pillars { grid-template-columns: 1fr; gap: 28px; margin-top: 30px; }
+      .pillar { padding-left: 58px; }
+      .pillar-icon { position: absolute; left: 0; top: 1px; width: 40px; height: 40px; }
+      .pillar h3 { font-size: 18px; }
+      .explorer { border-radius: 15px; }
+      .explorer-toolbar, .overview-chart, .benchmark-panel { padding: 19px 15px; }
+      .segmented { width: 100%; display: grid; grid-template-columns: 1fr 1fr; }
+      .segmented button { font-size: 11.5px; padding: 9px 5px; white-space: normal; line-height: 1.45; }
+      .segmented button:first-child { grid-column: 1 / -1; }
+      .chart-legend { display: block; margin-bottom: 12px; }
+      .legend-models { margin-top: 8px; gap: 8px 14px; }
+      .legend-models span { font-size: 11px; }
+      .chart-axis { display: none; }
+      .chart-row { grid-template-columns: 1fr; gap: 12px; padding: 16px 0; }
+      .chart-label { font-size: 14px; }
+      .chart-label .icon { opacity: 1; }
+      .chart-bar { grid-template-columns: minmax(0, 1fr) 94px; gap: 11px; }
+      .chart-value { font-size: 12px; }
+      .track { height: 9px; }
+      .benchmark-tabs, .code-tabs { padding-inline: 5px; }
+      .benchmark-tabs button, .code-tabs button { padding: 14px 12px; font-size: 12px; }
+      .benchmark-title { gap: 8px; }
+      .benchmark-title h3 { font-size: 22px; }
+      .benchmark-description { font-size: 13px; }
+      .detail-grid { gap: 14px; margin-top: 19px; }
+      .result-card { padding: 16px; border-radius: 12px; }
+      .result-number strong { font-size: 31px; }
+      .suite { grid-template-columns: minmax(88px, auto) minmax(24px, 1fr) auto; gap: 8px; }
+      .suite > span:first-child { font-size: 11.5px; }
+      .suite-value { font-size: 11.5px; }
+      .suite-value small { font-size: 10px; margin-right: 3px; }
+      .detail-note { padding: 13px; gap: 8px; font-size: 12px; }
+      .ablation { margin-top: 47px; }
+      .ablation-grid { grid-template-columns: 1fr; gap: 12px; }
+      .ablation-card .badge { position: absolute; }
+      .ablation-card .step { margin-bottom: 10px; }
+      .ablation-result { margin-top: 15px; }
+      .verification-summary { grid-template-columns: 1fr; gap: 10px; }
+      .verification-stat { display: flex; gap: 15px; align-items: center; padding: 18px; }
+      .verification-stat strong { min-width: 109px; font-size: 26px; }
+      .verification-stat span { margin: 0; font-size: 12px; }
+      .audit-grid { grid-template-columns: 1fr; gap: 12px; }
+      .audit-card { padding: 20px; }
+      .audit-card h3 { font-size: 17px; }
+      .rubric { padding: 17px; gap: 11px; }
+      .code-intro { padding: 16px; font-size: 13px; }
+      .terminal-bar { padding: 12px 16px; }
+      .terminal pre { padding: 18px 16px 22px; font-size: 12px; }
+      .quick-foot { flex-direction: column; gap: 12px; }
+      .footer-inner { flex-direction: column; gap: 18px; }
+      dialog { width: calc(100% - 20px); max-height: calc(100dvh - 20px); border-radius: 14px; }
+      .focus-top { padding: 12px 14px; }
+      .focus-top h3 { font-size: 15px; }
+      .focus-bottom { flex-direction: column; align-items: flex-start; padding: 15px; gap: 12px; }
+      .focus-bottom p { font-size: 13px; }
+      .focus-nav { align-self: flex-end; }
+    }
+    @media (max-width: 365px) {
+      .nav-github span { display: none; }
+      .hero-actions .btn { padding-inline: 11px; font-size: 12px; }
+      .suite { grid-template-columns: 1fr auto; }
+      .suite .track { grid-row: 2; grid-column: 1 / -1; }
+      .suite-value small { font-size: 11px; }
+      .verification-stat strong { min-width: 98px; font-size: 23px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; animation: none !important; transition: none !important; }
+    }
+    @media print {
+      .site-header, .hero-actions, .hero-secondary, .filters, .expand, .copy-button, .menu-toggle, .focus-nav { display: none; }
+      .section { padding: 32px 0; }
+      .wrap { width: 100%; }
+      .hero-inner { padding: 40px 0; }
+      .demo-card, .result-card, .audit-card, .ablation-card { break-inside: avoid; }
+      .terminal { color: var(--ink); background: white; }
+      .terminal pre { white-space: pre-wrap; }
+    }
+  </style>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+    <symbol id="i-brand" viewBox="0 0 36 36">
+      <rect width="36" height="36" rx="10" fill="#2563eb"/>
+      <path d="M7 11.5 17.8 17 29 7.5M7 17l10.8 5.5L29 13M7 22.5 17.8 28 29 18.5" fill="none" stroke="white" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-github" viewBox="0 0 24 24">
+      <path fill="currentColor" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.11.79-.25.79-.56v-2.17c-3.23.7-3.91-1.37-3.91-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.78 1.2 1.78 1.2 1.03 1.78 2.71 1.27 3.37.98.11-.75.4-1.27.73-1.56-2.58-.29-5.29-1.29-5.29-5.73 0-1.27.45-2.3 1.2-3.12-.12-.3-.52-1.48.12-3.08 0 0 .98-.31 3.19 1.19a11.1 11.1 0 0 1 5.81 0c2.22-1.5 3.19-1.19 3.19-1.19.64 1.6.24 2.78.12 3.08.75.82 1.2 1.85 1.2 3.12 0 4.45-2.72 5.43-5.31 5.72.42.36.79 1.07.79 2.15v3.19c0 .31.21.68.8.56A11.6 11.6 0 0 0 12 .7Z"/>
+    </symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24">
+      <path d="M5 12h14m-6-6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-left" viewBox="0 0 24 24">
+      <path d="M19 12H5m6-6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-up" viewBox="0 0 24 24">
+      <path d="M12 19V5m-6 6 6-6 6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-external" viewBox="0 0 24 24">
+      <path d="M7 17 17 7M7 7h10v10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24">
+      <path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M7 4.8a1 1 0 0 1 1.5-.87l12 7.2a1 1 0 0 1 0 1.74l-12 7.2A1 1 0 0 1 7 19.2Z" fill="currentColor"/>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="m12 3 8 3v6c0 4.2-3.5 7.2-8 9-4.5-1.8-8-4.8-8-9V6Zm-3.5 9 2.3 2.3 4.8-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24">
+      <path d="M4 6h16M4 12h16M4 18h16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-close" viewBox="0 0 24 24">
+      <path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-info" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <path d="M12 11v5m0-9v.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-planner" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="6" rx="1.5"/>
+        <rect x="14" y="15" width="7" height="6" rx="1.5"/>
+        <path d="M10 6h7.5v5m-3 0 3 3 3-3M6.5 9v9H10"/>
+      </g>
+    </symbol>
+    <symbol id="i-vision" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M3 12s3.5-5 9-5 9 5 9 5-3.5 5-9 5-9-5-9-5Z"/>
+        <circle cx="12" cy="12" r="2.5"/>
+      </g>
+    </symbol>
+    <symbol id="i-pulse" viewBox="0 0 24 24">
+      <path d="M2 12h5l3-8 4 16 3-8h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="5" y="10" width="14" height="11" rx="2"/>
+        <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/>
+      </g>
+    </symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="8" y="8" width="12" height="13" rx="2"/>
+        <path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>
+      </g>
+    </symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24">
+      <path d="m4 6 6 6-6 6m9 0h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="i-chart" viewBox="0 0 24 24">
+      <path d="M4 4v16h16M8 15h4m-4-5h8m-8-5h12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+  </svg>
+
+  <a href="#main" class="skip">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap navbar">
+      <a class="brand" href="#overview" aria-label="Skydive-RUA home">
+        <svg class="brand-mark" aria-hidden="true"><use href="#i-brand"/></svg>
+        Skydive-RUA
+      </a>
+      <nav class="nav-links" id="navigation" aria-label="Main navigation">
+        <a href="#overview" class="active" aria-current="location">Overview</a>
+        <a href="#demos">Demos</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#zero-oracle">Zero-Oracle</a>
+        <a href="#quick-start">Quick Start</a>
+      </nav>
+      <a class="btn dark nav-github" href="https://github.com/VisionChengzhuo/skydive-embodied-harness" target="_blank" rel="noopener noreferrer" aria-label="View Skydive-RUA on GitHub">
+        <svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>
+        <span>GitHub</span>
+      </a>
+      <button class="menu-toggle" aria-expanded="false" aria-controls="navigation" aria-label="Open navigation">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="overview" aria-labelledby="hero-title">
+      <div class="wrap">
+        <div class="hero-inner">
+          <div class="hero-copy">
+            <div class="hero-label">
+              <span class="badge">
+                <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+                Zero-oracle verified
+              </span>
+              <span>5 embodied benchmarks</span>
+            </div>
+            <h1 id="hero-title">Skydive<span>-RUA</span></h1>
+            <h2 class="hero-subtitle">Real-Time Zero-Oracle<br>Robot-Use Agent Harness</h2>
+            <p class="hero-description">
+              A robot can begin moving while its vision-language model is still planning. Skydive-RUA streams actions, tracks objects through RGB-D cameras, and redirects motion in flight using joint encoders and visual feedback.
             </p>
-            <div class="buttons">
-              <a class="primary" href="#demos"
-                ><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <path d="M3 2Q3 .8 4.2 1.5L14 7.2Q15.2 8 14 8.8L4.2 14.5Q3 15.2 3 14Z" /></svg
-                >观看演示</a
-              >
-              <a class="secondary" href="#benchmarks"
-                >查看基准评测
-                <svg class="arrow" viewBox="0 0 18 18" aria-hidden="true">
-                  <path d="M2 9h14m-6-6 6 6-6 6" /></svg
-              ></a>
+            <div class="hero-actions">
+              <a class="btn primary" href="#demos">
+                <svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>
+                Watch demos
+              </a>
+              <a class="btn" href="#benchmarks">
+                Explore results
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
+              </a>
+            </div>
+            <div class="hero-secondary">
+              <a href="https://github.com/VisionChengzhuo/skydive-embodied-harness" target="_blank" rel="noopener noreferrer">
+                <svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>
+                Source code
+              </a>
+              <span aria-hidden="true">·</span>
+              <a href="#quick-start">
+                <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>
+                Quick Start
+              </a>
             </div>
           </div>
-          <figure class="workspace" aria-label="机械臂工作空间与连续轨迹示意图">
-            <img
-              src="./assets/workspace.webp"
-              width="1536"
-              height="1024"
-              alt="机械臂在黑碗上方准备抓取，蓝色弧线标出转向路径"
-            />
-            <svg viewBox="0 0 768 512" aria-hidden="true" fill="none" stroke="currentColor">
-              <g stroke-width="1.7">
-                <path d="M72 412v-15h15m94 0h16v15m0 54v16h-16m-94 0H72v-16" />
-                <path id="arc" stroke-dasharray="5 5" d="M136 390C206 263 350 261 429 435" />
-                <circle cx="136" cy="390" r="4" fill="white" />
-                <ellipse cx="429" cy="435" rx="32" ry="12" stroke-width="1" fill="#246aff18" />
-                <ellipse cx="429" cy="435" rx="18" ry="6" stroke-width="1.3" />
-                <ellipse cx="429" cy="435" rx="6" ry="2" fill="currentColor" />
-                <circle cx="276" cy="299" r="5" fill="white" />
-                <path stroke-width="1" d="M279 294l25-32h22" />
-              </g>
-              <text x="334" y="266" fill="currentColor" stroke="none" font-size="12" letter-spacing="1">
-                C² TRAJECTORY
-              </text>
-              <circle class="tracer" r="5" fill="#246aff" stroke="white" stroke-width="2">
-                <animateMotion dur="4s" repeatCount="indefinite"><mpath href="#arc" /></animateMotion>
-              </circle>
-              <g transform="translate(668 91)" stroke-width="1.2">
-                <path d="M0 -30V0l26 10M0 0l-25 11" />
-                <circle r="2" fill="currentColor" />
-                <text stroke="none" fill="currentColor" font-size="11">
-                  <tspan x="-3" y="-36">Z</tspan>
-                  <tspan x="-36" y="16">Y</tspan>
-                  <tspan x="30" y="16">X</tspan>
-                </text>
-              </g>
-            </svg>
-          </figure>
-        </div>
-      </section>
-      <div class="band"><div class="wrap kpis" id="kpis"></div></div>
-      <section id="demos" class="wrap block">
-        <div class="sectionhead">
-          <div>
-            <div class="eyebrow">DEMO THEATER</div>
-            <h2>交互演示剧场</h2>
-          </div>
-          <div id="demoTabs" class="tabs" aria-label="选择演示"></div>
-        </div>
-        <div class="theater" id="screen"></div>
-      </section>
-      <section id="benchmarks" class="soft block">
-        <div class="wrap">
-          <div class="sectionhead">
-            <div>
-              <div class="eyebrow">BENCHMARKS</div>
-              <h2>基准评测与消融实验</h2>
-            </div>
-            <a class="status" href="#proof" data-icon="shield">严格零作弊 · 0/0/0/0 PASS</a>
-          </div>
-          <div class="panel">
-            <div class="sectionhead">
-              <div>
-                <small>CONTROLLED ABLATION</small>
-                <h3>同任务四路受控消融</h3>
-                <p>10 个匹配任务 × 4 种控制策略，共 40 个回合（严格零作弊纯视觉）</p>
-              </div>
-              <strong class="speedup">9.22× <span>提速</span></strong>
-            </div>
-            <div id="ablation" class="chart"></div>
-            <p id="abnote">
-              流式首段起飞将平均耗时从 55.03 s 降至 5.97 s（9.22× 提速，Prompt Cache 命中 91.0%）；三时钟全双工异步同样实现 10/10 满分（7.76 s，轮间停顿 0 ms，Cache 命中 95.8%，快时钟 52.5 Hz）。
-            </p>
-          </div>
-          <div class="panel">
-            <small>LIBERO / FOUR SUITES</small>
-            <h3>四套件完成率与耗时</h3>
-            <div id="models" class="choices" aria-label="选择模型与评测记录"></div>
-            <p id="runinfo" aria-live="polite"></p>
-            <div id="suites" class="chart"></div>
-          </div>
-          <details class="panel">
-            <summary>40 项任务验证明细 <span>GPT-6.2 Astra · 最高分轮</span></summary>
-            <div class="choices" id="filters" aria-label="按套件筛选"></div>
-            <div class="tablewrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>套件 / ID</th>
-                    <th>任务指令</th>
-                    <th>结果</th>
-                    <th>轮数</th>
-                    <th>耗时</th>
-                  </tr>
-                </thead>
-                <tbody id="tasks"></tbody>
-              </table>
-            </div>
-          </details>
-          <div class="panel ecosystem">
-            <div class="sectionhead">
-              <div>
-                <small>MULTI-BENCHMARK EXTENSION</small>
-                <h3>高保真仿真与多基准统一扩展</h3>
-                <p>同一套零作弊纯视觉控制框架已扩展接入 6 个主流具身基准，包含 IsaacSim 5.1 RTX 写实双臂场景。</p>
-              </div>
-              <span class="status" data-icon="camera">IsaacSim 5.1 RTX · 双臂写实渲染</span>
-            </div>
-            <div class="ecogrid">
-              <figure class="rtxcard">
-                <div class="screenhead">
-                  <small><i></i> ROBODOJO &nbsp; / &nbsp; ISAACSIM 5.1 RTX · ARX X5</small>
-                  <span>0% SIM ORACLE</span>
+          <div class="hero-visual">
+            <div class="hero-grid" aria-hidden="true"></div>
+            <figure class="hero-frame">
+              <button class="hero-media" id="hero-demo" aria-label="Focus on the mid-air human intent redirect demonstration">
+                <img src="./assets/demos/demo7_midflight_intent_override_preview.gif" alt="A Franka Panda robot changes its trajectory in mid-air after a human redirects the task." fetchpriority="high">
+                <span class="expand"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg></span>
+              </button>
+              <figcaption class="hero-caption">
+                <div>
+                  <strong>Mid-air human intent redirect</strong>
+                  <p class="numeric">1.25 ms stream abort · 0.073 m/s minimum turn speed</p>
                 </div>
-                <button type="button" class="rtxzoom" id="openRobodojo" aria-label="放大查看 RoboDojo RTX 实机渲染图">
-                  <img
-                    src="./assets/robodojo_dual_arm_rtx.png"
-                    width="696"
-                    height="520"
-                    alt="RoboDojo IsaacSim 5.1 RTX 双臂机械臂桌面叠碗写实仿真，含 SAM 3 轮廓分割与腕部近景视图"
-                  />
-                </button>
-                <figcaption>
-                  桌面木纹光追渲染 + 双臂 ARX X5 + SAM 3 实时目标轮廓分割 + 腕部近景闭环视图
-                </figcaption>
-              </figure>
-              <div class="ecolist">
-                <article>
-                  <strong>LIBERO 四套件</strong>
-                  <span>已完成 · 82.5%</span>
-                  <p>Spatial 10/10 · Object 9/10 · Goal 7/10 · LIBERO-10 7/10（最快轮 12.65 s）</p>
-                </article>
-                <article>
-                  <strong>LIBERO-Pro（4 类泛化）</strong>
-                  <span>已完成 · 62.5%</span>
-                  <p>Astra 20/32（lan 87.5%，spatial 8/8 @ 6.99 s，提速轮成功均 10.25 s）；DeepSeek 14/32（43.8%）。</p>
-                </article>
-                <article>
-                  <strong>LIBERO-Plus（7 类扰动）</strong>
-                  <span>已完成 · 57.1%</span>
-                  <p>Astra 16/28（指令/布局/噪声均 75%，p50 16.51 s）；DeepSeek 11/28（39.3%）。</p>
-                </article>
-                <article>
-                  <strong>RoboDojo / RoboTwin / RoboCasa</strong>
-                  <span>多仿真联调中</span>
-                  <p>RoboDojo（IsaacSim 5.1 RTX 双臂）已跑通实机长轨迹；RoboTwin 2.0 与 RoboCasa 适配层终审修补中。</p>
-                </article>
-              </div>
-            </div>
-          </div>
-          <div id="proof">
-            <div class="eyebrow">INDEPENDENT AUDIT</div>
-            <h2>严格零作弊意味着什么？</h2>
-            <div class="proofgrid">
-              <article>
-                <div data-icon="camera">01</div>
-                <h3>零仿真物体真值</h3>
-                <p>
-                  只用双视角 RGB-D 相机采集画面，由 8 卡 SAM 3
-                  重建点云。代码一旦读取仿真物体坐标，立即抛出异常。
-                </p>
-              </article>
-              <article>
-                <div data-icon="book">02</div>
-                <h3>零任务词表过拟合</h3>
-                <p>
-                  清空物体名和品牌词表，移除手工偏置。系统从指令中提取通用名词，依据实测几何信息定位目标。
-                </p>
-              </article>
-              <article>
-                <div data-icon="pulse">03</div>
-                <h3>纯机械臂关节力矩残差</h3>
-                <p>
-                  只用关节力矩残差估算外力，禁用仿真接触力和约束力真值。空载测得 0.07 N，撞桌时为 223.8 N。
-                </p>
-              </article>
-              <article>
-                <div data-icon="shield">04</div>
-                <h3>严格整局离线判分</h3>
-                <p>
-                  执行中从不向仿真器查询成败。独立大模型终审覆盖全部 10 个核心模块、14,170 行源码，结果为 0/0/0/0
-                  PASS。
-                </p>
-              </article>
-            </div>
+                <span class="signal">No braking stop</span>
+              </figcaption>
+            </figure>
           </div>
         </div>
-      </section>
-      <section id="architecture" class="block">
-        <div class="wrap">
-          <div class="sectionhead">
-            <div>
-              <div class="eyebrow">SYSTEM ARCHITECTURE</div>
-              <h2>三时钟全双工架构</h2>
-            </div>
-            <small>C² · MID-FLIGHT HOT-SWAP</small>
+        <div class="metric-strip numeric" aria-label="Selected experimental results">
+          <div class="metric">
+            <strong>82.5<span>%</span></strong>
+            <small>Base LIBERO</small>
+            <span>33 of 40 tasks completed</span>
           </div>
-          <p>
-            选择抓取场景，观察机械臂如何在运动中切换目标。演示使用实测时钟参数，轨迹与瞬时速度由浏览器模拟。
-          </p>
-          <div id="scenarios" aria-label="模拟抓取场景"></div>
-          <div class="sim">
-            <div class="stage">
-              <div class="screenhead">
-                <small><i></i> 俯视模拟</small><output id="phase" aria-live="polite"></output>
-              </div>
-              <canvas
-                id="arm"
-                width="1440"
-                height="760"
-                aria-label="机械臂俯视模拟，实线为已移动轨迹，虚线为规划轨迹"
-              ></canvas>
-              <div class="legend"><span>执行轨迹</span><span>规划轨迹</span><b id="minimum"></b></div>
-            </div>
-            <div id="signals"></div>
+          <div class="metric">
+            <strong>9.04<span>×</span></strong>
+            <small>Streaming speedup</small>
+            <span>Matched Spatial ablation</span>
           </div>
-          <div id="nodes" aria-label="查看模块详情"></div>
-          <div id="inspector" aria-live="polite"></div>
+          <div class="metric">
+            <strong>1.25<span> ms</span></strong>
+            <small>Stream abort</small>
+            <span>Mid-air intent redirect</span>
+          </div>
+          <div class="metric">
+            <strong>0<span> / 4</span></strong>
+            <small>Suites with violations</small>
+            <span>Poisoned-oracle runtime check</span>
+          </div>
         </div>
-      </section>
-      <section id="quickstart" class="wrap block">
-        <div class="sectionhead">
+      </div>
+    </section>
+
+    <section class="section tinted" id="demos" aria-labelledby="demos-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div class="kicker">01 / Demonstrations</div>
+          <div class="heading-row">
+            <h2 id="demos-title">See the robot adapt in motion.</h2>
+            <span class="badge blue" id="demo-count" aria-live="polite">9 demonstrations</span>
+          </div>
+          <p>Explore continuous trajectory updates, recovery from disturbances, and coordinated dual-arm manipulation. Select any recording for a closer look.</p>
+        </div>
+        <div class="filters" role="group" aria-label="Filter demonstrations">
+          <button class="filter" data-filter="all" aria-pressed="true">All <span>9</span></button>
+          <button class="filter" data-filter="realtime" aria-pressed="false">Mid-Air Real-Time <span>3</span></button>
+          <button class="filter" data-filter="dual" aria-pressed="false">Dual-Arm RoboDojo <span>3</span></button>
+          <button class="filter" data-filter="robustness" aria-pressed="false">Robustness &amp; Long-Horizon <span>3</span></button>
+        </div>
+        <div class="demo-grid" id="demo-grid"></div>
+        <p class="demo-note">The three RoboDojo recordings use dual-arm ARX X5 robots in IsaacSim 5.1.0. Each selected episode received an official score of 100.0. Aggregate performance appears in the benchmark explorer.</p>
+      </div>
+    </section>
+
+    <section class="section" id="architecture" aria-labelledby="architecture-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div class="kicker">02 / System architecture</div>
+          <h2 id="architecture-title">Three clocks, one continuous motion.</h2>
+          <p>Planning, perception, and control run at different rates. A shared execution state lets the robot act on the first valid phase and incorporate new observations as the plan unfolds.</p>
+        </div>
+        <figure class="architecture-frame">
+          <div class="figure-top">
+            <span>Figure 1 · System overview</span>
+            <button id="expand-architecture" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg>
+              Expand diagram
+            </button>
+          </div>
+          <button class="architecture-image" id="architecture-media" aria-label="Open the system architecture diagram">
+            <img src="./assets/system_architecture.svg" alt="Skydive-RUA Three-Clock System Architecture" />
+          </button>
+          <figcaption>Visual observations inform the planner and update motion targets. The controller checks each phase before execution and can interrupt an active trajectory when the task changes.</figcaption>
+        </figure>
+        <div class="pillars">
+          <article class="pillar">
+            <div class="pillar-icon"><svg class="icon" aria-hidden="true"><use href="#i-planner"/></svg></div>
+            <span class="clock-name">Slow clock</span>
+            <h3>Streaming planning</h3>
+            <p>The vision-language model generates an ordered sequence of action phases. The first phase can start once the harness validates its geometry and reachability, while later phases are still arriving.</p>
+          </article>
+          <article class="pillar">
+            <div class="pillar-icon"><svg class="icon" aria-hidden="true"><use href="#i-vision"/></svg></div>
+            <span class="clock-name">Medium clock</span>
+            <h3>RGB-D perception</h3>
+            <p>SAM 3 masks and calibrated depth observations recover object geometry. A local tracker updates target positions as objects move, while encoder-based kinematics mask the robot itself.</p>
+          </article>
+          <article class="pillar">
+            <div class="pillar-icon"><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg></div>
+            <span class="clock-name">Fast clock · 40–85 Hz</span>
+            <h3>Continuous control</h3>
+            <p>The controller replaces a trajectory in flight while preserving position, velocity, and acceleration continuity. Proprioceptive monitors can interrupt execution when contact or gripper behavior changes.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section tinted" id="benchmarks" aria-labelledby="benchmarks-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div class="kicker">03 / Evaluation</div>
+          <h2 id="benchmarks-title">Five embodied benchmarks.</h2>
+          <p>Compare two vision-language models across single-arm and dual-arm tasks. Inspect the evaluation size, timing, and suite-level results for each benchmark.</p>
+        </div>
+
+        <div class="explorer">
+          <div class="explorer-toolbar">
+            <span class="toolbar-title">Benchmark explorer</span>
+            <div class="segmented" role="group" aria-label="Select model">
+              <button data-model="both" aria-pressed="true">Both Models</button>
+              <button data-model="astra" aria-pressed="false"><span class="dot"></span>GPT-6.2 Astra</button>
+              <button data-model="deep" aria-pressed="false"><span class="dot deep"></span>DeepSeek-V4.1-Flash</button>
+            </div>
+          </div>
+          <div class="overview-chart">
+            <div class="chart-legend">
+              <span>Task completion rate</span>
+              <div class="legend-models" id="chart-legend"></div>
+            </div>
+            <div class="chart-axis" aria-hidden="true">
+              <span></span>
+              <div class="axis-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+              <span></span>
+            </div>
+            <div id="chart" class="numeric" aria-label="Completion rates by benchmark"></div>
+            <p class="chart-note">The overview shows the primary evaluation for each model. Counts report completed episodes over scheduled episodes. RoboDojo uses full passes and has different evaluation sizes for the two models. Select a row to inspect the underlying results.</p>
+          </div>
+          <div class="benchmark-tabs" role="tablist" aria-label="Benchmark details" id="benchmark-tabs"></div>
+          <div id="benchmark-panel" class="benchmark-panel" role="tabpanel" tabindex="0"></div>
+          <div class="sr-only" id="benchmark-status" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="ablation">
+          <h3>Controlled three-way streaming ablation</h3>
+          <p>LIBERO Spatial, with matched initial states across all three configurations.</p>
+          <div class="ablation-grid numeric">
+            <article class="ablation-card">
+              <span class="step">01</span>
+              <h4>Legacy single-move</h4>
+              <div class="ablation-result"><strong>50%</strong><span>52.4 s</span></div>
+              <div class="track" role="progressbar" aria-label="Legacy single-move completion" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="--value:50%"></span></div>
+              <p>One motion per planning turn.</p>
+            </article>
+            <article class="ablation-card">
+              <span class="step">02</span>
+              <h4>Multi-move</h4>
+              <div class="ablation-result"><strong>50%</strong><span>28.9 s</span></div>
+              <div class="track" role="progressbar" aria-label="Multi-move completion" aria-valuenow="50" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="--value:50%"></span></div>
+              <p>Multiple motions per planning turn.</p>
+            </article>
+            <article class="ablation-card featured">
+              <span class="step">03</span>
+              <span class="badge blue">9.04× faster</span>
+              <h4>Skydive-RUA Full</h4>
+              <div class="ablation-result"><strong>100%</strong><span>5.80 s</span></div>
+              <div class="track" role="progressbar" aria-label="Skydive-RUA Full completion" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="--value:100%"></span></div>
+              <p>10/10 completed · 5.4 s median.</p>
+            </article>
+          </div>
+          <div class="ablation-note">
+            <strong>RTC handover and proprioception.</strong> A separate controlled study covered 80 matched episodes on Goal and Long-Horizon tasks, with 20 episodes per configuration. The baseline completed 11/20 in 29.18 s. RTC handover completed 11/20 in 30.91 s, raw proprioceptive input completed 8/20 in 32.18 s, and both together completed 11/20 in 28.62 s. Neither option improved completion over the baseline. Both remain opt-in, with <code>enable_rtc_handover=False</code> and <code>enable_proprio_stream=False</code>.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="zero-oracle" aria-labelledby="verification-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div class="kicker">04 / Verification</div>
+          <div class="heading-row">
+            <h2 id="verification-title">Zero-oracle verification<br>and adversarial audits.</h2>
+            <span class="badge">
+              <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
+              Runtime checks passed
+            </span>
+          </div>
+          <p>With <code>allow_sim_oracle=False</code>, the agent observes the scene through calibrated RGB-D cameras and reads the robot’s own sensors. Privileged simulator state stays outside the decision loop.</p>
+        </div>
+        <div class="verification-summary numeric">
+          <div class="verification-stat">
+            <strong>0</strong>
+            <span>Oracle-access violations across four LIBERO suites</span>
+          </div>
+          <div class="verification-stat">
+            <strong>&lt; 12 µm</strong>
+            <span>Encoder-only forward kinematics error</span>
+          </div>
+          <div class="verification-stat">
+            <strong>204/204</strong>
+            <span>Unit tests passing</span>
+          </div>
+        </div>
+        <div class="audit-grid">
+          <article class="audit-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>Restricted observations</h3>
+            <p>The agent estimates object locations from camera observations. Joint encoders supply the robot configuration for forward kinematics. Object poses, hidden contact states, and benchmark completion signals are unavailable to the planner.</p>
+          </article>
+          <article class="audit-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-pulse"/></svg>Poisoned-oracle runtime check</h3>
+            <p>The verification harness replaced privileged state accessors with functions that raise an error on access. Live runs across Spatial, Object, Goal, and Long-Horizon recorded zero violations. The checks also confirmed that uncalibrated support planes are rejected.</p>
+          </article>
+          <article class="audit-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>Cryptographic SAM 3 attestation</h3>
+            <p>The vision server publishes SHA-256 fingerprints of its implementation and loaded SAM 3 weights. Evaluation manifests record those fingerprints so reviewers can verify which code and model produced the visual observations.</p>
+          </article>
+          <article class="audit-card">
+            <h3><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Independent anti-hack audits</h3>
+            <p>Independent GPT-6.2 Astra (high) reviews examined the runtime, benchmark adapters, evaluation runners, and launch scripts. The audits checked for privileged information, task-specific shortcuts, grading manipulation, and gaps in motion verification.</p>
+          </article>
+        </div>
+        <div class="rubric">
+          <svg class="icon" aria-hidden="true"><use href="#i-info"/></svg>
           <div>
-            <div class="eyebrow">QUICK START</div>
-            <h2>快速开始</h2>
-          </div>
-          <a class="repo" href="https://github.com/VisionChengzhuo/skydive-embodied-harness"
-            >GitHub 仓库 ↗</a
-          >
-        </div>
-        <p class="sectionnote">
-          在项目根目录运行。先安装仓库依赖，配置本机 LIBERO、SAM 3 权重路径与 API 密钥。
-        </p>
-        <div class="quickgrid">
-          <div class="terminal">
-            <div class="terminalhead">BASH<button id="copy">复制</button></div>
-            <pre><code id="commands"># 1 · 载入本地环境配置
-source .env.local
-
-# 2 · 启动 SAM 3 视觉服务
-./scripts/launch_vision_fleet.sh start --gpus 0 --base-port 18900
-
-# 3 · 运行四套件纯视觉评测
-./run_eval.sh --mode benchmark --suite all4 --trials 1 \
-  --gpus 0 --workers 1 --perception-mode visual_rgbd \
-  --model openai/gpt-6.2-astra</code></pre>
-          </div>
-          <div class="panel codemap">
-            <small>CODEBASE MAP</small>
-            <h3>核心模块</h3>
-            <table>
-              <tbody>
-                <tr>
-                  <td>轨迹生成</td>
-                  <td>streaming_otg.py</td>
-                </tr>
-                <tr>
-                  <td>三时钟异步</td>
-                  <td>async_clocks.py</td>
-                </tr>
-                <tr>
-                  <td>视觉感知</td>
-                  <td>visual_perception.py</td>
-                </tr>
-                <tr>
-                  <td>流式推理</td>
-                  <td>vlm_client.py</td>
-                </tr>
-                <tr>
-                  <td>控制循环</td>
-                  <td>harness_loop.py</td>
-                </tr>
-                <tr>
-                  <td>双臂 RTX 仿真</td>
-                  <td>robodojo_env.py</td>
-                </tr>
-              </tbody>
-            </table>
+            <h3>What the audit covers</h3>
+            <p><strong>Cat-A</strong> covers simulator-state leakage. <strong>Cat-B</strong> covers benchmark-specific shortcuts and execution or grading integrity. Both categories can block a passing verdict. <strong>Cat-C</strong> records hardware-transfer considerations, including calibration drift, physical emergency stops, and sensor noise. These are non-blocking advisories. The audit makes no claim of physical deployment certification.</p>
           </div>
         </div>
-      </section>
-    </main>
-    <footer>
-      <div class="wrap"><b>Skydive-RUA</b><a href="#overview">返回顶部 ↑</a></div>
-    </footer>
-    <dialog id="zoom" aria-label="关键帧预览">
-      <div class="screenhead">
-        <p aria-live="polite"></p>
-        <button id="close" aria-label="关闭关键帧">×</button>
       </div>
-      <div class="capture"><img alt="" /></div>
-      <div class="paging">
-        <button id="previous" aria-label="上一帧">←</button><span></span
-        ><button id="next" aria-label="下一帧">→</button>
+    </section>
+
+    <section class="section tinted" id="quick-start" aria-labelledby="quick-title">
+      <div class="wrap">
+        <div class="section-heading">
+          <div class="kicker">05 / Reproducibility</div>
+          <h2 id="quick-title">Quick Start</h2>
+          <p>Configure your environment, start the SAM 3 vision server, and run an evaluation. The offline test suite can be run independently of the vision server.</p>
+        </div>
+        <div class="code-box">
+          <div class="code-tabs" role="tablist" aria-label="Quick Start commands" id="code-tabs">
+            <button role="tab" id="code-tab-0" aria-controls="code-panel" aria-selected="true" tabindex="0" data-code="0">Environment Setup</button>
+            <button role="tab" id="code-tab-1" aria-controls="code-panel" aria-selected="false" tabindex="-1" data-code="1">Vision Server</button>
+            <button role="tab" id="code-tab-2" aria-controls="code-panel" aria-selected="false" tabindex="-1" data-code="2">Run Benchmarks</button>
+            <button role="tab" id="code-tab-3" aria-controls="code-panel" aria-selected="false" tabindex="-1" data-code="3">Unit Tests</button>
+          </div>
+          <div id="code-panel" role="tabpanel" aria-labelledby="code-tab-0" tabindex="0">
+            <p class="code-intro" id="code-intro"></p>
+            <div class="terminal">
+              <div class="terminal-bar">
+                <span class="terminal-language"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>bash</span>
+                <button class="copy-button" id="copy-code" aria-label="Copy commands to clipboard">
+                  <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre tabindex="0" aria-label="Shell commands"><code id="code-content"></code></pre>
+            </div>
+          </div>
+        </div>
+        <div class="sr-only" role="status" aria-live="polite" id="copy-status"></div>
+        <div class="quick-foot">
+          <p>Install the dependencies and simulator required by your selected benchmark. Keep model credentials in your local environment and out of version control. Run the commands from the repository root after setup.</p>
+          <a class="text-link" href="https://github.com/VisionChengzhuo/skydive-embodied-harness#quick-start" target="_blank" rel="noopener noreferrer">
+            Repository instructions
+            <svg class="icon" aria-hidden="true"><use href="#i-external"/></svg>
+          </a>
+        </div>
       </div>
-    </dialog>
-    <script id="telemetry" type="application/json">{
-  "allow_sim_oracle": false,
-  "best": {
-    "per_suite": [
-      {
-        "suite": "libero_spatial",
-        "n_episodes": 10,
-        "env_success_count": 10,
-        "env_success_rate": 1.0,
-        "avg_turns": 1.1,
-        "avg_wall_s": 7.39,
-        "avg_success_wall_s": 7.39,
-        "avg_visible_pause_ms": 5170.1,
-        "avg_vlm_wall_ms": 5874.5
-      },
-      {
-        "suite": "libero_object",
-        "n_episodes": 10,
-        "env_success_count": 9,
-        "env_success_rate": 0.9,
-        "avg_turns": 1.2,
-        "avg_wall_s": 8.15,
-        "avg_success_wall_s": 8.19,
-        "avg_visible_pause_ms": 5169.8,
-        "avg_vlm_wall_ms": 5850.9
-      },
-      {
-        "suite": "libero_goal",
-        "n_episodes": 10,
-        "env_success_count": 7,
-        "env_success_rate": 0.7,
-        "avg_turns": 3.5,
-        "avg_wall_s": 23.65,
-        "avg_success_wall_s": 18.53,
-        "avg_visible_pause_ms": 6677.1,
-        "avg_vlm_wall_ms": 7051.2
-      },
-      {
-        "suite": "libero_10",
-        "n_episodes": 10,
-        "env_success_count": 7,
-        "env_success_rate": 0.7,
-        "avg_turns": 4.2,
-        "avg_wall_s": 30.45,
-        "avg_success_wall_s": 17.69,
-        "avg_visible_pause_ms": 5656.8,
-        "avg_vlm_wall_ms": 5797.8
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <div class="footer-brand">
+        <a class="brand" href="#overview">
+          <svg class="brand-mark" aria-hidden="true"><use href="#i-brand"/></svg>
+          Skydive-RUA
+        </a>
+        <p>Real-Time Zero-Oracle Robot-Use Agent Harness</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/VisionChengzhuo/skydive-embodied-harness" target="_blank" rel="noopener noreferrer">
+          <svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>GitHub
+        </a>
+        <a href="#overview">Back to top<svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="focus-dialog" aria-labelledby="focus-title" aria-describedby="focus-description">
+    <div class="focus-top">
+      <h3 id="focus-title"></h3>
+      <button class="close-button" id="close-focus" aria-label="Close focus view">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+      </button>
+    </div>
+    <div id="focus-media" class="focus-media"></div>
+    <div class="focus-bottom">
+      <p id="focus-description"></p>
+      <div class="focus-nav" id="focus-nav">
+        <button id="previous-demo" aria-label="Previous demonstration"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
+        <span id="focus-position"></span>
+        <button id="next-demo" aria-label="Next demonstration"><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></button>
+      </div>
+    </div>
+  </dialog>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const $ = (selector, root = document) => root.querySelector(selector);
+      const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+      const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+      const escapeHTML = value => String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+
+      // Navigation
+      const navigation = $("#navigation");
+      const menuToggle = $(".menu-toggle");
+      const navLinks = $$(".nav-links a");
+      const sections = navLinks.map(link => $(link.getAttribute("href")));
+
+      function setMenu(open) {
+        navigation.classList.toggle("open", open);
+        menuToggle.setAttribute("aria-expanded", String(open));
+        menuToggle.setAttribute("aria-label", open ? "Close navigation" : "Open navigation");
+        $("use", menuToggle).setAttribute("href", open ? "#i-close" : "#i-menu");
       }
-    ],
-    "avg_wall_s": 17.41,
-    "avg_success_wall_s": 12.16,
-    "env_success_count": 33
-  },
-  "fast": {
-    "per_suite": [
-      {
-        "suite": "libero_spatial",
-        "n_episodes": 10,
-        "env_success_count": 10,
-        "env_success_rate": 1.0,
-        "avg_turns": 1.1,
-        "avg_wall_s": 7.79,
-        "avg_success_wall_s": 7.79,
-        "avg_visible_pause_ms": 5530.2,
-        "avg_vlm_wall_ms": 6115.8
-      },
-      {
-        "suite": "libero_object",
-        "n_episodes": 10,
-        "env_success_count": 9,
-        "env_success_rate": 0.9,
-        "avg_turns": 1.2,
-        "avg_wall_s": 6.66,
-        "avg_success_wall_s": 6.69,
-        "avg_visible_pause_ms": 4179.8,
-        "avg_vlm_wall_ms": 4836.1
-      },
-      {
-        "suite": "libero_goal",
-        "n_episodes": 10,
-        "env_success_count": 7,
-        "env_success_rate": 0.7,
-        "avg_turns": 2.9,
-        "avg_wall_s": 15.22,
-        "avg_success_wall_s": 9.78,
-        "avg_visible_pause_ms": 4125.2,
-        "avg_vlm_wall_ms": 4518.5
-      },
-      {
-        "suite": "libero_10",
-        "n_episodes": 10,
-        "env_success_count": 4,
-        "env_success_rate": 0.4,
-        "avg_turns": 3.8,
-        "avg_wall_s": 20.93,
-        "avg_success_wall_s": 12.43,
-        "avg_visible_pause_ms": 4506.5,
-        "avg_vlm_wall_ms": 4701.4
+
+      menuToggle.addEventListener("click", () => {
+        setMenu(menuToggle.getAttribute("aria-expanded") !== "true");
+      });
+
+      navLinks.forEach(link => link.addEventListener("click", () => setMenu(false)));
+
+      document.addEventListener("click", event => {
+        if (!event.target.closest(".site-header")) setMenu(false);
+      });
+
+      document.addEventListener("keydown", event => {
+        if (event.key === "Escape" && navigation.classList.contains("open")) {
+          setMenu(false);
+          menuToggle.focus();
+        }
+      });
+
+      let scrollPending = false;
+      function updateNavigation() {
+        let active = 0;
+        sections.forEach((section, index) => {
+          if (section.getBoundingClientRect().top <= 135) active = index;
+        });
+        if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 4) {
+          active = sections.length - 1;
+        }
+        navLinks.forEach((link, index) => {
+          link.classList.toggle("active", index === active);
+          if (index === active) link.setAttribute("aria-current", "location");
+          else link.removeAttribute("aria-current");
+        });
+        scrollPending = false;
       }
-    ],
-    "avg_wall_s": 12.65,
-    "avg_success_wall_s": 8.54,
-    "env_success_count": 30
-  },
-  "tasks": [
-    {
-      "suite": "libero_10",
-      "task_id": 0,
-      "task_instruction": "put both the alphabet soup and the tomato sauce in the basket",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 12.88
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 1,
-      "task_instruction": "put both the cream cheese box and the butter in the basket",
-      "env_success": true,
-      "total_turns": 6,
-      "total_wall_s": 44.0
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 2,
-      "task_instruction": "turn on the stove and put the moka pot on it",
-      "env_success": true,
-      "total_turns": 3,
-      "total_wall_s": 18.26
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 3,
-      "task_instruction": "put the black bowl in the bottom drawer of the cabinet and close it",
-      "env_success": false,
-      "total_turns": 10,
-      "total_wall_s": 63.74
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 4,
-      "task_instruction": "put the white mug on the left plate and put the yellow and white mug on the right plate",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 8.9
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 5,
-      "task_instruction": "pick up the book and place it in the back compartment of the caddy",
-      "env_success": false,
-      "total_turns": 3,
-      "total_wall_s": 16.02
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 6,
-      "task_instruction": "put the white mug on the plate and put the chocolate pudding to the right of the plate",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 13.71
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 7,
-      "task_instruction": "put both the alphabet soup and the cream cheese box in the basket",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 11.89
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 8,
-      "task_instruction": "put both moka pots on the stove",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 14.2
-    },
-    {
-      "suite": "libero_10",
-      "task_id": 9,
-      "task_instruction": "put the yellow and white mug in the microwave and close it",
-      "env_success": false,
-      "total_turns": 10,
-      "total_wall_s": 100.9
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 0,
-      "task_instruction": "open the middle drawer of the cabinet",
-      "env_success": false,
-      "total_turns": 3,
-      "total_wall_s": 14.3
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 1,
-      "task_instruction": "put the bowl on the stove",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.61
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 2,
-      "task_instruction": "put the wine bottle on top of the cabinet",
-      "env_success": true,
-      "total_turns": 5,
-      "total_wall_s": 37.0
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 3,
-      "task_instruction": "open the top drawer and put the bowl inside",
-      "env_success": true,
-      "total_turns": 7,
-      "total_wall_s": 47.55
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 4,
-      "task_instruction": "put the bowl on top of the cabinet",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 4.67
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 5,
-      "task_instruction": "push the plate to the front of the stove",
-      "env_success": false,
-      "total_turns": 5,
-      "total_wall_s": 32.15
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 6,
-      "task_instruction": "put the cream cheese in the bowl",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 8.02
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 7,
-      "task_instruction": "turn on the stove",
-      "env_success": false,
-      "total_turns": 10,
-      "total_wall_s": 60.35
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 8,
-      "task_instruction": "put the bowl on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 22.38
-    },
-    {
-      "suite": "libero_goal",
-      "task_id": 9,
-      "task_instruction": "put the wine bottle on the rack",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 4.49
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 0,
-      "task_instruction": "pick up the alphabet soup and place it in the basket",
-      "env_success": false,
-      "total_turns": 1,
-      "total_wall_s": 7.78
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 1,
-      "task_instruction": "pick up the cream cheese and place it in the basket",
-      "env_success": true,
-      "total_turns": 3,
-      "total_wall_s": 22.76
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 2,
-      "task_instruction": "pick up the salad dressing and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.53
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 3,
-      "task_instruction": "pick up the bbq sauce and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 4.8
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 4,
-      "task_instruction": "pick up the ketchup and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 10.96
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 5,
-      "task_instruction": "pick up the tomato sauce and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 8.52
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 6,
-      "task_instruction": "pick up the butter and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.23
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 7,
-      "task_instruction": "pick up the milk and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.47
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 8,
-      "task_instruction": "pick up the chocolate pudding and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.05
-    },
-    {
-      "suite": "libero_object",
-      "task_id": 9,
-      "task_instruction": "pick up the orange juice and place it in the basket",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.36
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 0,
-      "task_instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 7.28
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 1,
-      "task_instruction": "pick up the black bowl next to the ramekin and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 6.86
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 2,
-      "task_instruction": "pick up the black bowl from table center and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 6.42
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 3,
-      "task_instruction": "pick up the black bowl on the cookie box and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 6.94
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 4,
-      "task_instruction": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
-      "env_success": true,
-      "total_turns": 2,
-      "total_wall_s": 12.0
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 5,
-      "task_instruction": "pick up the black bowl on the ramekin and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 7.14
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 6,
-      "task_instruction": "pick up the black bowl next to the cookie box and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 6.76
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 7,
-      "task_instruction": "pick up the black bowl on the stove and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 7.18
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 8,
-      "task_instruction": "pick up the black bowl next to the plate and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 7.35
-    },
-    {
-      "suite": "libero_spatial",
-      "task_id": 9,
-      "task_instruction": "pick up the black bowl on the wooden cabinet and place it on the plate",
-      "env_success": true,
-      "total_turns": 1,
-      "total_wall_s": 5.96
-    }
-  ],
-  "ablation": [
-    {
-      "env_success_count": 4,
-      "avg_wall_s": 55.03,
-      "prompt_cache": {
-        "total_prompt_tokens": 592547,
-        "total_cached_tokens": 387816,
-        "hit_ratio": 0.6545
+
+      window.addEventListener("scroll", () => {
+        if (!scrollPending) {
+          scrollPending = true;
+          requestAnimationFrame(updateNavigation);
+        }
+      }, { passive: true });
+
+      window.addEventListener("resize", () => {
+        if (window.innerWidth > 910) setMenu(false);
+        updateNavigation();
+      });
+
+      updateNavigation();
+
+      // Demonstration recordings
+      const demos = [
+        {
+          category: "realtime",
+          label: "Base LIBERO",
+          title: "Mid-Air Human Intent Redirect",
+          source: "./assets/demos/demo7_midflight_intent_override_preview.gif",
+          alt: "The robot redirects its end effector in mid-air after receiving a new human instruction.",
+          description: "A new instruction interrupts the active stream. The arm changes direction without braking to a stop.",
+          stats: ["1.25 ms abort", "0.073 m/s minimum", "Zero braking stops"]
+        },
+        {
+          category: "realtime",
+          label: "Base LIBERO",
+          title: "Mid-Flight Target Chase",
+          source: "./assets/demos/demo6_midflight_chase_hotswap_preview.gif",
+          alt: "A robot follows a target displaced by 13.8 centimeters and updates its trajectory during motion.",
+          description: "The target moves 13.8 cm. A C²-continuous trajectory update preserves motion through the turn.",
+          stats: ["13.8 cm shift", "7.08 s", "1 turn"]
+        },
+        {
+          category: "realtime",
+          label: "Base LIBERO",
+          title: "1× Real-Time Race",
+          source: "./assets/demos/demo5_race_legacy_vs_skydive_preview.gif",
+          alt: "Side-by-side real-time comparison of legacy execution and Skydive-RUA streaming execution.",
+          description: "Legacy execution takes 45.15 s and eight turns. Skydive-RUA completes the same task in 6.61 s and one turn.",
+          stats: ["6.83× faster", "6.61 s", "1 turn"]
+        },
+        {
+          category: "dual",
+          label: "RoboDojo · ARX X5",
+          title: "Stack Blocks",
+          source: "./assets/demos/robodojo_stack_blocks_preview.gif",
+          alt: "A dual-arm ARX X5 robot stacks blocks in IsaacSim.",
+          description: "The two arms coordinate a block-stacking sequence in the official stack_blocks task.",
+          stats: ["Score 100.0", "94.6 s", "Dual-arm"]
+        },
+        {
+          category: "dual",
+          label: "RoboDojo · ARX X5",
+          title: "Cover Blocks",
+          source: "./assets/demos/robodojo_cover_blocks_preview.gif",
+          alt: "A dual-arm ARX X5 robot completes the cover blocks manipulation task.",
+          description: "The robot positions covers over the blocks in the official cover_blocks task.",
+          stats: ["Score 100.0", "176.9 s", "Dual-arm"]
+        },
+        {
+          category: "dual",
+          label: "RoboDojo · ARX X5",
+          title: "Arrange the Largest Number",
+          source: "./assets/demos/robodojo_arrange_largest_number_preview.gif",
+          alt: "Two ARX X5 arms arrange numbered objects to form the largest possible number.",
+          description: "The robot orders numbered objects in the official arrange_largest_number task.",
+          stats: ["Score 100.0", "211.7 s", "Dual-arm"]
+        },
+        {
+          category: "robustness",
+          label: "Base LIBERO",
+          title: "Mid-Grasp Disturbance Recovery",
+          source: "./assets/demos/demo2_disturbance_recovery_preview.gif",
+          alt: "A Franka Panda robot recovers its grasp after a six-centimeter target disturbance.",
+          description: "A 6 cm disturbance changes the grasp target. Visual feedback lets the robot correct the approach.",
+          stats: ["6 cm disturbance", "Grasp recovery"]
+        },
+        {
+          category: "robustness",
+          label: "Base LIBERO",
+          title: "Articulated Drawer & Stove",
+          source: "./assets/demos/demo3_articulated_drawer_stove_preview.gif",
+          alt: "A Franka Panda robot manipulates articulated drawer and stove components using RGB-D observations.",
+          description: "RGB-D geometry guides interactions with articulated fixtures through visual observations.",
+          stats: ["RGB-D geometry", "Articulated fixtures"]
+        },
+        {
+          category: "robustness",
+          label: "Base LIBERO",
+          title: "Long-Horizon Lookahead",
+          source: "./assets/demos/demo4_longhorizon_lookahead_preview.gif",
+          alt: "A robot completes successive stages of a long-horizon manipulation task.",
+          description: "The planner prepares upcoming actions while the robot executes the current stage of a multi-step task.",
+          stats: ["Multi-stage planning", "Lookahead"]
+        }
+      ];
+
+      let currentFilter = "all";
+      const demoGrid = $("#demo-grid");
+      const demoIndices = () => demos.map((demo, index) => ({ demo, index }))
+        .filter(item => currentFilter === "all" || item.demo.category === currentFilter)
+        .map(item => item.index);
+
+      function renderDemos() {
+        const indices = demoIndices();
+        demoGrid.innerHTML = indices.map(index => {
+          const demo = demos[index];
+          const chips = demo.stats.map((stat, i) => {
+            const state = i === 0 ? (demo.category === "dual" ? "verified" : "highlight") : "";
+            return `<span class="chip ${state}">${escapeHTML(stat)}</span>`;
+          }).join("");
+          return `
+            <button class="demo-card" data-demo="${index}" aria-label="Open ${escapeHTML(demo.title)}">
+              <span class="demo-media">
+                <img src="${demo.source}" alt="${escapeHTML(demo.alt)}" loading="lazy" decoding="async">
+                <span class="expand">${icon("expand")}</span>
+              </span>
+              <span class="demo-content">
+                <span class="demo-meta">
+                  <span class="demo-category">${escapeHTML(demo.label)}</span>
+                  <span class="demo-number">${String(index + 1).padStart(2, "0")} / 09</span>
+                </span>
+                <span class="demo-title">${escapeHTML(demo.title)}</span>
+                <span class="demo-desc">${escapeHTML(demo.description)}</span>
+                <span class="demo-stats numeric">${chips}</span>
+              </span>
+            </button>`;
+        }).join("");
+        $("#demo-count").textContent = `${indices.length} demonstrations`;
       }
-    },
-    {
-      "env_success_count": 9,
-      "avg_wall_s": 7.2,
-      "prompt_cache": {
-        "total_prompt_tokens": 53515,
-        "total_cached_tokens": 48590,
-        "hit_ratio": 0.908
+
+      $$(".filter").forEach(button => {
+        button.addEventListener("click", () => {
+          currentFilter = button.dataset.filter;
+          $$(".filter").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+          renderDemos();
+        });
+      });
+
+      document.addEventListener("error", event => {
+        const image = event.target;
+        if (!(image instanceof HTMLImageElement)) return;
+        if (!image.closest(".demo-media, .hero-media, .focus-media, .architecture-image")) return;
+        const fallback = document.createElement("span");
+        fallback.className = "media-error";
+        fallback.textContent = "This recording or diagram is currently unavailable.";
+        image.replaceWith(fallback);
+      }, true);
+
+      renderDemos();
+
+      // Focus view
+      const dialog = $("#focus-dialog");
+      const focusMedia = $("#focus-media");
+      let focusItems = [];
+      let focusIndex = 0;
+      let lastFocus = null;
+
+      function showFocus() {
+        if (!dialog.open) {
+          lastFocus = document.activeElement;
+          dialog.showModal();
+          document.body.classList.add("locked");
+          $("#close-focus").focus();
+        }
       }
-    },
-    {
-      "env_success_count": 10,
-      "avg_wall_s": 5.97,
-      "prompt_cache": {
-        "total_prompt_tokens": 53515,
-        "total_cached_tokens": 48696,
-        "hit_ratio": 0.91
+
+      function renderFocusDemo() {
+        const demo = demos[focusItems[focusIndex]];
+        $("#focus-title").textContent = demo.title;
+        $("#focus-description").textContent = `${demo.description} ${demo.stats.join(" · ")}.`;
+        focusMedia.classList.remove("diagram");
+        focusMedia.innerHTML = `<img src="${demo.source}" alt="${escapeHTML(demo.alt)}">`;
+        $("#focus-nav").hidden = focusItems.length < 2;
+        $("#focus-position").textContent = `${focusIndex + 1} / ${focusItems.length}`;
       }
-    },
-    {
-      "env_success_count": 10,
-      "avg_wall_s": 7.76,
-      "inter_turn_pause_ms": 0.0,
-      "fast_hz_mean": 52.49,
-      "prompt_cache": {
-        "total_prompt_tokens": 30059,
-        "total_cached_tokens": 28799,
-        "hit_ratio": 0.9581
+
+      function openDemo(index, all = false) {
+        focusItems = all ? demos.map((_, i) => i) : demoIndices();
+        focusIndex = focusItems.indexOf(index);
+        if (focusIndex < 0) focusIndex = 0;
+        renderFocusDemo();
+        showFocus();
       }
-    }
-  ],
-  "robodojo": {
-    "image": "./assets/robodojo_dual_arm_rtx.png",
-    "engine": "IsaacSim 5.1 RTX",
-    "robot": "ARX X5 双臂",
-    "tasks": 47,
-    "perception": "纯 RGB-D + SAM 3",
-    "status": "多机联调中"
-  },
-  "extended_benchmarks": {
-    "libero_pro": {
-      "astra_best": { "ok": 20, "total": 32, "rate": 62.5, "avg_s": 29.59, "succ_s": 19.24 },
-      "astra_fast": { "ok": 18, "total": 32, "rate": 56.2, "avg_s": 21.61, "succ_s": 10.25 },
-      "deepseek": { "ok": 14, "total": 32, "rate": 43.8, "avg_s": 74.48, "succ_s": 33.77 }
-    },
-    "libero_plus": {
-      "astra_best": { "ok": 16, "total": 28, "rate": 57.1, "avg_s": 27.67, "p50_s": 16.51, "succ_s": 16.61 },
-      "deepseek": { "ok": 11, "total": 28, "rate": 39.3, "avg_s": 85.81, "succ_s": 39.94 }
-    }
-  },
-  "intent": {
-    "video": "./assets/demos/demo7_midflight_intent_override.mp4",
-    "frames": [
-      "./assets/snapshots_demo7/01_target_a_flight.png",
-      "./assets/snapshots_demo7/02_override_trigger.png",
-      "./assets/snapshots_demo7/03_target_b_c2_curve.png",
-      "./assets/snapshots_demo7/04_final_verdict.png"
-    ],
-    "duration_s": 10.35,
-    "stream_abort_ms_list": [
-      1.2476644478738308
-    ],
-    "min_turn_speed_mps": 0.07276317750071114,
-    "fast_hz_avg": 40.35,
-    "inter_turn_speed_zero_stop": false,
-    "queue_revisions": 47
-  },
-  "chase": {
-    "video": "./assets/demos/demo6_midflight_chase_hotswap.mp4",
-    "frames": [
-      "./assets/snapshots_demo6/01_initial_approach.png",
-      "./assets/snapshots_demo6/02_midflight_hotswap_arc.png",
-      "./assets/snapshots_demo6/03_curved_regrasp.png",
-      "./assets/snapshots_demo6/04_task_solved_1turn.png"
-    ],
-    "duration_s": 3.88,
-    "tracked_shift_cm": 13.78,
-    "ctrl_hotswap_ms": 0.036,
-    "min_turn_speed_mps": 0.127,
-    "policy_wall_s": 7.075,
-    "total_vlm_turns": 1
-  },
-  "race": {
-    "video": "./assets/demos/demo5_race_legacy_vs_skydive.mp4",
-    "frames": [],
-    "duration_s": 47.5,
-    "left_wall_s": 45.15,
-    "right_wall_s": 6.61,
-    "left_turns": 8,
-    "right_turns": 1,
-    "speedup_x": 6.83
-  },
-  "gallery": [
-    "./assets/demos/demo1_oneshot_sub8s_spatial_preview.gif",
-    "./assets/demos/demo2_disturbance_recovery_preview.gif",
-    "./assets/demos/demo3_articulated_drawer_stove_preview.gif",
-    "./assets/demos/demo4_longhorizon_lookahead_preview.gif"
-  ]
-}</script>
-  </body>
+
+      function stepDemo(direction) {
+        if (!focusItems.length) return;
+        focusIndex = (focusIndex + direction + focusItems.length) % focusItems.length;
+        renderFocusDemo();
+      }
+
+      function openArchitecture() {
+        focusItems = [];
+        $("#focus-title").textContent = "Three-Clock System Architecture";
+        $("#focus-description").textContent = "The planning, perception, and control loops exchange validated action phases and visual target updates.";
+        focusMedia.classList.add("diagram");
+        focusMedia.innerHTML = '<img src="./assets/system_architecture.svg" alt="Skydive-RUA Three-Clock System Architecture">';
+        $("#focus-nav").hidden = true;
+        showFocus();
+      }
+
+      demoGrid.addEventListener("click", event => {
+        const card = event.target.closest("[data-demo]");
+        if (card) openDemo(Number(card.dataset.demo));
+      });
+      $("#hero-demo").addEventListener("click", () => openDemo(0, true));
+      $("#architecture-media").addEventListener("click", openArchitecture);
+      $("#expand-architecture").addEventListener("click", openArchitecture);
+      $("#previous-demo").addEventListener("click", () => stepDemo(-1));
+      $("#next-demo").addEventListener("click", () => stepDemo(1));
+      $("#close-focus").addEventListener("click", () => dialog.close());
+
+      dialog.addEventListener("click", event => {
+        if (event.target !== dialog) return;
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientX < rect.left || event.clientX > rect.right ||
+            event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+      });
+
+      dialog.addEventListener("keydown", event => {
+        if (!focusItems.length) return;
+        if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+          event.preventDefault();
+          stepDemo(event.key === "ArrowRight" ? 1 : -1);
+        }
+      });
+
+      dialog.addEventListener("close", () => {
+        document.body.classList.remove("locked");
+        focusMedia.replaceChildren();
+        if (lastFocus && lastFocus.isConnected) lastFocus.focus({ preventScroll: true });
+      });
+
+      // Verified benchmark data
+      const models = {
+        astra: "GPT-6.2 Astra",
+        deep: "DeepSeek-V4.1-Flash"
+      };
+
+      const benchmarks = [
+        {
+          name: "Base LIBERO",
+          platform: "Franka Panda · MuJoCo",
+          description: "Four manipulation suites use official step caps of 220 for Spatial, 280 for Object, 300 for Goal, and 520 for Long-Horizon.",
+          astra: [
+            {
+              label: "Primary evaluation · 40 tasks",
+              rate: "82.5", count: "33/40",
+              metrics: [["Median", "10.8 s"], ["Mean success time", "14.1 s"]],
+              suites: [
+                ["Spatial", "100", "10/10", "7.8 s"],
+                ["Object", "100", "10/10", "10.4 s"],
+                ["Goal", "70", "7/10"],
+                ["Long-Horizon", "60", "6/10"]
+              ]
+            },
+            {
+              label: "Scaled evaluation · 40 tasks × 2 trials",
+              rate: "73.8", count: "59/80",
+              metrics: [["Median", "14.2 s"], ["Mean success time", "14.3 s"]],
+              suites: [
+                ["Spatial", "100", "20/20", "7.5 s"],
+                ["Object", "90", "18/20"],
+                ["Goal", "65", "13/20"],
+                ["Long-Horizon", "40", "8/20"]
+              ]
+            }
+          ],
+          deep: [
+            {
+              label: "Primary evaluation · 40 tasks",
+              rate: "60.0", count: "24/40",
+              metrics: [["Median", "36.7 s"], ["Mean success time", "30.3 s"]],
+              suites: [
+                ["Spatial", "70", "7/10"],
+                ["Object", "100", "10/10", "21.4 s"],
+                ["Goal", "50", "5/10"],
+                ["Long-Horizon", "20", "2/10"]
+              ]
+            }
+          ],
+          note: "The primary evaluation uses one trial per task. The scaled GPT-6.2 Astra evaluation repeats each task twice, for 80 scheduled episodes."
+        },
+        {
+          name: "LIBERO-Plus",
+          platform: "Franka Panda · 7 perturbation axes",
+          description: "Out-of-distribution evaluations vary camera viewpoint, background texture, lighting, language, object layout, robot initial state, and distractors.",
+          astra: [
+            {
+              label: "Primary evaluation · 28 stratified tasks",
+              rate: "67.9", count: "19/28",
+              metrics: [["Median", "16.2 s"]],
+              note: "The fastest run recorded an 11.8 s mean success time."
+            },
+            {
+              label: "Scaled evaluation · 56 tasks",
+              rate: "55.4",
+              suites: [["Object", "92.9"]],
+              note: "Object completion reached 92.9% in the scaled evaluation."
+            }
+          ],
+          deep: [
+            {
+              label: "Primary evaluation · 28 tasks",
+              rate: "42.9", count: "12/28",
+              metrics: [["Perturbation coverage", "7/7"]],
+              suites: [["Object", "85.7"]]
+            }
+          ],
+          note: "Perturbation coverage counts the categories evaluated. Completion rate measures the fraction of tasks completed across those conditions."
+        },
+        {
+          name: "LIBERO-Pro",
+          platform: "Franka Panda · 4 perturbation axes",
+          description: "The evaluation tests changes in language, objects, object swaps, and task definitions. The full official evaluation contains 160 tasks.",
+          astra: [
+            {
+              label: "Primary evaluation · 32 tasks",
+              rate: "68.8", count: "22/32",
+              suites: [
+                ["Spatial", "100", "8/8", "7.2 s"],
+                ["Object", "87.5", "7/8"],
+                ["Long-Horizon", "50", "4/8"]
+              ]
+            },
+            {
+              label: "Scaled evaluation · 80 tasks",
+              rate: "61.3", count: "49/80",
+              suites: [["Spatial", "95"], ["Object", "80"]]
+            },
+            {
+              label: "Full official evaluation · 160 tasks",
+              rate: "62.5", count: "100/160",
+              metrics: [["Median", "13.9 s"]],
+              suites: [
+                ["Spatial", "90"],
+                ["Object", "85"],
+                ["Goal", "52.5"],
+                ["Long-Horizon", "22.5"]
+              ]
+            }
+          ],
+          deep: [
+            {
+              label: "Primary evaluation · 32 tasks",
+              rate: "56.3", count: "18/32",
+              suites: [["Spatial", "87.5"]]
+            },
+            {
+              label: "Scaled evaluation · 80 tasks",
+              rate: "43.8", count: "35/80"
+            }
+          ],
+          note: "In the full official GPT-6.2 Astra evaluation, 159 of 160 episodes completed without a runtime error. One storage mesh read fault counted as a failure, preserving the full denominator of 160."
+        },
+        {
+          name: "RoboTwin 2.0",
+          platform: "Dual-arm ALOHA-AgileX · SAPIEN",
+          description: "The core evaluation uses 16 dual-arm tasks with two seeds each. An external evaluator grades the final state after the agent returns.",
+          astra: [
+            {
+              label: "Core evaluation · 16 tasks × 2 seeds",
+              rate: "53.1", count: "17/32",
+              metrics: [["Median", "16.0 s"], ["Mean success time", "22.8–27.9 s"]],
+              tasks: [["place_object_scale", "4.55 s"]],
+              note: "Across the broader evaluation, GPT-6.2 Astra solved 17 distinct official tasks. The scale-placement task finished in under five seconds."
+            }
+          ],
+          deep: [
+            {
+              label: "Core evaluation · 16 tasks × 2 seeds",
+              rate: "50.0", count: "16/32",
+              metrics: [["Median", "27.2 s"], ["Mean success time", "27.8 s"]]
+            }
+          ],
+          note: "Strict external post-return grading calls <code>check_success()</code> only after the agent returns. On three transient press-and-lift tasks, a valid press can end before that check. This conservative protocol can miss those brief events."
+        },
+        {
+          name: "RoboDojo",
+          platform: "Dual-arm ARX X5 · IsaacSim 5.1.0",
+          description: "Official raw scores distinguish full task completion from partial credit. The two models were evaluated on different numbers of episodes.",
+          astra: [
+            {
+              label: "Official full pass · 16 tasks × 2 layouts",
+              rate: "28.1", count: "9/32",
+              metrics: [["Mean official score", "34.53"], ["Perception latency", "820 ms"]],
+              tasks: [
+                ["arrange_largest_number", "2/2"],
+                ["stack_bowls", "2/2"],
+                ["stack_blocks", "Full pass"],
+                ["cover_blocks", "Full pass"],
+                ["classify_objects", "Full pass"]
+              ]
+            },
+            {
+              label: "Core-6 evaluation · 12 episodes",
+              rate: "41.7", count: "5/12",
+              metrics: [["Mean official score", "48.75"]]
+            }
+          ],
+          deep: [
+            {
+              label: "Official full pass · 20 episodes",
+              rate: "20.0", count: "4/20",
+              tasks: [
+                ["stack_blocks", "2/2"],
+                ["general_pickup", "20.2 s"]
+              ],
+              note: "Both stack_blocks layouts received full passes, in 89.8 s and 101.8 s."
+            }
+          ],
+          note: "Full passes and mean scores use the official <code>raw_score_list</code>. A separate compatibility check verified that all 54/54 official tasks ran without errors. This checks execution coverage and does not imply that all 54 tasks were solved."
+        }
+      ];
+
+      let selectedModel = "both";
+      let selectedBenchmark = 0;
+      const benchmarkTabs = $("#benchmark-tabs");
+      const benchmarkPanel = $("#benchmark-panel");
+
+      function activeModels() {
+        return selectedModel === "both" ? ["astra", "deep"] : [selectedModel];
+      }
+
+      function progress(rate, model, label) {
+        const number = Math.max(0, Math.min(100, Number(rate)));
+        return `<span class="track" role="progressbar" aria-label="${escapeHTML(label)}" aria-valuenow="${number}" aria-valuemin="0" aria-valuemax="100"><span class="fill ${model === "deep" ? "deep" : ""}" style="--value:${number}%"></span></span>`;
+      }
+
+      function modelLabel(model) {
+        return `<span class="dot ${model === "deep" ? "deep" : ""}" aria-hidden="true"></span>${models[model]}`;
+      }
+
+      function renderChart() {
+        const active = activeModels();
+        $("#chart-legend").innerHTML = active.map(model => `<span>${modelLabel(model)}</span>`).join("");
+        $("#chart").innerHTML = benchmarks.map((benchmark, index) => {
+          const bars = active.map(model => {
+            const run = benchmark[model][0];
+            return `<span class="chart-bar">
+              ${progress(run.rate, model, `${benchmark.name}, ${models[model]}`)}
+              <span class="chart-value">${run.rate}% <small>${run.count}</small></span>
+            </span>`;
+          }).join("");
+          const description = active.map(model => `${models[model]} ${benchmark[model][0].rate}%`).join(", ");
+          return `<button class="chart-row ${index === selectedBenchmark ? "selected" : ""}" data-benchmark="${index}" aria-pressed="${index === selectedBenchmark}" aria-label="${benchmark.name}, ${description}. View details.">
+            <span class="chart-label">${benchmark.name}${icon("arrow")}</span>
+            <span class="chart-bars">${bars}</span>
+          </button>`;
+        }).join("");
+      }
+
+      function renderRun(run, model) {
+        const metrics = run.metrics
+          ? `<div class="run-metrics">${run.metrics.map(([label, value]) =>
+              `<div><span>${escapeHTML(label)}</span><strong>${escapeHTML(value)}</strong></div>`
+            ).join("")}</div>`
+          : "";
+
+        const suites = run.suites
+          ? `<div class="suite-list">${run.suites.map(([name, rate, count, time]) => `
+              <div class="suite">
+                <span>${escapeHTML(name)}</span>
+                ${progress(rate, model, `${name} completion`)}
+                <span class="suite-value">
+                  ${count ? `<small>${count}</small>` : ""}<strong>${rate}%</strong>${time ? ` <small>· ${time}</small>` : ""}
+                </span>
+              </div>`).join("")}</div>`
+          : "";
+
+        const tasks = run.tasks
+          ? `<ul class="task-list">${run.tasks.map(([name, value]) =>
+              `<li><code>${escapeHTML(name)}</code><span>${escapeHTML(value)}</span></li>`
+            ).join("")}</ul>`
+          : "";
+
+        return `<div class="run">
+          <div class="run-label">${escapeHTML(run.label)}</div>
+          <div class="result-number">
+            <strong>${run.rate}%</strong>
+            ${run.count ? `<span>${run.count}</span>` : ""}
+          </div>
+          ${progress(run.rate, model, `${run.label} completion`)}
+          ${metrics}
+          ${suites}
+          ${tasks}
+          ${run.note ? `<p class="run-note">${escapeHTML(run.note)}</p>` : ""}
+        </div>`;
+      }
+
+      function renderDetails() {
+        const benchmark = benchmarks[selectedBenchmark];
+        const active = activeModels();
+        benchmarkPanel.setAttribute("aria-labelledby", `benchmark-tab-${selectedBenchmark}`);
+
+        benchmarkPanel.innerHTML = `
+          <div class="benchmark-title">
+            <h3>${benchmark.name}</h3>
+            <span class="badge blue">${benchmark.platform}</span>
+          </div>
+          <p class="benchmark-description">${benchmark.description}</p>
+          <div class="detail-grid ${active.length === 1 ? "single" : ""}">
+            ${active.map(model => `
+              <article class="result-card numeric">
+                <h4>${modelLabel(model)}</h4>
+                ${benchmark[model].map(run => renderRun(run, model)).join("")}
+              </article>
+            `).join("")}
+          </div>
+          <div class="detail-note">${icon("info")}<p>${benchmark.note}</p></div>`;
+
+        $$(".benchmark-tabs button").forEach((button, index) => {
+          const selected = index === selectedBenchmark;
+          button.setAttribute("aria-selected", String(selected));
+          button.tabIndex = selected ? 0 : -1;
+        });
+
+        $$(".chart-row").forEach((button, index) => {
+          button.classList.toggle("selected", index === selectedBenchmark);
+          button.setAttribute("aria-pressed", String(index === selectedBenchmark));
+        });
+
+        $("#benchmark-status").textContent = `${benchmark.name} results for ${active.map(model => models[model]).join(" and ")}.`;
+      }
+
+      function selectBenchmark(index, reveal = false) {
+        selectedBenchmark = index;
+        renderDetails();
+        const tab = $(`#benchmark-tab-${index}`);
+        if (reveal) {
+          tab.focus({ preventScroll: true });
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+          benchmarkTabs.scrollIntoView({ block: "start" });
+        }
+      }
+
+      benchmarkTabs.innerHTML = benchmarks.map((benchmark, index) =>
+        `<button role="tab" id="benchmark-tab-${index}" data-benchmark="${index}" aria-controls="benchmark-panel" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}">${benchmark.name}</button>`
+      ).join("");
+
+      $("#chart").addEventListener("click", event => {
+        const button = event.target.closest("[data-benchmark]");
+        if (button) selectBenchmark(Number(button.dataset.benchmark), true);
+      });
+
+      benchmarkTabs.addEventListener("click", event => {
+        const tab = event.target.closest("[data-benchmark]");
+        if (tab) selectBenchmark(Number(tab.dataset.benchmark));
+      });
+
+      $$("[data-model]").forEach(button => {
+        button.addEventListener("click", () => {
+          if (button.dataset.model === selectedModel) return;
+          selectedModel = button.dataset.model;
+          $$("[data-model]").forEach(item => {
+            item.setAttribute("aria-pressed", String(item === button));
+          });
+          renderChart();
+          renderDetails();
+        });
+      });
+
+      function enableTabKeys(tabList, onChange) {
+        tabList.addEventListener("keydown", event => {
+          const tabs = $$('[role="tab"]', tabList);
+          let index = tabs.indexOf(document.activeElement);
+          if (index < 0) return;
+          switch (event.key) {
+            case "ArrowRight": index = (index + 1) % tabs.length; break;
+            case "ArrowLeft": index = (index - 1 + tabs.length) % tabs.length; break;
+            case "Home": index = 0; break;
+            case "End": index = tabs.length - 1; break;
+            default: return;
+          }
+          event.preventDefault();
+          onChange(index);
+          tabs[index].focus({ preventScroll: true });
+          tabs[index].scrollIntoView({ block: "nearest", inline: "nearest" });
+        });
+      }
+
+      enableTabKeys(benchmarkTabs, index => selectBenchmark(index));
+      renderChart();
+      renderDetails();
+
+      // Quick Start commands
+      const codeExamples = [
+        {
+          intro: "Clone the repository, then provide the existing SAM 3 model directory and LIBERO checkout when prompted. Configure your vision-language model credentials privately in the shell before running evaluations.",
+          code: `git clone https://github.com/VisionChengzhuo/skydive-embodied-harness.git
+cd skydive-embodied-harness
+
+# Configure local model weights and the benchmark checkout.
+read -r -p "SAM 3 model directory: " SAM3_MODEL_DIR
+read -r -p "LIBERO repository: " LIBERO_REPO
+export SAM3_MODEL_DIR LIBERO_REPO
+export LIBERO_CONFIG_PATH="$HOME/.libero"
+export SKYDIVE_VISION_URLS="http://127.0.0.1:18900"`
+        },
+        {
+          intro: "Start the persistent SAM 3 vision service on GPU 0. The base port matches the local vision endpoint configured during setup.",
+          code: `# Start the SAM 3 vision service.
+./scripts/launch_vision_fleet.sh start \\
+  --gpus 0 \\
+  --base-port 18900`
+        },
+        {
+          intro: "Choose the command for the benchmark you have installed. These examples use GPT-6.2 Astra. The Base LIBERO command evaluates all four suites with one trial per task.",
+          code: `# Base LIBERO
+python3 src/eval_libero.py \\
+  --suite all4 --trials 1 \\
+  --perception-mode visual_rgbd \\
+  --model openai/gpt-6.2-astra \\
+  --max-turns 24 \\
+  --output-dir outputs/libero_eval
+
+# LIBERO-Plus
+./scripts/launch_libero_plus_pro.sh \\
+  --benchmark libero_plus \\
+  --model openai/gpt-6.2-astra \\
+  --max-turns 24 \\
+  --output-dir outputs/libero_plus_eval
+
+# LIBERO-Pro
+./scripts/launch_libero_plus_pro.sh \\
+  --benchmark libero_pro \\
+  --model openai/gpt-6.2-astra \\
+  --max-turns 24 \\
+  --output-dir outputs/libero_pro_eval
+
+# RoboTwin 2.0
+./scripts/launch_robotwin_a800.sh \\
+  --model openai/gpt-6.2-astra \\
+  --max-turns 24 \\
+  --output-dir outputs/robotwin_eval
+
+# RoboDojo
+./scripts/launch_robodojo_rtx5000.sh \\
+  --model openai/gpt-6.2-astra \\
+  --max-turns 32 \\
+  --output-dir outputs/robodojo_eval`
+        },
+        {
+          intro: "Run the offline unit tests for the core harness, trajectory generation, three-clock execution, optional feedback features, and benchmark adapters.",
+          code: `# Run the complete offline test suite.
+pytest -q tests/`
+        }
+      ];
+
+      let codeIndex = 0;
+      let copyTimer;
+      const codeTabs = $("#code-tabs");
+      const codeContent = $("#code-content");
+      const copyButton = $("#copy-code");
+
+      function highlightShell(source) {
+        return source.split("\n").map(line => {
+          if (line.trimStart().startsWith("#")) {
+            return `<span class="comment">${escapeHTML(line)}</span>`;
+          }
+          const escaped = escapeHTML(line);
+          return escaped
+            .replace(/^(\s*)(git|cd|export|read|python3|pytest|\.[^\s]+)/, '$1<span class="command">$2</span>')
+            .replace(/(^|\s)(--[a-zA-Z0-9_-]+)/g, '$1<span class="argument">$2</span>');
+        }).join("\n");
+      }
+
+      function resetCopy() {
+        clearTimeout(copyTimer);
+        copyButton.classList.remove("copied");
+        copyButton.innerHTML = `${icon("copy")}<span>Copy</span>`;
+        copyButton.setAttribute("aria-label", "Copy commands to clipboard");
+        $("#copy-status").textContent = "";
+      }
+
+      function selectCode(index) {
+        codeIndex = index;
+        const example = codeExamples[index];
+        $("#code-intro").textContent = example.intro;
+        codeContent.innerHTML = highlightShell(example.code);
+        $("#code-panel").setAttribute("aria-labelledby", `code-tab-${index}`);
+        $$('[role="tab"]', codeTabs).forEach((tab, i) => {
+          tab.setAttribute("aria-selected", String(index === i));
+          tab.tabIndex = index === i ? 0 : -1;
+        });
+        codeContent.parentElement.scrollLeft = 0;
+        resetCopy();
+      }
+
+      codeTabs.addEventListener("click", event => {
+        const tab = event.target.closest("[data-code]");
+        if (tab) selectCode(Number(tab.dataset.code));
+      });
+      enableTabKeys(codeTabs, selectCode);
+
+      function fallbackCopy(text) {
+        const temporary = document.createElement("textarea");
+        temporary.value = text;
+        temporary.setAttribute("readonly", "");
+        temporary.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+        document.body.appendChild(temporary);
+        temporary.select();
+        temporary.setSelectionRange(0, text.length);
+        let copied = false;
+        try {
+          copied = document.execCommand("copy");
+        } catch (_) {
+          copied = false;
+        } finally {
+          temporary.remove();
+          copyButton.focus({ preventScroll: true });
+        }
+        return copied;
+      }
+
+      copyButton.addEventListener("click", async () => {
+        const index = codeIndex;
+        const source = codeExamples[index].code;
+        let copied = false;
+        try {
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(source);
+            copied = true;
+          } else {
+            copied = fallbackCopy(source);
+          }
+        } catch (_) {
+          copied = fallbackCopy(source);
+        }
+
+        if (index !== codeIndex) return;
+        clearTimeout(copyTimer);
+
+        if (copied) {
+          copyButton.classList.add("copied");
+          copyButton.innerHTML = `${icon("check")}<span>Copied</span>`;
+          copyButton.setAttribute("aria-label", "Commands copied");
+          $("#copy-status").textContent = "Commands copied to the clipboard.";
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(codeContent);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          copyButton.innerHTML = `${icon("copy")}<span>Text selected</span>`;
+          $("#copy-status").textContent = "Automatic copying is unavailable. The commands are selected for manual copying.";
+        }
+
+        copyTimer = window.setTimeout(resetCopy, 2500);
+      });
+
+      selectCode(0);
+    })();
+  </script>
+</body>
 </html>
