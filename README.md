@@ -170,3 +170,12 @@ Robodive/
 ├── cases/                          # Curated sanitized 5-benchmark showcase traces, GIFs & MP4s
 └── outputs/                        # Canonical audit reports, RTC ablation & streaming demo GIFs
 ```
+
+---
+
+## Core Contributors
+
+- [**Yancheng Li**](https://github.com/yanchengli3372637603-art) (`@yanchengli3372637603-art`)
+- [**Chengzhuo Tong**](https://github.com/VisionChengzhuo) (`@VisionChengzhuo`)
+- [**Zhipeng Xu**](https://github.com/ZhipengXx) (`@ZhipengXx`)
+- [**Lingfeng He**](https://github.com/HHHLF) (`@HHHLF`)
