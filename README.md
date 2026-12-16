@@ -1,4 +1,4 @@
-# Skydive-RUA: Real-Time Zero-Oracle Robot-Use Agent Harness
+# Robodive: Real-Time Zero-Oracle Robot-Use Agent Harness
 
 <p align="center">
   <a href="https://visionchengzhuo.github.io/skydive-embodied-harness/"><img src="https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB.svg" alt="Project Page"/></a>
@@ -8,13 +8,13 @@
   <a href="#independent-adversarial-anti-hack-audits"><img src="https://img.shields.io/badge/Adversarial_Audits-PASS-10B981.svg" alt="Adversarial Audits PASS"/></a>
 </p>
 
-**Skydive-RUA** is an open-source, real-time **Robot-Use Agent (RUA)** harness that replaces stop-and-wait vision-language-model control loops with continuous, three-clock full-duplex execution. Using a single unified codebase, pure calibrated RGB-D perception, and encoder-only robot kinematics (**zero simulator state oracle access**), Skydive-RUA drives both single-arm and dual-arm robots across **five embodied manipulation benchmarks** and **two frontier VLM families**.
+**Robodive** is an open-source, real-time **Robot-Use Agent** harness that replaces stop-and-wait vision-language-model control loops with continuous, three-clock full-duplex execution. Using a single unified codebase, pure calibrated RGB-D perception, and encoder-only robot kinematics (**zero simulator state oracle access**), Robodive drives both single-arm and dual-arm robots across **five embodied manipulation benchmarks** and **two frontier VLM families**.
 
-### Why Skydive-RUA?
+### Why Robodive?
 
 Conventional VLM robot policies operate in brittle, synchronous request-response cycles: the robot freezes for 3–5 seconds while the planner generates a complete action sequence, executes blindly until the macro ends, and cannot react to moving objects or mid-flight human corrections without halting.
 
-Skydive-RUA eliminates turn boundaries through three architectural principles:
+Robodive eliminates turn boundaries through three architectural principles:
 
 - **Continuous Three-Clock Full-Duplex Execution**: A Slow cloud VLM planner streams phases incrementally over SSE (`~120–225 ms` liftoff after first token), a Medium visual servo tracks local 3D RGB-D anchors at `5–30 Hz`, and a Fast `50–100 Hz` $C^2$ bounded-jerk online trajectory generator (`SmoothHotSwapOTG`) blends trajectories continuously through an atomic `SharedControlState`. The robot curves mid-air toward updated targets or aborts an in-flight VLM stream in **1.25 ms** upon a live human intent override — without ever braking to a full stop.
 - **Strict Real-Robot Equivalence (`allow_sim_oracle=False`)**: Every scene affordance is reconstructed solely from calibrated multi-view RGB-D depth images and open-vocabulary SAM 3 masks; every robot pose, link self-mask, and contact wrench estimate is computed strictly from joint encoders and actuator torques (`< 12 µm` forward-kinematics parity). All evaluations enforce official per-suite step horizons, full scheduled denominators, and external post-return grading.
@@ -30,7 +30,7 @@ Midway through flying toward the wooden cabinet (Target A), a live human instruc
 ![Mid-Air Human Intent Redirect](outputs/demos/demo_intent_override.gif)
 
 ### 2. Dynamic Target Chase & 1x Real-Time Streaming Speedup (Base LIBERO)
-| Mid-Flight 13.8 cm Chase & $C^2$ Hot-Swap (`7.08 s`, 1 turn, zero stop) | 1x Real-Time Race: Legacy (`45.15 s / 8 turns`) vs. Skydive-RUA (`6.61 s / 1 turn`, **6.83× faster**) |
+| Mid-Flight 13.8 cm Chase & $C^2$ Hot-Swap (`7.08 s`, 1 turn, zero stop) | 1x Real-Time Race: Legacy (`45.15 s / 8 turns`) vs. Robodive (`6.61 s / 1 turn`, **6.83× faster**) |
 |---|---|
 | ![Mid-Flight Chase](outputs/demos/demo_midflight_chase.gif) | ![1x Real-Time Race](outputs/demos/demo_race_6.83x.gif) |
 
@@ -48,7 +48,7 @@ The same unified pure-visual harness executing dual-arm manipulation with closed
 ## System Architecture
 
 <p align="center">
-  <img src="assets/system_architecture.svg" width="100%" alt="Skydive-RUA Three-Clock Full-Duplex Streaming Architecture"/>
+  <img src="assets/system_architecture.svg" width="100%" alt="Robodive Three-Clock Full-Duplex Streaming Architecture"/>
 </p>
 
 ### How the Three Clocks Cooperate
@@ -91,7 +91,7 @@ Every number below was recorded strictly under **`allow_sim_oracle=False`**, off
 
 ### 2. Controlled Three-Way Streaming & Active-3D Ablations (`libero_spatial`, Matched Initial States)
 
-| Controlled Ablation (`N=10` matched states) | Legacy Single-Move / No-3D | Multi-Move 4-Phase | **Skydive-RUA Full (SSE + $C^2$ OTG)** | Speedup vs. Legacy |
+| Controlled Ablation (`N=10` matched states) | Legacy Single-Move / No-3D | Multi-Move 4-Phase | **Robodive Full (SSE + $C^2$ OTG)** | Speedup vs. Legacy |
 |---|---|---|---|---:|
 | **Streaming Speedup A** | `50% (5/10)` @ `52.42 s` | `50% (5/10)` @ `28.88 s` | **`100% (10/10)` @ `5.80 s`** *(median `5.4 s`)* | **9.04×** |
 | **Monotonic Streaming B** | `60% (6/10)` @ `45.79 s` | `80% (8/10)` @ `20.79 s` | **`100% (10/10)` @ `6.57 s`** *(median `5.7 s`)* | **6.97×** |

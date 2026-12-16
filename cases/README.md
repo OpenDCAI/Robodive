@@ -1,4 +1,4 @@
-# Skydive-RUA Five-Benchmark Showcase Cases
+# Robodive Five-Benchmark Showcase Cases
 
 Every trace, keyframe, and video rollout in this directory was recorded under **pure calibrated RGB-D + SAM 3 perception (`allow_sim_oracle=False`)** with zero simulator state oracle access, strict official step horizons, and external post-return success grading.
 

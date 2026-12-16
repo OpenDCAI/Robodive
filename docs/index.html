@@ -4,8 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <meta name="description" content="Skydive-RUA is a real-time, zero-oracle robot-use agent harness combining streaming vision-language planning, RGB-D perception, and continuous motion control across five embodied benchmarks.">
-  <title>Skydive-RUA — Real-Time Zero-Oracle Robot-Use Agent Harness</title>
+  <meta name="description" content="Robodive is a real-time, zero-oracle robot-use agent harness combining streaming vision-language planning, RGB-D perception, and continuous motion control across five embodied benchmarks.">
+  <title>Robodive — Real-Time Zero-Oracle Robot-Use Agent Harness</title>
   <style>
     :root {
       --white: #fff;
@@ -881,9 +881,9 @@
 
   <header class="site-header">
     <div class="wrap navbar">
-      <a class="brand" href="#overview" aria-label="Skydive-RUA home">
+      <a class="brand" href="#overview" aria-label="Robodive home">
         <svg class="brand-mark" aria-hidden="true"><use href="#i-brand"/></svg>
-        Skydive-RUA
+        Robodive
       </a>
       <nav class="nav-links" id="navigation" aria-label="Main navigation">
         <a href="#overview" class="active" aria-current="location">Overview</a>
@@ -893,7 +893,7 @@
         <a href="#zero-oracle">Zero-Oracle</a>
         <a href="#quick-start">Quick Start</a>
       </nav>
-      <a class="btn dark nav-github" href="https://github.com/VisionChengzhuo/skydive-embodied-harness" target="_blank" rel="noopener noreferrer" aria-label="View Skydive-RUA on GitHub">
+      <a class="btn dark nav-github" href="https://github.com/VisionChengzhuo/skydive-embodied-harness" target="_blank" rel="noopener noreferrer" aria-label="View Robodive on GitHub">
         <svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>
         <span>GitHub</span>
       </a>
@@ -915,10 +915,10 @@
               </span>
               <span>5 embodied benchmarks</span>
             </div>
-            <h1 id="hero-title">Skydive<span>-RUA</span></h1>
+            <h1 id="hero-title">Robo<span>dive</span></h1>
             <h2 class="hero-subtitle">Real-Time Zero-Oracle<br>Robot-Use Agent Harness</h2>
             <p class="hero-description">
-              A robot can begin moving while its vision-language model is still planning. Skydive-RUA streams actions, tracks objects through RGB-D cameras, and redirects motion in flight using joint encoders and visual feedback.
+              A robot can begin moving while its vision-language model is still planning. Robodive streams actions, tracks objects through RGB-D cameras, and redirects motion in flight using joint encoders and visual feedback.
             </p>
             <div class="hero-actions">
               <a class="btn primary" href="#demos">
@@ -1021,7 +1021,7 @@
             </button>
           </div>
           <button class="architecture-image" id="architecture-media" aria-label="Open the system architecture diagram">
-            <img src="./assets/system_architecture.svg" alt="Skydive-RUA Three-Clock System Architecture" />
+            <img src="./assets/system_architecture.svg" alt="Robodive Three-Clock System Architecture" />
           </button>
           <figcaption>Visual observations inform the planner and update motion targets. The controller checks each phase before execution and can interrupt an active trajectory when the task changes.</figcaption>
         </figure>
@@ -1104,9 +1104,9 @@
             <article class="ablation-card featured">
               <span class="step">03</span>
               <span class="badge blue">9.04× faster</span>
-              <h4>Skydive-RUA Full</h4>
+              <h4>Robodive Full</h4>
               <div class="ablation-result"><strong>100%</strong><span>5.80 s</span></div>
-              <div class="track" role="progressbar" aria-label="Skydive-RUA Full completion" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="--value:100%"></span></div>
+              <div class="track" role="progressbar" aria-label="Robodive Full completion" aria-valuenow="100" aria-valuemin="0" aria-valuemax="100"><span class="fill" style="--value:100%"></span></div>
               <p>10/10 completed · 5.4 s median.</p>
             </article>
           </div>
@@ -1217,7 +1217,7 @@
       <div class="footer-brand">
         <a class="brand" href="#overview">
           <svg class="brand-mark" aria-hidden="true"><use href="#i-brand"/></svg>
-          Skydive-RUA
+          Robodive
         </a>
         <p>Real-Time Zero-Oracle Robot-Use Agent Harness</p>
       </div>
@@ -1348,8 +1348,8 @@
           label: "Base LIBERO",
           title: "1× Real-Time Race",
           source: "./assets/demos/demo5_race_legacy_vs_skydive_preview.gif",
-          alt: "Side-by-side real-time comparison of legacy execution and Skydive-RUA streaming execution.",
-          description: "Legacy execution takes 45.15 s and eight turns. Skydive-RUA completes the same task in 6.61 s and one turn.",
+          alt: "Side-by-side real-time comparison of legacy execution and Robodive streaming execution.",
+          description: "Legacy execution takes 45.15 s and eight turns. Robodive completes the same task in 6.61 s and one turn.",
           stats: ["6.83× faster", "6.61 s", "1 turn"]
         },
         {
@@ -1507,7 +1507,7 @@
         $("#focus-title").textContent = "Three-Clock System Architecture";
         $("#focus-description").textContent = "The planning, perception, and control loops exchange validated action phases and visual target updates.";
         focusMedia.classList.add("diagram");
-        focusMedia.innerHTML = '<img src="./assets/system_architecture.svg" alt="Skydive-RUA Three-Clock System Architecture">';
+        focusMedia.innerHTML = '<img src="./assets/system_architecture.svg" alt="Robodive Three-Clock System Architecture">';
         $("#focus-nav").hidden = true;
         showFocus();
       }
