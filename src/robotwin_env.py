@@ -59,19 +59,41 @@ from scipy.spatial.transform import Rotation as R
 # ---------------------------------------------------------------------------
 COORDINATE_FRAME_NAME = "robot_base"
 DEFAULT_TOP_DOWN_RPY = (math.pi, 0.0, 0.0)
-Z_TABLE_SAFE = 0.015
+Z_TABLE_SAFE = 0.014
 EMPTY_GRASP_WIDTH = 0.0015
 
 # ALOHA-AgileX ARX-5 calibrated robot hardware parameters (from arx5_description_isaac.urdf & link7.STL):
-# `fl_joint7` origin x = 0.08457m + `link7.STL` max_x = 0.07100m -> physical fingertip at 0.15557m;
-# fingertip parallel-jaw pinch pad center sits 1.06cm back from tip at 0.145m along +X_link6
-# (so at z_tcp = z_table_safe = 0.015m, physical fingertip bottom clears the tabletop by +4.4mm).
-DEFAULT_ALOHA_GRIPPER_BIAS_M = 0.145
+# `fl_joint7` origin x = 0.08457m + `link7.STL` max_x = 0.07100m -> physical fingertip end at 0.15557m;
+# geometric midpoint of the 27mm rubber parallel-jaw finger pad sits 13.57mm back from tip at 0.142m
+# along +X_link6 (so at live calibrated z_tcp ~ 0.015m, physical fingertip bottom clears tabletop by
+# +1.43mm while cleanly pinching thin flat objects, engaging top-button clicks, and maximizing ARX-5 reach).
+DEFAULT_ALOHA_GRIPPER_BIAS_M = 0.142
 DEFAULT_ALOHA_GRIPPER_SCALE = (-0.01, 0.045)
 DEFAULT_ALOHA_MAX_GRIPPER_WIDTH_M = 0.090  # 2 * 0.045m symmetric parallel-jaw opening
+
+
+def expected_unloaded_gripper_width_m(
+    g_cmd: float,
+    gripper_scale: Tuple[float, float] = DEFAULT_ALOHA_GRIPPER_SCALE,
+    max_width_m: Optional[float] = None,
+) -> float:
+    """Single-source-of-truth affine parallel-jaw opening width in meters for unobstructed command `g_cmd`.
+
+    Exact inverse of ALOHA-AgileX encoder feedback `(lo, hi)` scaling:
+    `width = 2 * max(0, lo + clip(g_cmd, 0, 1) * (hi - lo))` clamped to `[0, max_w]`.
+    """
+    lo, hi = float(gripper_scale[0]), float(gripper_scale[1])
+    g_c = float(np.clip(float(g_cmd), 0.0, 1.0))
+    max_w = max(0.04, 2.0 * max(0.0, hi)) if max_width_m is None else float(max_width_m)
+    raw_w = 2.0 * max(0.0, lo + g_c * (hi - lo))
+    return float(np.clip(raw_w, 0.0, max_w))
 DEFAULT_CONTROL_DT_S = 0.04  # 25 Hz policy control rate (10 * 1/250s PhysX substeps)
 DEFAULT_PHYSICS_SUBSTEPS = 10
-DEFAULT_MAX_JOINT_STEP_RAD = 0.18  # ~4.5 rad/s at 25 Hz (within physical ARX-5 motor limits)
+DEFAULT_MAX_JOINT_STEP_RAD = 0.28  # ~7.0 rad/s at 25 Hz (within physical ARX-5 motor limits)
+# Bounded 6-DoF ARX-5 TCP-centered radial wrist-pitch relief (relieves L1+L2=0.517m reach saturation
+# near midline while keeping held payloads strictly upright <= 14 deg < 0.25 rad; exact 0 deg tried first!).
+UNLOADED_RADIAL_TILT_DEGS: Tuple[float, ...] = (5.0, 12.0, 22.0, 35.0, 48.0)
+LOADED_RADIAL_TILT_DEGS: Tuple[float, ...] = (5.0, 10.0, 14.0)
 
 # Robot footprint mounting pose from aloha-agilex/config.yml: [0, -0.65, 0, qw, qx, qy, qz] (+90 deg Z)
 DEFAULT_ROBOT_FOOTPRINT_POS_W = np.array([0.0, -0.65, 0.0], dtype=np.float64)
@@ -140,6 +162,8 @@ class ControllerStepState:
     tcp_pose: List[float]
     holding_object_hint: bool
     max_contact_force_n: float = 0.0
+    advanced: bool = True
+    ik_ok: bool = True
 
 
 @dataclass
@@ -190,8 +214,20 @@ def mat_to_quat_wxyz(rot_mat: np.ndarray) -> np.ndarray:
 
 
 def rot_to_euler_xyz_canonical(rot_mat: np.ndarray) -> np.ndarray:
-    """Convert 3x3 rotation matrix to canonical scipy `'xyz'` Euler matching Skydive-RUA (`roll ~ +pi`)."""
-    euler = R.from_matrix(np.asarray(rot_mat, dtype=np.float64)).as_euler("xyz")
+    """Convert 3x3 rotation matrix to canonical scipy `'xyz'` Euler matching Skydive-RUA (`roll ~ +pi`).
+
+    Handles `|pitch| ~ pi/2` gimbal lock analytically (`roll = 0.0, yaw = atan2(-R[0,1], R[1,1])`)
+    without `scipy` gimbal-lock warnings or discontinuous `(roll, yaw)` flips on horizontal approaches.
+    """
+    Rm = np.asarray(rot_mat, dtype=np.float64).reshape(3, 3)
+    if not np.all(np.isfinite(Rm)):
+        raise RuntimeError("non_finite_joint_encoder_state: non-finite rotation matrix in rot_to_euler_xyz_canonical.")
+    sin_p = float(np.clip(-Rm[2, 0], -1.0, 1.0))
+    pitch = math.asin(sin_p)
+    if abs(abs(pitch) - 0.5 * math.pi) < 0.02:
+        yaw = math.atan2(-float(Rm[0, 1]), float(Rm[1, 1]))
+        return np.array([0.0, pitch, yaw], dtype=np.float64)
+    euler = R.from_matrix(Rm).as_euler("xyz")
     if euler[0] < -2.8:
         euler[0] += 2.0 * math.pi
     return euler
@@ -205,6 +241,17 @@ def flip_parallel_jaw_180_rpy(target_rpy: Sequence[float]) -> np.ndarray:
     R_tgt = R.from_euler("xyz", np.asarray(target_rpy, dtype=np.float64).reshape(3)).as_matrix()
     R_alt = R_tgt @ np.diag([-1.0, -1.0, 1.0])
     return rot_to_euler_xyz_canonical(R_alt)
+
+
+def apply_local_rot_offset_rpy(
+    target_rpy: Sequence[float], rot_offset: Optional[np.ndarray]
+) -> np.ndarray:
+    """Compose requested TCP orientation with latched local SO(3) grasp offset (`R_eff = R_des @ R_off`)."""
+    arr = np.asarray(target_rpy, dtype=np.float64).reshape(3)
+    if rot_offset is None:
+        return arr
+    R_eff = R.from_euler("xyz", arr).as_matrix() @ np.asarray(rot_offset, dtype=np.float64).reshape(3, 3)
+    return rot_to_euler_xyz_canonical(R_eff)
 
 
 def make_transform(pos: Sequence[float], rot_mat: np.ndarray) -> np.ndarray:
@@ -290,6 +337,37 @@ def tcp_to_link6_pose(
     return p_l6, R_l6
 
 
+def _rotmat_to_rotvec_fast(M: np.ndarray) -> np.ndarray:
+    """Exact pure-NumPy SO(3) matrix logarithm (~20x faster than scipy Rotation inside IK loops)."""
+    tr = float(M[0, 0] + M[1, 1] + M[2, 2])
+    cos_th = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
+    theta = math.acos(cos_th)
+    wx = float(M[2, 1] - M[1, 2])
+    wy = float(M[0, 2] - M[2, 0])
+    wz = float(M[1, 0] - M[0, 1])
+    if theta < 1e-6:
+        return np.array([0.5 * wx, 0.5 * wy, 0.5 * wz], dtype=np.float64)
+    if theta > math.pi - 1e-4:
+        return R.from_matrix(M).as_rotvec()
+    scale = 0.5 * theta / math.sin(theta)
+    return np.array([scale * wx, scale * wy, scale * wz], dtype=np.float64)
+
+
+def _require_positive_step_lim(raw_val: Any, context: str = "step_lim") -> int:
+    """Strictly require a positive integer official RoboTwin `step_lim > 0` (zero fallback!)."""
+    if raw_val is None or isinstance(raw_val, bool):
+        raise ValueError(f"Missing or invalid official RoboTwin {context}: {raw_val!r}")
+    if isinstance(raw_val, (int, np.integer)):
+        iv = int(raw_val)
+    elif isinstance(raw_val, float) and math.isfinite(raw_val) and raw_val.is_integer():
+        iv = int(raw_val)
+    else:
+        raise ValueError(f"Non-integer official RoboTwin {context}: {raw_val!r}")
+    if iv <= 0:
+        raise ValueError(f"Official RoboTwin {context} must be > 0, got {iv}")
+    return iv
+
+
 # ---------------------------------------------------------------------------
 # Pure-NumPy ALOHA-AgileX ARX-5 URDF Kinematics (FK + Fast Damped-Least-Squares IK)
 # ---------------------------------------------------------------------------
@@ -318,13 +396,29 @@ class AlohaAgilexKinematics:
     def __init__(self, gripper_bias: float = DEFAULT_ALOHA_GRIPPER_BIAS_M) -> None:
         self.gripper_bias = float(gripper_bias)
         self._fixed_T: List[np.ndarray] = []
+        self._fixed_p: List[np.ndarray] = []
+        self._fixed_R: List[np.ndarray] = []
         self._axes: List[np.ndarray] = []
+        self._axis_idx: List[int] = []
         self.qmin = np.array([j[3] for j in self._JOINTS], dtype=np.float64)
         self.qmax = np.array([j[4] for j in self._JOINTS], dtype=np.float64)
         for xyz, rpy, axis, _, _ in self._JOINTS:
-            self._fixed_T.append(urdf_origin_to_mat(xyz, rpy))
+            Tm = urdf_origin_to_mat(xyz, rpy)
+            self._fixed_T.append(Tm)
+            self._fixed_p.append(Tm[:3, 3].copy())
+            self._fixed_R.append(Tm[:3, :3].copy())
             ax = np.asarray(axis, dtype=np.float64)
-            self._axes.append(ax / max(float(np.linalg.norm(ax)), 1e-12))
+            ax = ax / max(float(np.linalg.norm(ax)), 1e-12)
+            self._axes.append(ax)
+            # Detect cardinal axis (0=X, 1=Y, 2=Z) for fast inline rotation
+            if abs(ax[0] - 1.0) < 1e-9:
+                self._axis_idx.append(0)
+            elif abs(ax[1] - 1.0) < 1e-9:
+                self._axis_idx.append(1)
+            elif abs(ax[2] - 1.0) < 1e-9:
+                self._axis_idx.append(2)
+            else:
+                self._axis_idx.append(-1)
         self._T_link6_wrist_cam_cv = build_aloha_wrist_hand_eye_cv()
 
     @staticmethod
@@ -342,16 +436,47 @@ class AlohaAgilexKinematics:
             dtype=np.float64,
         )
 
+    @staticmethod
+    def _post_rot_cardinal(R_in: np.ndarray, axis_idx: int, angle: float) -> np.ndarray:
+        """Fast right-multiplication `R_in @ Rot(cardinal_axis, angle)` without building 3x3 matrix."""
+        c = math.cos(angle)
+        s = math.sin(angle)
+        R_out = R_in.copy()
+        if axis_idx == 2:  # Z: cols 0, 1
+            c0 = R_in[:, 0]
+            c1 = R_in[:, 1]
+            R_out[:, 0] = c * c0 + s * c1
+            R_out[:, 1] = -s * c0 + c * c1
+        elif axis_idx == 1:  # Y: cols 0, 2
+            c0 = R_in[:, 0]
+            c2 = R_in[:, 2]
+            R_out[:, 0] = c * c0 - s * c2
+            R_out[:, 2] = s * c0 + c * c2
+        else:  # X: cols 1, 2
+            c1 = R_in[:, 1]
+            c2 = R_in[:, 2]
+            R_out[:, 1] = c * c1 + s * c2
+            R_out[:, 2] = -s * c1 + c * c2
+        return R_out
+
     def fk_base(self, qpos: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, List[np.ndarray]]:
         """Compute `(p_link6, R_link6, link_positions_in_arm_base)` for 6 arm joint angles."""
         q = np.asarray(qpos, dtype=np.float64).reshape(-1)[:6]
-        T = np.eye(4, dtype=np.float64)
-        link_pts: List[np.ndarray] = [np.zeros(3, dtype=np.float64)]
+        if q.size < 6 or not np.all(np.isfinite(q)):
+            raise RuntimeError(f"non_finite_joint_encoder_state: invalid qpos in fk_base ({q!r}).")
+        p = np.zeros(3, dtype=np.float64)
+        Rm = np.eye(3, dtype=np.float64)
+        link_pts: List[np.ndarray] = [p.copy()]
         for i in range(6):
-            T = T @ self._fixed_T[i]
-            T[:3, :3] = T[:3, :3] @ self._rot_axis(self._axes[i], float(q[i]))
-            link_pts.append(T[:3, 3].copy())
-        return T[:3, 3].copy(), T[:3, :3].copy(), link_pts
+            p = p + Rm @ self._fixed_p[i]
+            Rm = Rm @ self._fixed_R[i]
+            aidx = self._axis_idx[i]
+            if aidx >= 0:
+                Rm = self._post_rot_cardinal(Rm, aidx, float(q[i]))
+            else:
+                Rm = Rm @ self._rot_axis(self._axes[i], float(q[i]))
+            link_pts.append(p.copy())
+        return p, Rm, link_pts
 
     def fk_tcp_base(self, qpos: Sequence[float]) -> Tuple[np.ndarray, np.ndarray]:
         """Compute fingertip TCP `(p_tcp, R_tcp)` in `{fl,fr}_base_link` frame."""
@@ -367,22 +492,28 @@ class AlohaAgilexKinematics:
     def jacobian_link6_base(self, qpos: Sequence[float]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(p_link6, R_link6, J_6x6)` in `{fl,fr}_base_link` frame."""
         q = np.asarray(qpos, dtype=np.float64).reshape(-1)[:6]
-        T = np.eye(4, dtype=np.float64)
-        joint_pos: List[np.ndarray] = []
-        joint_axis: List[np.ndarray] = []
+        if q.size < 6 or not np.all(np.isfinite(q)):
+            raise RuntimeError(f"non_finite_joint_encoder_state: invalid qpos in jacobian_link6_base ({q!r}).")
+        p = np.zeros(3, dtype=np.float64)
+        Rm = np.eye(3, dtype=np.float64)
+        jpos = np.empty((6, 3), dtype=np.float64)
+        jaxis = np.empty((6, 3), dtype=np.float64)
         for i in range(6):
-            T = T @ self._fixed_T[i]
-            joint_pos.append(T[:3, 3].copy())
-            joint_axis.append((T[:3, :3] @ self._axes[i]).copy())
-            T[:3, :3] = T[:3, :3] @ self._rot_axis(self._axes[i], float(q[i]))
-        p_ee = T[:3, 3].copy()
-        R_ee = T[:3, :3].copy()
-        J = np.zeros((6, 6), dtype=np.float64)
-        for i in range(6):
-            ax = joint_axis[i]
-            J[:3, i] = np.cross(ax, p_ee - joint_pos[i])
-            J[3:, i] = ax
-        return p_ee, R_ee, J
+            p = p + Rm @ self._fixed_p[i]
+            Rm = Rm @ self._fixed_R[i]
+            jpos[i] = p
+            aidx = self._axis_idx[i]
+            if aidx >= 0:
+                jaxis[i] = Rm[:, aidx]
+                Rm = self._post_rot_cardinal(Rm, aidx, float(q[i]))
+            else:
+                jaxis[i] = Rm @ self._axes[i]
+                Rm = Rm @ self._rot_axis(self._axes[i], float(q[i]))
+        J = np.empty((6, 6), dtype=np.float64)
+        dp_all = p[None, :] - jpos
+        J[:3, :] = np.cross(jaxis, dp_all).T
+        J[3:, :] = jaxis.T
+        return p, Rm, J
 
     def solve_ik_link6_base(
         self,
@@ -391,8 +522,8 @@ class AlohaAgilexKinematics:
         seed_qpos: Optional[Sequence[float]] = None,
         max_iters: int = 28,
         rot_weight: float = 0.45,
-        pos_tol: float = 0.008,
-        rot_tol: float = 0.10,
+        pos_tol: float = 0.0012,
+        rot_tol: float = 0.018,
     ) -> Tuple[bool, float, np.ndarray]:
         """Fast multi-seed damped-least-squares URDF IK in `{fl,fr}_base_link` frame."""
         tgt_p = np.asarray(target_p_l6, dtype=np.float64).reshape(3)
@@ -400,8 +531,6 @@ class AlohaAgilexKinematics:
 
         # Analytic base azimuth & wrist-roll seeds (true atan2(y, x), no forward-only clamp)
         yaw_hint = float(np.clip(math.atan2(float(tgt_p[1]), float(tgt_p[0])), -2.6, 2.6))
-        # Estimate joint6 roll around link6 +X approach axis relative to base-aligned top-down frame
-        # (prevents DLS from getting stuck near joint5 limits on ±pi wrist yaw targets)
         R_ref = np.array(
             [
                 [0.0, 0.0, math.cos(yaw_hint)],
@@ -410,7 +539,6 @@ class AlohaAgilexKinematics:
             ],
             dtype=np.float64,
         )
-        # Orthonormalize reference against target approach axis (+X_link6)
         x_t = tgt_R[:, 0]
         y_proj = R_ref[:, 1] - float(np.dot(R_ref[:, 1], x_t)) * x_t
         yn = float(np.linalg.norm(y_proj))
@@ -439,8 +567,12 @@ class AlohaAgilexKinematics:
         best_ok = False
         best_err = 999.0
         best_q = seeds[0].copy()
-        lam2 = 0.035 * 0.035
+        lam2_far = 0.035 * 0.035
+        lam2_near = 0.012 * 0.012
         eye6 = np.eye(6, dtype=np.float64)
+        err_vec = np.empty(6, dtype=np.float64)
+        accept_pos = max(pos_tol * 6.0, 0.012)
+        accept_rot = max(rot_tol * 6.0, 0.22)
 
         for q0 in seeds:
             q = np.clip(q0.copy(), self.qmin, self.qmax)
@@ -449,26 +581,33 @@ class AlohaAgilexKinematics:
             for _ in range(max_iters):
                 cur_p, cur_R, J = self.jacobian_link6_base(q)
                 dp = tgt_p - cur_p
-                drot = R.from_matrix(tgt_R @ cur_R.T).as_rotvec()
-                pos_err = float(np.linalg.norm(dp))
-                rot_err = float(np.linalg.norm(drot))
+                drot = _rotmat_to_rotvec_fast(tgt_R @ cur_R.T)
+                pos_err = float(math.sqrt(dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]))
+                rot_err = float(math.sqrt(drot[0] * drot[0] + drot[1] * drot[1] + drot[2] * drot[2]))
                 if pos_err < pos_tol and rot_err < rot_tol:
                     return True, pos_err, q
-                err = np.concatenate([dp, rot_weight * drot])
+                err_vec[:3] = dp
+                err_vec[3:] = rot_weight * drot
+                lam2 = lam2_near if pos_err < 0.025 else lam2_far
                 A = J @ J.T + lam2 * eye6
-                dq = J.T @ np.linalg.solve(A, err)
+                dq = J.T @ np.linalg.solve(A, err_vec)
                 dq = np.clip(dq, -0.40, 0.40)
                 q = np.clip(q + dq, self.qmin, self.qmax)
             cur_p, cur_R, _ = self.jacobian_link6_base(q)
-            pos_err = float(np.linalg.norm(tgt_p - cur_p))
-            rot_err = float(np.linalg.norm(R.from_matrix(tgt_R @ cur_R.T).as_rotvec()))
-            ok = bool(pos_err < max(pos_tol * 2.5, 0.022) and rot_err < max(rot_tol * 2.5, 0.28))
-            if ok:
+            dp = tgt_p - cur_p
+            drot = _rotmat_to_rotvec_fast(tgt_R @ cur_R.T)
+            pos_err = float(math.sqrt(dp[0] * dp[0] + dp[1] * dp[1] + dp[2] * dp[2]))
+            rot_err = float(math.sqrt(drot[0] * drot[0] + drot[1] * drot[1] + drot[2] * drot[2]))
+            ok = bool(pos_err < accept_pos and rot_err < accept_rot)
+            if ok and pos_err < 0.003:
                 return True, pos_err, q
-            if pos_err < best_err:
+            if ok and (not best_ok or pos_err < best_err):
+                best_ok = True
                 best_err = pos_err
                 best_q = q.copy()
-                best_ok = ok
+            elif (not best_ok) and pos_err < best_err:
+                best_err = pos_err
+                best_q = q.copy()
         return best_ok, best_err, best_q
 
 
@@ -508,6 +647,20 @@ def list_robotwin_tasks(robotwin_repo: Optional[str] = None) -> List[str]:
     return [str(t).strip() for t in tasks if str(t).strip()]
 
 
+def _clean_instruction_text(raw: Any) -> str:
+    """Clean official RoboTwin instruction text while preserving exact words and rejecting placeholders."""
+    if raw is None:
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    if "{" in text or "}" in text:
+        raise ValueError(f"Unresolved template placeholder in official instruction: {text!r}")
+    cleaned = re.sub(r"[<>]", "", text)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
 def load_official_task_instruction(
     task_name: str,
     robotwin_repo: Optional[str] = None,
@@ -525,11 +678,7 @@ def load_official_task_instruction(
     raw = str(payload.get("full_description") or "").strip()
     if not raw:
         raise ValueError(f"Official task instruction 'full_description' is empty in {json_path}")
-    if "{" in raw or "}" in raw:
-        raise ValueError(f"Unresolved template placeholder in official instruction for {task_name}: {raw!r}")
-    # Strip RoboTwin annotation angle brackets `<...>` while keeping exact words intact
-    cleaned = re.sub(r"[<>]", "", raw)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = _clean_instruction_text(raw)
     if not cleaned:
         raise ValueError(f"Cleaned official instruction is empty for {task_name}")
     return cleaned
@@ -585,6 +734,7 @@ class _LiveRoboTwinBackend:
             "left": np.zeros(6, dtype=np.float64),
             "right": np.zeros(6, dtype=np.float64),
         }
+        self._step_faulted: bool = False
         self._instruction: str = load_official_task_instruction(self.task_name, str(self.repo_path))
 
         self._load_task_module_and_config()
@@ -743,6 +893,7 @@ class _LiveRoboTwinBackend:
 
     def reset(self, seed: int = 0) -> Dict[str, Any]:
         """Reset official RoboTwin episode for `seed` using strictly static calibrated camera YAML."""
+        self._step_faulted = True
         os.chdir(str(self.repo_path))
         if getattr(self._task, "scene", None) is not None:
             try:
@@ -757,16 +908,33 @@ class _LiveRoboTwinBackend:
             raise ValueError(
                 "Task enabled random_head_camera_dis > 0; refusing simulator camera-pose oracle read."
             )
-        self._task.set_instruction(self._instruction)
+        # Preserve any episode-specific instruction installed by setup_demo(seed=...) (#600 B2);
+        # only fall back to the official task full_description when get_instruction() is empty/None.
+        existing_raw = None
+        if callable(getattr(self._task, "get_instruction", None)):
+            existing_raw = self._task.get_instruction()
+        elif hasattr(self._task, "instruction"):
+            existing_raw = getattr(self._task, "instruction", None)
+        existing_clean = _clean_instruction_text(existing_raw) if existing_raw else ""
+        if existing_clean:
+            active_instruction = existing_clean
+            instruction_source = "episode_setup_demo"
+        else:
+            active_instruction = self._instruction
+            instruction_source = "official_task_full_description"
+            self._task.set_instruction(active_instruction)
 
         # Record initial encoder joint positions for clean dual-arm parking
         self._init_qpos["left"] = self.get_arm_state("left")["qpos"].copy()
         self._init_qpos["right"] = self.get_arm_state("right")["qpos"].copy()
 
+        step_lim = _require_positive_step_lim(getattr(self._task, "step_lim", None), "task.step_lim")
+        self._step_faulted = False
         return {
             "seed": int(seed),
-            "instruction": self._instruction,
-            "step_lim": int(getattr(self._task, "step_lim", 400) or 400),
+            "instruction": active_instruction,
+            "instruction_source": instruction_source,
+            "step_lim": step_lim,
         }
 
     def get_target_arms(self) -> List[Dict[str, Any]]:
@@ -855,11 +1023,15 @@ class _LiveRoboTwinBackend:
         """Smoothly interpolate dual-arm joint & gripper targets across `substeps` PhysX steps.
 
         Strictly enforces RoboTwin's official `step_lim` episode action budget BEFORE advancing
-        physics (freezing simulation once `take_action_cnt >= step_lim`). NEVER invokes
+        physics (freezing simulation once `take_action_cnt >= step_lim`), reserves `take_action_cnt`
+        BEFORE the first `scene.step()`, and latches `_step_faulted = True` on any mid-step exception
+        so partially stepped physics can never proceed or be graded uncounted. NEVER invokes
         `task.check_success()` or reads `task.eval_success` during stepping.
         Returns True if physics advanced, False if episode budget was already exhausted.
         """
-        step_lim = int(getattr(self._task, "step_lim", 400) or 400)
+        if self._step_faulted:
+            raise RuntimeError("backend_step_faulted: refusing actuation after mid-step physics fault.")
+        step_lim = _require_positive_step_lim(getattr(self._task, "step_lim", None), "task.step_lim")
         cur_cnt = int(getattr(self._task, "take_action_cnt", 0))
         if cur_cnt >= step_lim:
             return False
@@ -876,27 +1048,37 @@ class _LiveRoboTwinBackend:
         for key in ("left", "right"):
             st = self.get_arm_state(key)
             cur_q[key] = st["qpos"]
+            if not np.all(np.isfinite(cur_q[key])):
+                self._step_faulted = True
+                raise RuntimeError(f"non_finite_joint_encoder_state: {key}_arm encoder qpos={cur_q[key]!r}.")
             cur_g[key] = float(st.get("gripper_cmd", st["gripper_norm"]))
             if key in arm_targets:
                 tq, tg = arm_targets[key]
                 tgt_q[key] = np.asarray(tq, dtype=np.float64).reshape(6)
+                if not np.all(np.isfinite(tgt_q[key])):
+                    raise ValueError(f"Non-finite joint target for {key}_arm: {tgt_q[key]!r}")
                 tgt_g[key] = float(np.clip(tg, 0.0, 1.0))
             else:
                 tgt_q[key] = cur_q[key].copy()
                 tgt_g[key] = cur_g[key]
             vel_q[key] = (tgt_q[key] - cur_q[key]) / max(float(n_sub) * dt_sub, 1e-4)
 
-        for i in range(n_sub):
-            alpha = float(i + 1) / float(n_sub)
-            for key in ("left", "right"):
-                qi = cur_q[key] + alpha * (tgt_q[key] - cur_q[key])
-                gi = cur_g[key] + alpha * (tgt_g[key] - cur_g[key])
-                vi = vel_q[key] if i < n_sub - 1 else np.zeros(6, dtype=np.float64)
-                robot.set_arm_joints(qi, vi, key)
-                robot.set_gripper(gi, key, gripper_eps=0.25)
-            self._task.scene.step()
-
+        # Reserve action count strictly BEFORE the first physics substep so even a mid-step
+        # exception never produces uncounted physics motion (Audit R16 #615).
         self._task.take_action_cnt = cur_cnt + 1
+        try:
+            for i in range(n_sub):
+                alpha = float(i + 1) / float(n_sub)
+                for key in ("left", "right"):
+                    qi = cur_q[key] + alpha * (tgt_q[key] - cur_q[key])
+                    gi = cur_g[key] + alpha * (tgt_g[key] - cur_g[key])
+                    vi = vel_q[key] if i < n_sub - 1 else np.zeros(6, dtype=np.float64)
+                    robot.set_arm_joints(qi, vi, key)
+                    robot.set_gripper(gi, key, gripper_eps=0.25)
+                self._task.scene.step()
+        except BaseException:
+            self._step_faulted = True
+            raise
         return True
 
     def capture_cameras(
@@ -977,12 +1159,15 @@ class _LiveRoboTwinBackend:
 
     def evaluate_external_outcome(self) -> Dict[str, Any]:
         """Strictly external post-episode official RoboTwin 2.0 success evaluation."""
+        if self._step_faulted:
+            raise RuntimeError("backend_step_faulted: refusing external outcome grading after mid-step physics fault.")
+        step_lim = _require_positive_step_lim(getattr(self._task, "step_lim", None), "task.step_lim")
         ok = bool(self._task.check_success())
         return {
             "success": ok,
             "score": 100.0 if ok else 0.0,
             "take_action_cnt": int(getattr(self._task, "take_action_cnt", 0)),
-            "step_lim": int(getattr(self._task, "step_lim", 400) or 400),
+            "step_lim": step_lim,
         }
 
     def close(self) -> None:
@@ -1041,6 +1226,8 @@ class RoboTwinHarnessEnv:
         self.max_joint_step_rad = float(max_joint_step_rad)
         self._base_z_table_safe = float(z_table_safe)
         self.empty_grasp_width = float(empty_grasp_width)
+        self.max_gripper_width = float(DEFAULT_ALOHA_MAX_GRIPPER_WIDTH_M)
+        self.max_gripper_width_m = float(DEFAULT_ALOHA_MAX_GRIPPER_WIDTH_M)
         self._instruction_override = (
             str(instruction_override).strip() if instruction_override is not None else None
         )
@@ -1099,11 +1286,11 @@ class RoboTwinHarnessEnv:
         self._T_c_f_av: Optional[np.ndarray] = None
 
         self.language_instruction: str = ""
-        self.step_lim: int = 400
+        self.instruction_source: str = "official_task_full_description"
+        self.step_lim: int = 0
         self._sim_steps_total: int = 0
-        self._support_patches: List[Dict[str, Any]] = []
+        self._step_faulted: bool = False
         self._calibration_initialized: bool = False
-        self._primary_patch_xy_bounds: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
         self._primary_patch_normal: Optional[np.ndarray] = None
         self._live_primary_z_frame: float = 0.0
         self._support_plane_last_validated_step: int = 0
@@ -1114,6 +1301,39 @@ class RoboTwinHarnessEnv:
         self.auto_refresh_stale_depth: bool = True
         self._last_head_depth_m: Optional[np.ndarray] = None
         self._stall_ticks: Dict[str, int] = {}
+        self._lag_ticks: Dict[str, int] = {}
+        self._grasp_rot_offset: Dict[str, Optional[np.ndarray]] = {}
+        self._grasp_step_rot_offset: Dict[str, Optional[np.ndarray]] = {}
+        self._last_unloaded_resolved_off: Dict[str, Optional[np.ndarray]] = {}
+        self._holding_or_releasing: Dict[str, bool] = {}
+        self._last_gripper_delta_m: Dict[str, float] = {}
+        self._last_exec_jaw_flipped: Dict[str, bool] = {}
+        self._pinned_phase_queue: List[Dict[str, Any]] = []
+        self._plan_id_counter: int = 0
+        self._active_plan_id: int = 0
+        self._phase_id_counter: int = 0
+        self._last_step_cmd_pos: Optional[np.ndarray] = None
+        self._previewed_phases: List[Dict[str, Any]] = []
+        self._last_resolved_loaded_pose: Optional[
+            Tuple[str, np.ndarray, np.ndarray, float, bool, bool, bool, int, int]
+        ] = None
+        self._pending_closed_chain_arm: Optional[str] = None
+        self._pending_closed_chain_off: Optional[np.ndarray] = None
+        self._pre_resolve_arm_snapshot: Optional[
+            Tuple[
+                str,
+                Dict[str, bool],
+                List[Dict[str, Any]],
+                Optional[str],
+                Optional[np.ndarray],
+                Dict[str, Optional[np.ndarray]],
+                Dict[str, Optional[np.ndarray]],
+                List[Dict[str, Any]],
+                int,
+                int,
+                int,
+            ]
+        ] = None
         self.fast_ctrl: Any = None
 
         if auto_reset:
@@ -1139,19 +1359,32 @@ class RoboTwinHarnessEnv:
         return self.language_instruction
 
     @property
+    def max_reach_m(self) -> float:
+        return float(self.max_arm_reach_m)
+
+    @property
+    def step_budget_remaining(self) -> int:
+        return max(0, int(self.step_lim) - int(self._sim_steps_total))
+
+    @property
     def support_plane_valid(self) -> bool:
         return bool(self._support_plane_valid)
 
     @property
     def z_table_safe(self) -> float:
-        """Live calibrated effective tabletop clearance floor in `robot_base` frame (consistent everywhere)."""
+        """Live calibrated effective tabletop clearance floor in `robot_base` frame (rounded up to 1mm).
+
+        Returns `NaN` when the live RGB-D support plane is uncalibrated (fail-closed; never fabricates
+        a default fallback floor).
+        """
         if self._support_plane_valid and self._calibration_initialized:
-            return float(
+            raw = float(
                 self._live_primary_z_frame
                 + self.support_plane_uncertainty_m
                 + self._base_z_table_safe
             )
-        return float(self._base_z_table_safe)
+            return float(math.ceil(raw * 1000.0 - 1e-9) / 1000.0)
+        return float("nan")
 
     @property
     def tcp_pose(self) -> List[float]:
@@ -1176,9 +1409,9 @@ class RoboTwinHarnessEnv:
     # ------------------------------------------------------------------
     @staticmethod
     def _all_2d_connected_components(
-        xy_pts: np.ndarray, cell_m: float = 0.02, min_cells: int = 4
-    ) -> List[np.ndarray]:
-        """Return boolean masks for ALL 8-connected 2D grid components meeting `min_cells`."""
+        xy_pts: np.ndarray, cell_m: float = 0.025, min_cells: int = 4
+    ) -> List[Tuple[np.ndarray, frozenset]]:
+        """Return `(point_mask, grid_cells)` for ALL 8-connected 2D grid components meeting `min_cells`."""
         n = int(xy_pts.shape[0])
         if n == 0:
             return []
@@ -1189,18 +1422,18 @@ class RoboTwinHarnessEnv:
             cell_to_indices.setdefault((cx_i, cy_i), []).append(idx)
 
         visited = set()
-        masks: List[np.ndarray] = []
+        results: List[Tuple[np.ndarray, frozenset]] = []
         neighbors = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
         for start_cell in cell_to_indices:
             if start_cell in visited:
                 continue
             stack = [start_cell]
             visited.add(start_cell)
-            comp_cells = 0
+            comp_cells: List[Tuple[int, int]] = []
             comp_indices: List[int] = []
             while stack:
                 c = stack.pop()
-                comp_cells += 1
+                comp_cells.append(c)
                 comp_indices.extend(cell_to_indices[c])
                 cx_i, cy_i = c
                 for dx, dy in neighbors:
@@ -1208,11 +1441,11 @@ class RoboTwinHarnessEnv:
                     if nb in cell_to_indices and nb not in visited:
                         visited.add(nb)
                         stack.append(nb)
-            if comp_cells >= int(min_cells) and comp_indices:
+            if len(comp_cells) >= int(min_cells) and comp_indices:
                 mask = np.zeros(n, dtype=bool)
                 mask[np.asarray(comp_indices, dtype=np.int64)] = True
-                masks.append(mask)
-        return masks
+                results.append((mask, frozenset(comp_cells)))
+        return results
 
     def _estimate_support_plane_z_from_rgbd(
         self,
@@ -1222,26 +1455,25 @@ class RoboTwinHarnessEnv:
         T_w_c_av: np.ndarray,
         depth_m: Optional[np.ndarray],
         arm_mounts_w: Optional[Sequence[np.ndarray]] = None,
-    ) -> Tuple[float, float, float, float, Tuple[float, float], bool, List[Dict[str, Any]]]:
-        """Estimate horizontal support surfaces purely from live calibrated head RGB-D depth.
+    ) -> Tuple[float, float, float, float, Tuple[float, float], Optional[np.ndarray], bool]:
+        """Fit ONE calibrated planar tabletop support surface purely from live head RGB-D depth.
 
         1. Filters 3D depth points strictly to the union of calibrated per-arm URDF reachable
-           volumes across the full vertical reach envelope (no arbitrary shoulder height cutoff),
-           masking per-mount robot keepout cylinders.
-        2. Evaluates candidate horizontal height slices and extracts ALL 8-connected components on
-           a 2.0 cm XY grid meeting minimal gripper-pad footprint (`>= 6cm` extent, `>= 4` cells,
-           `>= 20` points; NO 20 cm span or 5% global-sample cutoff!), verifying planarity via
-           SVD normal (`|n_z| >= 0.98`) + held-out residual std (`<= 6mm`) + height unc (`<= 4mm`).
-        3. Retains ALL valid connected horizontal support patches (preserving narrow shelves and
-           coplanar stands), while keeping support-floor enforcement strictly separate from live
-           calibrated depth-ray obstacle/free-space checks in `check_local_clearance()`.
+           volumes across the full vertical reach envelope, masking robot mount cylinders and
+           pure encoder URDF-FK link capsules (joint origins, segment midpoints, and TCP — never
+           swallowing encoder/FK errors).
+        2. Evaluates candidate horizontal height slices and extracts 8-connected components on
+           a 2.5 cm XY grid, verifying planarity via SVD normal (`|n_z| >= 0.98`) + held-out
+           odd/even residual std (`<= 6mm`) + height uncertainty (`<= 4mm`).
+        3. Selects the dominant calibrated planar workcell tabletop purely by proximity-weighted
+           connected planar support relative to the calibrated arms' URDF home TCP centroid.
         """
         if depth_m is None:
-            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False, []
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), None, False
 
         dep = np.asarray(depth_m, dtype=np.float64)
         if dep.ndim != 2 or dep.size < 64:
-            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False, []
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), None, False
 
         step = 2 if min(dep.shape) <= 320 else 4
         ds = dep[::step, ::step]
@@ -1250,12 +1482,12 @@ class RoboTwinHarnessEnv:
         vs = (np.arange(h_s, dtype=np.float64) * step)[:, None]
         valid = np.isfinite(ds) & (ds > 0.15) & (ds < 5.0)
         if int(np.count_nonzero(valid)) < 40:
-            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False, []
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), None, False
 
         fx, fy = float(K_av[0, 0]), float(K_av[1, 1])
         cx, cy = float(K_av[0, 2]), float(K_av[1, 2])
         if fx <= 1.0 or fy <= 1.0:
-            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False, []
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), None, False
 
         z_c = ds[valid]
         x_c = (np.broadcast_to(us, (h_s, w_s))[valid] - cx) * z_c / fx
@@ -1279,20 +1511,22 @@ class RoboTwinHarnessEnv:
             in_reach |= dist_sh <= ALOHA_SINGLE_ARM_MAX_REACH_M
             clear_of_mounts &= dist_m_xy >= self.min_base_radius_m
 
-        # Mask out robot's own URDF-FK link capsules (pure encoder kinematics) so moving arms
-        # never corrupt live horizontal support-surface fitting on Turn 2+
+        # Mask out robot's own URDF-FK link capsules (joint origins + link segment midpoints + TCP;
+        # strictly fail closed without swallowing encoder/FK exceptions!)
         for k in self._arm_order:
-            try:
-                info = self._arms[k]
-                q_k = self._backend.get_arm_state(k)["qpos"]
-                _, _, lpts_b = self._kinematics[k].fk_base(q_k)
-                p_tcp_b, _ = self._kinematics[k].fk_tcp_base(q_k)
-                all_b = list(lpts_b) + [p_tcp_b]
-                for pb in all_b:
-                    pw = info["base_rot_w"] @ pb + info["base_pos_w"]
-                    clear_of_mounts &= np.linalg.norm(pts_w - pw[None, :], axis=1) >= 0.075
-            except Exception:
-                pass
+            info = self._arms[k]
+            q_k = self._backend.get_arm_state(k)["qpos"]
+            _, _, lpts_b = self._kinematics[k].fk_base(q_k)
+            p_tcp_b, _ = self._kinematics[k].fk_tcp_base(q_k)
+            chain_b = list(lpts_b) + [p_tcp_b]
+            sample_pts_b: List[np.ndarray] = []
+            for idx_p, pb in enumerate(chain_b):
+                sample_pts_b.append(pb)
+                if idx_p + 1 < len(chain_b):
+                    sample_pts_b.append(0.5 * (pb + chain_b[idx_p + 1]))
+            for pb in sample_pts_b:
+                pw = info["base_rot_w"] @ pb + info["base_pos_w"]
+                clear_of_mounts &= np.linalg.norm(pts_w - pw[None, :], axis=1) >= 0.075
 
         ws_mask = in_reach & clear_of_mounts
         if "x" in self._user_workspace_bounds:
@@ -1308,7 +1542,7 @@ class RoboTwinHarnessEnv:
         pts_b_ws = pts_b[ws_mask]
         z_ws = pts_w_ws[:, 2]
         if z_ws.size < 40:
-            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), False, []
+            return float(base_pos_w[2]), 0.0, 1.0, 1.0, (0.0, 0.0), None, False
 
         # Candidate height slices across the entire reachable vertical range
         z_min_ws, z_max_ws = float(np.percentile(z_ws, 2)), float(np.percentile(z_ws, 98))
@@ -1316,9 +1550,8 @@ class RoboTwinHarnessEnv:
         cand_zs = np.linspace(z_min_ws, z_max_ws, n_slices)
         tol = 0.006
         n_tot = float(z_ws.size)
-        min_tool_span_m = 0.06  # Minimal parallel-jaw pad footprint (~6cm)
 
-        patches: List[Dict[str, Any]] = []
+        candidates: List[Dict[str, Any]] = []
         seen_z_buckets = set()
         for z0 in cand_zs:
             slice_mask = np.abs(z_ws - z0) <= tol
@@ -1333,8 +1566,8 @@ class RoboTwinHarnessEnv:
 
             slice_pts_w = pts_w_ws[slice_mask]
             slice_pts_b = pts_b_ws[slice_mask]
-            comp_masks = self._all_2d_connected_components(slice_pts_b[:, :2], cell_m=0.02, min_cells=4)
-            for comp_mask in comp_masks:
+            comp_list = self._all_2d_connected_components(slice_pts_b[:, :2], cell_m=0.025, min_cells=4)
+            for comp_mask, comp_cells in comp_list:
                 n_comp = int(np.count_nonzero(comp_mask))
                 if n_comp < 20:
                     continue
@@ -1342,7 +1575,6 @@ class RoboTwinHarnessEnv:
 
                 comp_w = slice_pts_w[comp_mask]
                 comp_b = slice_pts_b[comp_mask]
-                # SVD/PCA plane normal check (must be horizontal: |n_z| >= 0.98)
                 centered = comp_w - np.mean(comp_w, axis=0, keepdims=True)
                 _, _, vh = np.linalg.svd(centered, full_matrices=False)
                 normal = vh[-1]
@@ -1351,44 +1583,30 @@ class RoboTwinHarnessEnv:
                 if float(normal[2]) < 0.98:
                     continue
 
-                # Deterministic odd/even held-out residual validation
                 z_fit = float(np.median(comp_w[::2, 2]))
                 z_eval = comp_w[1::2, 2]
                 if z_eval.size < 10:
                     continue
                 resid_std = float(np.std(z_eval - z_fit))
                 height_unc = float(1.96 * resid_std / math.sqrt(float(z_eval.size)) + 0.5 * resid_std)
-                x_lo, x_hi = float(np.percentile(comp_b[:, 0], 2)), float(np.percentile(comp_b[:, 0], 98))
-                y_lo, y_hi = float(np.percentile(comp_b[:, 1], 2)), float(np.percentile(comp_b[:, 1], 98))
                 xy_span_x = float(np.percentile(comp_b[:, 0], 95) - np.percentile(comp_b[:, 0], 5))
                 xy_span_y = float(np.percentile(comp_b[:, 1], 95) - np.percentile(comp_b[:, 1], 5))
-                # Minimal physical gripper-pad footprint (>= 6cm in each axis) — NO 20cm / 5% cutoff
-                if (
-                    resid_std <= 0.006
-                    and height_unc <= 0.004
-                    and xy_span_x >= min_tool_span_m
-                    and xy_span_y >= min_tool_span_m
-                ):
-                    patches.append(
+                if resid_std <= 0.006 and height_unc <= 0.004:
+                    candidates.append(
                         {
                             "z_world": z_fit,
                             "inlier_ratio": round(inlier_ratio, 4),
-                            "n_points": n_comp,
                             "resid_std": round(resid_std, 5),
                             "height_unc": round(height_unc, 5),
                             "xy_extent": (round(xy_span_x, 3), round(xy_span_y, 3)),
-                            "xy_bounds": ((x_lo, x_hi), (y_lo, y_hi)),
                             "normal": normal.astype(np.float64).copy(),
                             "centroid_w": np.mean(comp_w, axis=0).astype(np.float64),
-                            "area_est": float(xy_span_x * xy_span_y),
                         }
                     )
 
-        if not patches:
-            return float(base_pos_w[2]), 0.0, float(np.std(z_ws)), 1.0, (0.0, 0.0), False, []
+        if not candidates:
+            return float(base_pos_w[2]), 0.0, float(np.std(z_ws)), 1.0, (0.0, 0.0), None, False
 
-        # Primary base-frame origin: proximity-weighted connected inlier support relative to the
-        # calibrated arms' URDF home TCP centroid (zero height-direction bias!).
         ref_pts_w = []
         for k in self._arm_order:
             info = self._arms[k]
@@ -1402,15 +1620,15 @@ class RoboTwinHarnessEnv:
             d3 = float(np.linalg.norm(p["centroid_w"] - fk_centroid_w))
             return float(p["inlier_ratio"]) / (0.25 + d3)
 
-        best = max(patches, key=_primary_score)
+        best = max(candidates, key=_primary_score)
         return (
             float(best["z_world"]),
             float(best["inlier_ratio"]),
             float(best["resid_std"]),
             float(best["height_unc"]),
             tuple(best["xy_extent"]),
+            np.asarray(best["normal"], dtype=np.float64).copy(),
             True,
-            patches,
         )
 
     def _calibrate_frame_and_kinematics(self, cams: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
@@ -1446,8 +1664,21 @@ class RoboTwinHarnessEnv:
             self._arm_parking[key] = False
 
         self._stall_ticks.clear()
+        self._lag_ticks.clear()
+        self._grasp_rot_offset.clear()
+        self._grasp_step_rot_offset.clear()
+        self._last_unloaded_resolved_off.clear()
+        self._holding_or_releasing.clear()
+        self._last_exec_jaw_flipped.clear()
+        self._pinned_phase_arm = None
         for k in self._arm_order:
             self._stall_ticks[k] = 0
+            self._lag_ticks[k] = 0
+            self._grasp_rot_offset[k] = None
+            self._grasp_step_rot_offset[k] = None
+            self._last_unloaded_resolved_off[k] = None
+            self._holding_or_releasing[k] = False
+            self._last_exec_jaw_flipped[k] = False
         # Deterministic reset active arm (never leaks active arm across episodes/seeds)
         self._active_arm = "left" if "left" in self._arms else self._arm_order[0]
 
@@ -1472,8 +1703,6 @@ class RoboTwinHarnessEnv:
         # Atomic fail-closed revocation BEFORE capture/fit: any exception leaves calibration invalid
         self._support_plane_valid = False
         self._calibration_initialized = False
-        self._support_patches = []
-        self._primary_patch_xy_bounds = None
         self._primary_patch_normal = None
         self._last_head_depth_m = None
 
@@ -1489,8 +1718,8 @@ class RoboTwinHarnessEnv:
             r_std,
             h_unc,
             xy_ext,
+            normal,
             plane_valid,
-            patches,
         ) = self._estimate_support_plane_z_from_rgbd(
             mid_base_w,
             self.frame_rot,
@@ -1506,8 +1735,8 @@ class RoboTwinHarnessEnv:
             r_std=float(r_std),
             h_unc=float(h_unc),
             xy_ext=xy_ext,
+            normal=normal,
             plane_valid=bool(plane_valid),
-            patches=patches,
             head_raw=head_raw,
             K_av=K_av,
             T_w_c_av=T_w_c_av,
@@ -1522,93 +1751,97 @@ class RoboTwinHarnessEnv:
         r_std: float,
         h_unc: float,
         xy_ext: Tuple[float, float],
+        normal: Optional[np.ndarray],
         plane_valid: bool,
-        patches: List[Dict[str, Any]],
         head_raw: Dict[str, Any],
         K_av: np.ndarray,
         T_w_c_av: np.ndarray,
     ) -> None:
-        """Atomically install calibrated frame origin, primary reference bounds/normal, and camera transforms."""
+        """Atomically install frame origin, workspace bounds, and camera transforms (valid published LAST)."""
+        # Keep calibration revoked while preparing every derived frame & camera matrix in locals
+        self._support_plane_valid = False
+        self._calibration_initialized = False
+
+        new_origin = np.array([mid_base_w[0], mid_base_w[1], float(z_table_w)], dtype=np.float64)
+        new_T_f_c = np.eye(4, dtype=np.float64)
+        new_T_f_c[:3, :3] = self.frame_rot.T @ T_w_c_av[:3, :3]
+        new_T_f_c[:3, 3] = self.frame_rot.T @ (T_w_c_av[:3, 3] - new_origin)
+        new_T_c_f = np.linalg.inv(new_T_f_c)
+
+        sh_by_arm: Dict[str, np.ndarray] = {}
+        sh_list: List[np.ndarray] = []
+        for k in self._arm_order:
+            bpos_w = self._arms[k]["base_pos_w"]
+            sh_w = bpos_w + np.array([0.0, 0.0, ALOHA_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
+            sh_f = (sh_w - new_origin) @ self.frame_rot
+            sh_by_arm[k] = sh_f.copy()
+            sh_list.append(sh_f)
+
+        sh_arr = np.stack(sh_list, axis=0)
+        new_shoulder = np.mean(sh_arr, axis=0)
+        half_span_x = float(np.max(np.abs(sh_arr[:, 0] - new_shoulder[0])))
+        half_span_y = float(np.max(np.abs(sh_arr[:, 1] - new_shoulder[1])))
+        new_max_reach = float(math.hypot(half_span_x, half_span_y) + ALOHA_SINGLE_ARM_MAX_REACH_M)
+        default_x = (
+            float(new_shoulder[0] - half_span_x - ALOHA_SINGLE_ARM_MAX_REACH_M),
+            float(new_shoulder[0] + half_span_x + ALOHA_SINGLE_ARM_MAX_REACH_M),
+        )
+        default_y = (
+            float(new_shoulder[1] - half_span_y - ALOHA_SINGLE_ARM_MAX_REACH_M),
+            float(new_shoulder[1] + half_span_y + ALOHA_SINGLE_ARM_MAX_REACH_M),
+        )
+        new_ws_x = self._user_workspace_bounds.get("x", default_x)
+        new_ws_y = self._user_workspace_bounds.get("y", default_y)
+        new_ws_z_max = (
+            self._user_workspace_z_max
+            if self._user_workspace_z_max is not None
+            else float(np.max(sh_arr[:, 2]) + ALOHA_SINGLE_ARM_MAX_REACH_M)
+        )
+        new_depth = (
+            np.asarray(head_raw["depth"], dtype=np.float32).copy()
+            if head_raw.get("depth") is not None
+            else None
+        )
+        new_w = int(head_raw["width"])
+        new_h = int(head_raw["height"])
+        new_K = K_av.copy()
+        new_T_w_c = T_w_c_av.copy()
+
+        # Commit all state atomically before publishing validity
         self.support_plane_z_world = float(z_table_w)
         self.support_plane_confidence = float(conf)
         self.support_plane_residual_std = float(r_std)
         self.support_plane_uncertainty_m = float(h_unc)
         self.support_plane_xy_extent_m = tuple(xy_ext)
-        self._support_plane_valid = bool(plane_valid)
         self._live_primary_z_frame = 0.0
+        self._last_head_depth_m = new_depth
+        self.frame_origin = new_origin
+        for k, sh_f in sh_by_arm.items():
+            self._arms[k]["shoulder_pos_frame"] = sh_f
+        self.shoulder_pos_frame = new_shoulder
+        self.max_arm_reach_m = new_max_reach
+        self.workspace_x_bounds = new_ws_x
+        self.workspace_y_bounds = new_ws_y
+        self.workspace_z_max = new_ws_z_max
+        self.agentview_w = new_w
+        self.agentview_h = new_h
+        self._K_av = new_K
+        self._T_w_c_av = new_T_w_c
+        self._T_f_c_av = new_T_f_c
+        self._T_c_f_av = new_T_c_f
 
-        if plane_valid and patches:
-            self._support_patches = [
-                {**p, "z_frame": float(p["z_world"] - self.support_plane_z_world)}
-                for p in patches
-            ]
-            primary_candidates = [
-                p for p in self._support_patches if abs(float(p["z_frame"])) <= 0.012
-            ]
-            best_prim = (
-                max(primary_candidates, key=lambda p: float(p["inlier_ratio"]))
-                if primary_candidates
-                else max(self._support_patches, key=lambda p: float(p["inlier_ratio"]))
-            )
-            self._primary_patch_xy_bounds = best_prim["xy_bounds"]
-            self._primary_patch_normal = np.asarray(best_prim["normal"], dtype=np.float64).copy()
-            self._calibration_initialized = True
+        if plane_valid and normal is not None and new_depth is not None:
+            self._primary_patch_normal = np.asarray(normal, dtype=np.float64).copy()
             self._support_plane_last_validated_step = int(self._sim_steps_total)
             self._support_plane_last_validated_mono = float(time.monotonic())
+            self._calibration_initialized = True
+            # Publish validity strictly LAST after every derived transform succeeded!
+            self._support_plane_valid = True
         else:
-            # Keep calibration explicitly uninitialized on failed reset fit (atomic recovery later)
-            self._support_patches = []
-            self._primary_patch_xy_bounds = None
             self._primary_patch_normal = None
-            self._calibration_initialized = False
             self._support_plane_last_validated_mono = 0.0
-
-        self._last_head_depth_m = (
-            np.asarray(head_raw["depth"], dtype=np.float32).copy()
-            if head_raw.get("depth") is not None
-            else None
-        )
-        self.frame_origin = np.array([mid_base_w[0], mid_base_w[1], self.support_plane_z_world], dtype=np.float64)
-
-        # Compute each arm's calibrated shoulder position in `robot_base` frame + symmetric workspace bounds
-        sh_list: List[np.ndarray] = []
-        for k in self._arm_order:
-            bpos_w = self._arms[k]["base_pos_w"]
-            sh_w = bpos_w + np.array([0.0, 0.0, ALOHA_SHOULDER_HEIGHT_ABOVE_BASE_M], dtype=np.float64)
-            sh_f = self.world_to_frame(sh_w)
-            self._arms[k]["shoulder_pos_frame"] = sh_f.copy()
-            sh_list.append(sh_f)
-
-        sh_arr = np.stack(sh_list, axis=0)
-        self.shoulder_pos_frame = np.mean(sh_arr, axis=0)
-        half_span_x = float(np.max(np.abs(sh_arr[:, 0] - self.shoulder_pos_frame[0])))
-        half_span_y = float(np.max(np.abs(sh_arr[:, 1] - self.shoulder_pos_frame[1])))
-        self.max_arm_reach_m = float(
-            math.hypot(half_span_x, half_span_y) + ALOHA_SINGLE_ARM_MAX_REACH_M
-        )
-        default_x = (
-            float(self.shoulder_pos_frame[0] - half_span_x - ALOHA_SINGLE_ARM_MAX_REACH_M),
-            float(self.shoulder_pos_frame[0] + half_span_x + ALOHA_SINGLE_ARM_MAX_REACH_M),
-        )
-        default_y = (
-            float(self.shoulder_pos_frame[1] - half_span_y - ALOHA_SINGLE_ARM_MAX_REACH_M),
-            float(self.shoulder_pos_frame[1] + half_span_y + ALOHA_SINGLE_ARM_MAX_REACH_M),
-        )
-        self.workspace_x_bounds = self._user_workspace_bounds.get("x", default_x)
-        self.workspace_y_bounds = self._user_workspace_bounds.get("y", default_y)
-        self.workspace_z_max = (
-            self._user_workspace_z_max
-            if self._user_workspace_z_max is not None
-            else float(np.max(sh_arr[:, 2]) + ALOHA_SINGLE_ARM_MAX_REACH_M)
-        )
-
-        # Cache static head-camera calibration & live pointcloud
-        self.agentview_w = int(head_raw["width"])
-        self.agentview_h = int(head_raw["height"])
-        self._K_av = K_av.copy()
-        self._T_w_c_av = T_w_c_av.copy()
-        self._T_f_c_av = self._world_cam_to_frame_cam(T_w_c_av)
-        self._T_c_f_av = np.linalg.inv(self._T_f_c_av)
+            self._calibration_initialized = False
+            self._support_plane_valid = False
 
     # ------------------------------------------------------------------
     # Reset / Close
@@ -1619,28 +1852,50 @@ class RoboTwinHarnessEnv:
         init_state_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Reset RoboTwin episode and recalibrate pure-RGB-D support plane & URDF frame."""
+        # Atomically revoke prior calibration FIRST (BEFORE calling backend.reset()!) so any
+        # reset/capture/instruction exception leaves calibration strictly fail-closed.
+        self._step_faulted = True
+        self._support_plane_valid = False
+        self._calibration_initialized = False
+        self._primary_patch_normal = None
+        self._last_head_depth_m = None
+        self._pinned_phase_queue = []
+        self._plan_id_counter += 1
+        self._active_plan_id = self._plan_id_counter
+        self._last_step_cmd_pos = None
+        self._last_gripper_delta_m = {}
+        self._previewed_phases = []
+        self._last_resolved_loaded_pose = None
+        self._pending_closed_chain_arm = None
+        self._pending_closed_chain_off = None
+        self._pre_resolve_arm_snapshot = None
+
         if seed is not None:
             self.seed = int(seed)
         elif init_state_id is not None:
             self.seed = int(init_state_id)
 
         meta = self._backend.reset(seed=self.seed)
-        instr = self._instruction_override or str(meta.get("instruction") or "").strip()
+        if self._instruction_override:
+            instr = self._instruction_override
+            self.instruction_source = "override"
+        else:
+            instr = str(meta.get("instruction") or "").strip()
+            self.instruction_source = str(meta.get("instruction_source") or "official_task_full_description")
         if not instr:
             raise ValueError(
                 f"Official instruction missing for RoboTwin task {self.task_name!r}; "
                 "refusing to synthesize policy language from task_name."
             )
         self.language_instruction = instr
-        self.step_lim = int(meta.get("step_lim", 400) or 400)
+        self.step_lim = _require_positive_step_lim(meta.get("step_lim"), "reset meta step_lim")
         self._sim_steps_total = 0
-        # Atomically revoke support calibration & reset active arm deterministically BEFORE capture
-        self._support_plane_valid = False
-        self._calibration_initialized = False
+        # Deterministic reset active arm BEFORE initial camera capture
         self._active_arm = "left"
 
         cams = self._backend.capture_cameras(render_depth=True, active_wrist=self._active_arm)
         self._calibrate_frame_and_kinematics(cams=cams)
+        self._step_faulted = False
         return self.get_observation(render_depth=True, render_wrist=True)
 
     def close(self) -> None:
@@ -1652,7 +1907,10 @@ class RoboTwinHarnessEnv:
     def _get_arm_tcp_pos_and_mat(self, arm_key: Optional[str] = None) -> Tuple[np.ndarray, np.ndarray]:
         key = self._active_arm if arm_key is None else str(arm_key)
         info = self._arms[key]
-        q = self._backend.get_arm_state(key)["qpos"]
+        q = np.asarray(self._backend.get_arm_state(key)["qpos"], dtype=np.float64)
+        if q.size < 6 or not np.all(np.isfinite(q[:6])):
+            self._step_faulted = True
+            raise RuntimeError(f"non_finite_joint_encoder_state: {key}_arm qpos={q!r}.")
         p_tcp_b, R_tcp_b = self._kinematics[key].fk_tcp_base(q)
         p_tcp_w = info["base_rot_w"] @ p_tcp_b + info["base_pos_w"]
         R_tcp_w = info["base_rot_w"] @ R_tcp_b
@@ -1689,9 +1947,41 @@ class RoboTwinHarnessEnv:
         lo, hi = self._arms[arm_key]["gripper_scale"]
         return max(0.04, float(2.0 * max(0.0, hi)))
 
+    def _expected_unloaded_gripper_width(
+        self,
+        arm_or_g: Union[str, float],
+        g_cmd: Optional[float] = None,
+    ) -> float:
+        """Calibrated unloaded parallel-jaw width in meters from exact affine `(lo, hi)` scale (Audit R30 #943 B4).
+
+        Accepts either `(arm_key, g_cmd)` or single-argument `(g_cmd,)` (using `self._active_arm`).
+        """
+        if g_cmd is None:
+            arm_key = self._active_arm
+            g_val = float(arm_or_g)
+        else:
+            arm_key = str(arm_or_g)
+            g_val = float(g_cmd)
+        scale = (
+            self._arms[arm_key]["gripper_scale"]
+            if arm_key in self._arms
+            else DEFAULT_ALOHA_GRIPPER_SCALE
+        )
+        max_w = (
+            self._max_gripper_width_for_arm(arm_key)
+            if arm_key in self._arms
+            else float(self.max_gripper_width)
+        )
+        return expected_unloaded_gripper_width_m(g_val, gripper_scale=scale, max_width_m=max_w)
+
     def _is_arm_holding(self, arm_key: str) -> bool:
+        """Pure encoder-based holding detection using exact affine `(lo, hi)` jaw calibration,
+        requiring close command (`<= 0.15`), measured jaw width strictly above calibrated unloaded
+        aperture (`empty_grasp_width` when `exp_w <= 1e-6`, else `max(empty_grasp_width, exp_w + 4mm)`),
+        and settled jaw velocity (`|dw| < 1.5mm`) (Audit R29 #924 B1 / R30 #943 B4).
+        """
         g_cmd = float(self._last_gripper_cmd.get(arm_key, 1.0))
-        if g_cmd >= 0.5:
+        if g_cmd > 0.15:
             return False
         st = self._backend.get_arm_state(arm_key)
         # If physical finger-encoder feedback is unavailable, treat grasp ownership conservatively
@@ -1700,7 +1990,63 @@ class RoboTwinHarnessEnv:
             return True
         gw = float(st["gripper_width_m"])
         max_w = self._max_gripper_width_for_arm(arm_key)
-        return bool(self.empty_grasp_width <= gw < (max_w - 0.004))
+        exp_w = self._expected_unloaded_gripper_width(arm_key, g_cmd)
+        min_hold_w = (
+            float(self.empty_grasp_width)
+            if exp_w <= 1e-6
+            else max(float(self.empty_grasp_width), exp_w + 0.004)
+        )
+        settled = float(self._last_gripper_delta_m.get(arm_key, float("inf"))) < 0.0015
+        return bool(settled and (min_hold_w <= gw < (max_w - 0.004)))
+
+    def _is_arm_holding_strict(self, arm_key: str) -> bool:
+        """Fail-closed live holding verification strictly requiring `gripper_width_valid == True` (Audit R31 B4).
+
+        Used to gate `loaded_carry` (`requires_holding=True`) preconditions and completion: unlike
+        conservative anti-drop `_is_arm_holding()`, invalid finger-encoder feedback NEVER satisfies
+        a carry precondition or jaw settlement.
+        """
+        g_cmd = float(self._last_gripper_cmd.get(arm_key, 1.0))
+        if g_cmd > 0.15:
+            return False
+        st = self._backend.get_arm_state(arm_key)
+        if not bool(st.get("gripper_width_valid", True)):
+            return False
+        gw = float(st["gripper_width_m"])
+        if not math.isfinite(gw):
+            return False
+        max_w = self._max_gripper_width_for_arm(arm_key)
+        exp_w = self._expected_unloaded_gripper_width(arm_key, g_cmd)
+        min_hold_w = (
+            float(self.empty_grasp_width)
+            if exp_w <= 1e-6
+            else max(float(self.empty_grasp_width), exp_w + 0.004)
+        )
+        settled = float(self._last_gripper_delta_m.get(arm_key, float("inf"))) < 0.0015
+        return bool(settled and (min_hold_w <= gw < (max_w - 0.004)))
+
+    def _is_arm_carrying_payload(self, arm_key: str) -> bool:
+        """Conservative payload-lock predicate forbidding open-gripper parking until measured release."""
+        if self._is_arm_holding(arm_key) or bool(self._holding_or_releasing.get(arm_key, False)):
+            return True
+        if arm_key == self._pending_closed_chain_arm:
+            return True
+        g_cmd = float(self._last_gripper_cmd.get(arm_key, 1.0))
+        if g_cmd <= 0.15:
+            st = self._backend.get_arm_state(arm_key)
+            if not bool(st.get("gripper_width_valid", True)):
+                return True
+            gw = float(st["gripper_width_m"])
+            max_w = self._max_gripper_width_for_arm(arm_key)
+            exp_w = self._expected_unloaded_gripper_width(arm_key, g_cmd)
+            min_hold_w = (
+                float(self.empty_grasp_width)
+                if exp_w <= 1e-6
+                else max(float(self.empty_grasp_width), exp_w + 0.004)
+            )
+            if min_hold_w <= gw < (max_w - 0.004):
+                return True
+        return False
 
     def get_robot_link_positions(self) -> List[List[float]]:
         """Return 3D link positions of all arms strictly via URDF encoder FK (for robot-mask exclusion)."""
@@ -1766,22 +2112,6 @@ class RoboTwinHarnessEnv:
             "T_cam_frame": np.linalg.inv(T_f_c),
         }
 
-    @staticmethod
-    def _xy_bounds_iou(
-        b1: Tuple[Tuple[float, float], Tuple[float, float]],
-        b2: Tuple[Tuple[float, float], Tuple[float, float]],
-    ) -> float:
-        """Bidirectional 2D bounding-box IoU (`intersection / union`) for live surface correspondence."""
-        (ax0, ax1), (ay0, ay1) = b1
-        (bx0, bx1), (by0, by1) = b2
-        ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
-        iy = max(0.0, min(ay1, by1) - max(ay0, by0))
-        inter = ix * iy
-        area1 = max(0.0, ax1 - ax0) * max(0.0, ay1 - ay0)
-        area2 = max(0.0, bx1 - bx0) * max(0.0, by1 - by0)
-        union = area1 + area2 - inter
-        return float(inter / union) if union > 1e-6 else 0.0
-
     def _revalidate_live_depth_support(
         self,
         K_av: np.ndarray,
@@ -1789,40 +2119,38 @@ class RoboTwinHarnessEnv:
         depth_m: Optional[np.ndarray],
         head_raw: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Revalidate calibrated support plane & refresh local obstacle patches on live depth.
+        """Revalidate the calibrated planar tabletop support surface on live RGB-D depth.
 
-        - If initial calibration failed at reset (`not _calibration_initialized`), atomically
-          installs frame origin, primary reference bounds & normal on the first valid recovery fit.
-        - Once initialized, matches the live primary support surface strictly via bidirectional XY
-          IoU (`>= 0.45`), normal-angle consistency (`dot >= 0.98`), and bounded height-change
-          (`<= 5cm`), updating BOTH action-step and monotonic wall-clock freshness timestamps.
+        Atomically revokes `_support_plane_valid = False` FIRST before fitting. If initial
+        calibration failed at reset, installs frame/camera/plane geometry atomically on first
+        valid recovery fit. Once calibrated, validates live horizontal normal alignment
+        (`dot >= 0.98`) and bounded plane-height drift (`<= 0.05m`) and publishes validity LAST.
         """
-        # Atomically revoke validity FIRST so any capture/fit exception never leaves stale validity
         self._support_plane_valid = False
         if depth_m is None:
             self._last_head_depth_m = None
             return
-        self._last_head_depth_m = np.asarray(depth_m, dtype=np.float32).copy()
+        depth_copy = np.asarray(depth_m, dtype=np.float32).copy()
         mid_base_w = np.mean([self._arms[k]["base_pos_w"] for k in self._arm_order], axis=0)
-        z_table_w, conf, r_std, h_unc, xy_ext, valid_live, patches = (
+        z_table_w, conf, r_std, h_unc, xy_ext, normal, valid_live = (
             self._estimate_support_plane_z_from_rgbd(
                 mid_base_w,
                 self.frame_rot,
                 K_av,
                 T_w_c_av,
-                depth_m,
+                depth_copy,
                 arm_mounts_w=[self._arms[k]["base_pos_w"] for k in self._arm_order],
             )
         )
-        if not valid_live or not patches:
-            self._support_plane_valid = False
+        if not valid_live or normal is None:
+            self._last_head_depth_m = depth_copy
             return
 
         if not self._calibration_initialized:
             raw_dict = head_raw if head_raw is not None else {
-                "width": int(self._last_head_depth_m.shape[1]),
-                "height": int(self._last_head_depth_m.shape[0]),
-                "depth": self._last_head_depth_m,
+                "width": int(depth_copy.shape[1]),
+                "height": int(depth_copy.shape[0]),
+                "depth": depth_copy,
             }
             self._install_frame_and_camera_geometry(
                 mid_base_w=mid_base_w,
@@ -1831,43 +2159,31 @@ class RoboTwinHarnessEnv:
                 r_std=float(r_std),
                 h_unc=float(h_unc),
                 xy_ext=xy_ext,
+                normal=normal,
                 plane_valid=True,
-                patches=patches,
                 head_raw=raw_dict,
                 K_av=K_av,
                 T_w_c_av=T_w_c_av,
             )
             return
 
-        if self._primary_patch_xy_bounds is None or self._primary_patch_normal is None:
-            self._support_plane_valid = False
+        if self._primary_patch_normal is None:
+            return
+        n_dot = float(np.dot(np.asarray(normal, dtype=np.float64), self._primary_patch_normal))
+        dz = abs(float(z_table_w) - self.support_plane_z_world)
+        if n_dot < 0.98 or dz > 0.05:
             return
 
-        matched_prim = None
-        best_iou = 0.0
-        for p in patches:
-            iou = self._xy_bounds_iou(self._primary_patch_xy_bounds, p["xy_bounds"])
-            n_dot = float(np.dot(np.asarray(p["normal"], dtype=np.float64), self._primary_patch_normal))
-            dz = abs(float(p["z_world"]) - self.support_plane_z_world)
-            if iou >= 0.45 and n_dot >= 0.98 and dz <= 0.05 and iou > best_iou:
-                best_iou = iou
-                matched_prim = p
-        if matched_prim is None:
-            self._support_plane_valid = False
-            return
-
-        self._live_primary_z_frame = float(matched_prim["z_world"] - self.support_plane_z_world)
-        self.support_plane_confidence = float(matched_prim["inlier_ratio"])
-        self.support_plane_residual_std = float(matched_prim["resid_std"])
-        self.support_plane_uncertainty_m = float(matched_prim["height_unc"])
-        self.support_plane_xy_extent_m = tuple(matched_prim["xy_extent"])
-        self._support_plane_valid = True
+        self._last_head_depth_m = depth_copy
+        self._live_primary_z_frame = float(z_table_w - self.support_plane_z_world)
+        self.support_plane_confidence = float(conf)
+        self.support_plane_residual_std = float(r_std)
+        self.support_plane_uncertainty_m = float(h_unc)
+        self.support_plane_xy_extent_m = tuple(xy_ext)
         self._support_plane_last_validated_step = int(self._sim_steps_total)
         self._support_plane_last_validated_mono = float(time.monotonic())
-        self._support_patches = [
-            {**p, "z_frame": float(p["z_world"] - self.support_plane_z_world)}
-            for p in patches
-        ]
+        # Publish validity strictly LAST
+        self._support_plane_valid = True
 
     def _ensure_fresh_depth_validation(self) -> Optional[str]:
         """Enforce bounded action-tick AND monotonic wall-clock depth freshness (auto-refresh or fail closed)."""
@@ -1984,14 +2300,18 @@ class RoboTwinHarnessEnv:
             "dual_arm_qpos": dual_qpos,
             "robot_link_positions": self.get_robot_link_positions(),
             "gripper_width_m": gw,
+            "max_gripper_width": float(self.max_gripper_width),
+            "max_gripper_width_m": float(self.max_gripper_width_m),
+            "max_reach_m": float(self.max_arm_reach_m),
+            "min_base_radius_m": float(self.min_base_radius_m),
             "active_arm": self._active_arm,
             "coordinate_frame": self.coordinate_frame,
             "frame_id": self.coordinate_frame,
             "frame_origin": [0.0, 0.0, 0.0],
             "shoulder_pos_frame": self.shoulder_pos_frame.tolist(),
-            "z_table_safe": float(self.z_table_safe),
+            "z_table_safe": float(self.z_table_safe) if self._support_plane_valid else None,
             "table_clearance_margin_m": float(self._base_z_table_safe),
-            "support_plane_z": float(self._live_primary_z_frame),
+            "support_plane_z": float(self._live_primary_z_frame) if self._support_plane_valid else None,
             "support_plane_confidence": self.support_plane_confidence,
             "support_plane_residual_std": self.support_plane_residual_std,
             "support_plane_uncertainty_m": self.support_plane_uncertainty_m,
@@ -2000,7 +2320,7 @@ class RoboTwinHarnessEnv:
             "workspace_bounds": {
                 "x": list(self.workspace_x_bounds),
                 "y": list(self.workspace_y_bounds),
-                "z_min": float(self.z_table_safe),
+                "z_min": float(self.z_table_safe) if self._support_plane_valid else None,
                 "table_clearance_margin_m": float(self._base_z_table_safe),
                 "z_max": self.workspace_z_max,
                 "max_arm_reach_m": self.max_arm_reach_m,
@@ -2059,25 +2379,101 @@ class RoboTwinHarnessEnv:
         R_l6_b = brot.T @ R_l6_w
         return p_l6_b, R_l6_b
 
+    def _radial_wrist_tilt_candidates_rpy(
+        self,
+        arm_key: str,
+        target_pos_f: np.ndarray,
+        target_rpy: np.ndarray,
+        tilt_degs: Tuple[float, ...] = (5.0, 10.0, 18.0, 28.0),
+    ) -> List[np.ndarray]:
+        """Generate minimal radial wrist-pitch tilt orientations relieving 6-DoF ARX-5 joint4 saturation.
+
+        Pure robot kinematics (zero scene oracle): rotates the TCP approach vector gently in the
+        vertical plane containing the arm's own calibrated shoulder and the target, preserving jaw
+        alignment while staying strictly within joint limits.
+        """
+        sh_f = self._arms[arm_key]["shoulder_pos_frame"]
+        rad_xy = np.array([float(target_pos_f[0] - sh_f[0]), float(target_pos_f[1] - sh_f[1]), 0.0], dtype=np.float64)
+        rn = float(np.linalg.norm(rad_xy))
+        if rn < 1e-4:
+            return []
+        u_rad = rad_xy / rn
+        # Horizontal axis perpendicular to shoulder->target radial plane (tilts +Z_tcp outward away from shoulder)
+        tilt_axis = np.cross(np.array([0.0, 0.0, 1.0], dtype=np.float64), u_rad)
+        tn = float(np.linalg.norm(tilt_axis))
+        if tn < 1e-6:
+            return []
+        tilt_axis = tilt_axis / tn
+        R_orig = R.from_euler("xyz", np.asarray(target_rpy, dtype=np.float64).reshape(3)).as_matrix()
+        out: List[np.ndarray] = []
+        for deg in tilt_degs:
+            R_t = R.from_rotvec(-math.radians(float(deg)) * tilt_axis).as_matrix() @ R_orig
+            out.append(rot_to_euler_xyz_canonical(R_t))
+        return out
+
+    def _check_arm_ik_reachable_with_rpy(
+        self,
+        arm_key: str,
+        target_pos_f: np.ndarray,
+        target_rpy: np.ndarray,
+        seed_qpos: Optional[np.ndarray] = None,
+        allow_radial_tilt: bool = True,
+        radial_tilt_degs: Tuple[float, ...] = UNLOADED_RADIAL_TILT_DEGS,
+    ) -> Tuple[bool, float, Optional[np.ndarray], np.ndarray]:
+        info = self._arms[arm_key]
+        sh_f = info["shoulder_pos_frame"]
+        rpy_arr = np.asarray(target_rpy, dtype=np.float64).reshape(3)
+        dist = float(np.linalg.norm(target_pos_f - sh_f))
+        if dist > ALOHA_SINGLE_ARM_MAX_REACH_M:
+            return False, dist - ALOHA_SINGLE_ARM_MAX_REACH_M, None, rpy_arr
+
+        p_l6_b, R_l6_b = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, rpy_arr)
+        seed = seed_qpos if seed_qpos is not None else self._last_target_qpos.get(arm_key)
+        with self._ik_lock:
+            ok, err, q_out = self._kinematics[arm_key].solve_ik_link6_base(
+                p_l6_b, R_l6_b, seed_qpos=seed, max_iters=28, rot_weight=0.40
+            )
+        if ok and err <= 0.008:
+            return True, err, q_out, rpy_arr
+
+        best_ok = bool(ok)
+        best_err = err
+        best_q = q_out
+        best_rpy = rpy_arr
+        if allow_radial_tilt and radial_tilt_degs:
+            for tilt_rpy in self._radial_wrist_tilt_candidates_rpy(
+                arm_key, target_pos_f, rpy_arr, tilt_degs=radial_tilt_degs
+            ):
+                p_t, R_t = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, tilt_rpy)
+                with self._ik_lock:
+                    ok_t, err_t, q_t = self._kinematics[arm_key].solve_ik_link6_base(
+                        p_t, R_t, seed_qpos=seed, max_iters=28, rot_weight=0.40
+                    )
+                if ok_t and err_t <= 0.008:
+                    return True, err_t, q_t, tilt_rpy
+                if ok_t and err_t < 0.012 and (not best_ok or err_t < best_err):
+                    best_ok, best_err, best_q, best_rpy = True, err_t, q_t, tilt_rpy
+                elif not best_ok and err_t < best_err:
+                    best_err, best_q, best_rpy = err_t, q_t, tilt_rpy
+        return best_ok, best_err, best_q, best_rpy
+
     def _check_arm_ik_reachable(
         self,
         arm_key: str,
         target_pos_f: np.ndarray,
         target_rpy: np.ndarray,
         seed_qpos: Optional[np.ndarray] = None,
+        allow_radial_tilt: bool = True,
+        radial_tilt_degs: Tuple[float, ...] = UNLOADED_RADIAL_TILT_DEGS,
     ) -> Tuple[bool, float, Optional[np.ndarray]]:
-        info = self._arms[arm_key]
-        sh_f = info["shoulder_pos_frame"]
-        dist = float(np.linalg.norm(target_pos_f - sh_f))
-        if dist > ALOHA_SINGLE_ARM_MAX_REACH_M:
-            return False, dist - ALOHA_SINGLE_ARM_MAX_REACH_M, None
-
-        p_l6_b, R_l6_b = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, target_rpy)
-        seed = seed_qpos if seed_qpos is not None else self._last_target_qpos.get(arm_key)
-        with self._ik_lock:
-            ok, err, q_out = self._kinematics[arm_key].solve_ik_link6_base(
-                p_l6_b, R_l6_b, seed_qpos=seed, max_iters=22, rot_weight=0.40
-            )
+        ok, err, q_out, _ = self._check_arm_ik_reachable_with_rpy(
+            arm_key,
+            target_pos_f,
+            target_rpy,
+            seed_qpos=seed_qpos,
+            allow_radial_tilt=allow_radial_tilt,
+            radial_tilt_degs=radial_tilt_degs,
+        )
         return ok, err, q_out
 
     def select_arm_for_target(
@@ -2086,101 +2482,530 @@ class RoboTwinHarnessEnv:
         target_rpy: Sequence[float] = DEFAULT_TOP_DOWN_RPY,
         *,
         gripper: Optional[float] = None,
+        cur_arm: Optional[str] = None,
+        holding_arms: Optional[Sequence[str]] = None,
+        grasp_rot_offsets: Optional[Mapping[str, Optional[np.ndarray]]] = None,
+        tcp_pos_override: Optional[Mapping[str, np.ndarray]] = None,
+        ik_seeds: Optional[Mapping[str, Optional[np.ndarray]]] = None,
+        allow_jaw_symmetry: Optional[bool] = None,
+        allow_radial_tilt: Optional[bool] = None,
+        is_release: Optional[bool] = None,
     ) -> str:
-        """Select left vs right arm purely by URDF reachability + grasp-ownership continuity."""
+        """Select left vs right arm purely by URDF reachability + typed/structural grasp-ownership continuity."""
         if len(self._arm_order) <= 1:
             return self._arm_order[0]
 
-        cur = self._active_arm
+        cur = self._active_arm if cur_arm is None else str(cur_arm)
         p = np.asarray(target_pos_f, dtype=np.float64)[:3]
         rpy = np.asarray(target_rpy, dtype=np.float64)[:3]
+        unloaded_allow_sym = True if allow_jaw_symmetry is None else bool(allow_jaw_symmetry)
+        unloaded_allow_tilt = unloaded_allow_sym if allow_radial_tilt is None else bool(allow_radial_tilt)
+        loaded_allow_tilt = True if allow_radial_tilt is None else bool(allow_radial_tilt)
+        # Unloaded motion (including closing jaws onto a resting tabletop object before lifting)
+        # uses `UNLOADED_RADIAL_TILT_DEGS` identically across select/preview/resolve (0 deg first,
+        # latching realized grasp offset for post-closure loaded carries <= 14 deg; #928 §1).
+        unloaded_tilt_degs = UNLOADED_RADIAL_TILT_DEGS if unloaded_allow_tilt else ()
+        cand_rpys_unloaded = [rpy] + ([flip_parallel_jaw_180_rpy(rpy)] if unloaded_allow_sym else [])
+        hold_set = (
+            set(holding_arms)
+            if holding_arms is not None
+            else {
+                k
+                for k in self._arm_order
+                if self._is_arm_holding(k) or self._holding_or_releasing.get(k, False)
+            }
+        )
+        rot_offsets = self._grasp_rot_offset if grasp_rot_offsets is None else grasp_rot_offsets
 
-        # Strict grasp-ownership lock: never switch away while physically holding an object
-        # (do NOT lock merely on gripper<0.5 when empty, so closed-gripper pushes route to the nearest arm!)
-        if self._is_arm_holding(cur):
+        # Typed/structural release ownership + HARD payload-preservation routing constraint (Audit R31 B1):
+        # 1. When `is_release` is omitted while an arm is holding (`hold_set` non-empty) and `gripper >= 0.5`,
+        #    fail-closed to `eff_is_release=True` (bound strictly to the holding arm).
+        # 2. Whenever `(not eff_is_release)` and `gripper >= 0.5`, ANY currently holding arm is STRICTLY
+        #    FORBIDDEN from being assigned an open-gripper command regardless of proximity or reachability —
+        #    route strictly to a feasible idle arm (or fail closed if none exists / reaches)!
+        eff_is_release = (
+            bool(hold_set and gripper is not None and float(gripper) >= 0.5)
+            if is_release is None
+            else bool(is_release)
+        )
+        forbid_holding_arms = bool((not eff_is_release) and gripper is not None and float(gripper) >= 0.5)
+
+        if cur in hold_set:
+            if eff_is_release:
+                return cur
+            if forbid_holding_arms:
+                # Hard payload-preservation constraint: NEVER assign a non-release open command to `cur`
+                # while `cur` holds a payload! Route strictly to a feasible idle arm (if any).
+                idle_arms = [k for k in self._arm_order if k not in hold_set]
+                if not idle_arms:
+                    return cur
+                best_idle_arm = idle_arms[0]
+                best_idle_cost = float("inf")
+                for key in idle_arms:
+                    dist_k = float(np.linalg.norm(p - self._arms[key]["shoulder_pos_frame"]))
+                    k_seed = ik_seeds.get(key) if ik_seeds is not None else None
+                    arm_ok = False
+                    arm_err = 999.0
+                    for c_rpy in cand_rpys_unloaded:
+                        ok_k, err_k, _ = self._check_arm_ik_reachable(
+                            key,
+                            p,
+                            c_rpy,
+                            seed_qpos=k_seed,
+                            allow_radial_tilt=unloaded_allow_tilt,
+                            radial_tilt_degs=unloaded_tilt_degs,
+                        )
+                        if err_k < arm_err:
+                            arm_err = err_k
+                        if ok_k:
+                            arm_ok = True
+                            break
+                    cost_k = dist_k if arm_ok else (dist_k + 1.5 + arm_err)
+                    if cost_k < best_idle_cost:
+                        best_idle_cost = cost_k
+                        best_idle_arm = key
+                return best_idle_arm
             return cur
 
-        best_arm = cur
-        best_cost = float("inf")
-        for key in self._arm_order:
+        # When `eff_is_release` is active while another arm holds a payload, bind strictly to the holding
+        # arm so an unreachable release can never silently open an empty hand (Audit R27 #908 B1 / R30 #943 B1).
+        if eff_is_release and hold_set:
+            best_h = None
+            best_hd = float("inf")
+            for h_arm in self._arm_order:
+                if h_arm not in hold_set:
+                    continue
+                if tcp_pos_override is not None and h_arm in tcp_pos_override:
+                    h_tcp = np.asarray(tcp_pos_override[h_arm], dtype=np.float64)[:3]
+                else:
+                    h_tcp, _ = self._get_arm_tcp_pos_and_mat(h_arm)
+                hd = float(np.linalg.norm(p - h_tcp))
+                if hd < best_hd:
+                    best_hd = hd
+                    best_h = h_arm
+            if best_h is not None:
+                return best_h
+
+        # When cur is unloaded while another arm `h` is holding a payload, allow cleanly returning
+        # control to `h` near `h`'s TCP ONLY when NOT a non-release open command (hard payload preservation!).
+        if not forbid_holding_arms:
+            for h_arm in self._arm_order:
+                if h_arm == cur or h_arm not in hold_set:
+                    continue
+                if tcp_pos_override is not None and h_arm in tcp_pos_override:
+                    h_tcp = np.asarray(tcp_pos_override[h_arm], dtype=np.float64)[:3]
+                else:
+                    h_tcp, _ = self._get_arm_tcp_pos_and_mat(h_arm)
+                if float(np.linalg.norm(p - h_tcp)) <= 0.15:
+                    return h_arm
+
+        # Order available non-holding arms by calibrated shoulder distance + active-arm hysteresis
+        # (never steal another arm that is currently holding a payload for unrelated unloaded motion).
+        avail_arms = [k for k in self._arm_order if k not in hold_set] or list(self._arm_order)
+        ranked: List[Tuple[float, str]] = []
+        for key in avail_arms:
             sh_f = self._arms[key]["shoulder_pos_frame"]
             dist = float(np.linalg.norm(p - sh_f))
-            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy)
             hysteresis = -0.02 if key == cur else 0.0
-            penalty = 0.0 if ok else (1.5 + err)
-            cost = dist + penalty + hysteresis
+            ranked.append((dist + hysteresis, key))
+        ranked.sort(key=lambda x: x[0])
+
+        best_arm = ranked[0][1]
+        best_cost = float("inf")
+        for base_cost, key in ranked:
+            arm_ok = False
+            arm_err = 999.0
+            k_seed = ik_seeds.get(key) if ik_seeds is not None else None
+            for c_rpy in cand_rpys_unloaded:
+                ok_c, err_c, _ = self._check_arm_ik_reachable(
+                    key,
+                    p,
+                    c_rpy,
+                    seed_qpos=k_seed,
+                    allow_radial_tilt=unloaded_allow_tilt,
+                    radial_tilt_degs=unloaded_tilt_degs,
+                )
+                if err_c < arm_err:
+                    arm_err = err_c
+                if ok_c:
+                    arm_ok = True
+                    break
+            if arm_ok:
+                return key
+            cost = base_cost + 1.5 + arm_err
             if cost < best_cost:
                 best_cost = cost
                 best_arm = key
+        # Fallback if no unloaded arm can reach: allow a holding arm ONLY when NOT a non-release open command!
+        if not forbid_holding_arms:
+            for h_arm in self._arm_order:
+                if h_arm not in hold_set:
+                    continue
+                h_seed = ik_seeds.get(h_arm) if ik_seeds is not None else None
+                h_rpy = apply_local_rot_offset_rpy(rpy, rot_offsets.get(h_arm))
+                ok_h, _, _ = self._check_arm_ik_reachable(
+                    h_arm,
+                    p,
+                    h_rpy,
+                    seed_qpos=h_seed,
+                    allow_radial_tilt=loaded_allow_tilt,
+                    radial_tilt_degs=LOADED_RADIAL_TILT_DEGS,
+                )
+                if ok_h:
+                    return h_arm
         return best_arm
+
+    @property
+    def _pinned_phase_arm(self) -> Optional[Tuple[str, np.ndarray, np.ndarray]]:
+        if not self._pinned_phase_queue:
+            return None
+        head = self._pinned_phase_queue[0]
+        return (str(head["arm"]), head["p0"], head["p1"])
+
+    @_pinned_phase_arm.setter
+    def _pinned_phase_arm(self, value: Optional[Tuple[str, np.ndarray, np.ndarray]]) -> None:
+        if value is None:
+            self._pinned_phase_queue = []
+        else:
+            arm_key, p0, p1 = value
+            self._pinned_phase_queue = [
+                {
+                    "arm": str(arm_key),
+                    "p0": np.asarray(p0, dtype=np.float64)[:3].copy(),
+                    "p1": np.asarray(p1, dtype=np.float64)[:3].copy(),
+                    "start_rpy": None,
+                    "rpy": None,
+                    "gripper": None,
+                    "rot_offset": None,
+                    "active": False,
+                    "reached": False,
+                }
+            ]
+
+    @staticmethod
+    def _is_contact_barrier_phase(pname: str, p0: np.ndarray, p1: np.ndarray) -> bool:
+        """Default contact, descent, press, grasp, release, alignment, and dwell waypoints to exact-stop barriers."""
+        nl = str(pname or "").strip().lower()
+        if nl in (
+            "descend",
+            "push",
+            "press",
+            "touch",
+            "click",
+            "grasp",
+            "close",
+            "release",
+            "open",
+            "drop",
+            "place",
+            "insert",
+            "align",
+            "verify",
+            "dwell",
+            "stop",
+        ):
+            return True
+        if float(p1[2] - p0[2]) < -0.005:
+            return True
+        return False
+
+    @staticmethod
+    def _compute_pair_allow_blend(cur_e: Mapping[str, Any], nxt_e: Mapping[str, Any]) -> bool:
+        """Compute explicit blend permission for `cur_e -> nxt_e` (Audit R31 B2 / #976).
+
+        `allow_blend` is True ONLY on free-space non-contact same-arm same-aperture non-reversal
+        transits (`op_type in ("free_move", "loaded_carry")`); NEVER on jaw-change, contact/descend/
+        push/press/grasp/release, reversal, cross-arm, or mismatched holding preconditions!
+        """
+        explicit = cur_e.get("explicit_allow_blend")
+        if explicit is False:
+            return False
+        cur_op = str(cur_e.get("op_type", "free_move"))
+        if cur_op not in ("free_move", "loaded_carry"):
+            return False
+        cur_arm = str(cur_e.get("arm", cur_e.get("chosen_arm", "")))
+        nxt_arm = str(nxt_e.get("arm", nxt_e.get("chosen_arm", "")))
+        if not cur_arm or cur_arm != nxt_arm:
+            return False
+        sg = cur_e.get("start_gripper")
+        cg = cur_e.get("gripper")
+        ng = nxt_e.get("gripper")
+        if sg is None or cg is None or ng is None:
+            return False
+        if abs(float(sg) - float(cg)) > 1e-3 or abs(float(cg) - float(ng)) > 1e-3:
+            return False
+        if bool(cur_e.get("requires_holding", False)) != bool(nxt_e.get("requires_holding", False)):
+            return False
+        if explicit is True:
+            return True
+        if bool(cur_e.get("is_contact_barrier", True)):
+            return False
+        p0 = np.asarray(cur_e.get("p0", cur_e.get("start_pos")), dtype=np.float64)[:3]
+        p1 = np.asarray(cur_e.get("p1", cur_e.get("pos")), dtype=np.float64)[:3]
+        p2 = np.asarray(nxt_e.get("p1", nxt_e.get("pos")), dtype=np.float64)[:3]
+        seg_cur = p1 - p0
+        seg_nxt = p2 - p1
+        if float(np.linalg.norm(seg_cur)) > 1e-4 and float(np.linalg.norm(seg_nxt)) > 1e-4:
+            if float(np.dot(seg_cur, seg_nxt)) < -1e-6:
+                return False
+        return True
+
+    def _pin_phase_arm(
+        self,
+        arm_key: str,
+        start_pos_f: np.ndarray,
+        goal_pos_f: np.ndarray,
+        *,
+        start_rpy: Optional[Sequence[float]] = None,
+        resolved_rpy: Optional[Sequence[float]] = None,
+        start_gripper: Optional[float] = None,
+        gripper: Optional[float] = None,
+        rot_offset: Optional[np.ndarray] = None,
+        was_holding: bool = False,
+        planned_loaded: bool = False,
+        plan_id: Optional[int] = None,
+        phase_id: Optional[int] = None,
+        op_type: str = "free_move",
+        requires_holding: bool = False,
+        allow_blend: bool = False,
+        is_release: bool = False,
+        is_contact_barrier: bool = True,
+        explicit_allow_blend: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Append explicit `(plan_id, phase_id)`-stamped phase entry onto FIFO `_pinned_phase_queue` (Audit R31 B2/B3/B4)."""
+        if plan_id is None:
+            if self._pinned_phase_queue and self._pinned_phase_queue[-1].get("plan_id") is not None:
+                eff_plan_id = int(self._pinned_phase_queue[-1]["plan_id"])
+            else:
+                self._plan_id_counter += 1
+                eff_plan_id = int(self._plan_id_counter)
+        else:
+            eff_plan_id = int(plan_id)
+        if phase_id is None:
+            self._phase_id_counter += 1
+            eff_phase_id = int(self._phase_id_counter)
+        else:
+            eff_phase_id = int(phase_id)
+            if eff_phase_id > self._phase_id_counter:
+                self._phase_id_counter = eff_phase_id
+        if not self._pinned_phase_queue:
+            self._active_plan_id = eff_plan_id
+        entry: Dict[str, Any] = {
+            "plan_id": eff_plan_id,
+            "phase_id": eff_phase_id,
+            "arm": str(arm_key),
+            "p0": np.asarray(start_pos_f, dtype=np.float64)[:3].copy(),
+            "p1": np.asarray(goal_pos_f, dtype=np.float64)[:3].copy(),
+            "start_rpy": (
+                np.asarray(start_rpy, dtype=np.float64)[:3].copy()
+                if start_rpy is not None
+                else None
+            ),
+            "rpy": (
+                np.asarray(resolved_rpy, dtype=np.float64)[:3].copy()
+                if resolved_rpy is not None
+                else None
+            ),
+            "start_gripper": None if start_gripper is None else float(start_gripper),
+            "gripper": None if gripper is None else float(gripper),
+            "rot_offset": rot_offset.copy() if rot_offset is not None else None,
+            "was_holding": bool(was_holding),
+            "planned_loaded": bool(planned_loaded or was_holding or requires_holding),
+            "op_type": str(op_type),
+            "requires_holding": bool(requires_holding),
+            "allow_blend": bool(allow_blend),
+            "is_release": bool(is_release),
+            "is_contact_barrier": bool(is_contact_barrier),
+            "explicit_allow_blend": explicit_allow_blend,
+            "active": False,
+            "reached": False,
+            "blend_ready": False,
+        }
+        self._pinned_phase_queue.append(entry)
+        if len(self._pinned_phase_queue) > 32:
+            self._pinned_phase_queue = self._pinned_phase_queue[-32:]
+        return entry
+
+    def _authorize_pinned_phase_step(
+        self,
+        *,
+        plan_id: Optional[int],
+        phase_id: Optional[int],
+        gripper: float,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Explicit `(plan_id, phase_id)` servo authorization — ZERO waypoint-proximity guessing (Audit R31 B2/B3/B4, #976).
+
+        Returns `("direct", None)` when no plan queue is active and no stale ID was supplied,
+        `("ok", active_entry)` when authorized to actuate `queue[0]` (or promote `queue[1]`),
+        or `("blocked", None)` when missing/mismatched/unauthorized/unheld (caller MUST hold
+        BOTH arms stationary with `advanced=False, ik_ok=False` and ZERO step consumption!).
+        """
+        if not self._pinned_phase_queue:
+            if plan_id is not None and int(plan_id) != int(self._active_plan_id):
+                return "blocked", None
+            if phase_id is not None:
+                return "blocked", None
+            return "direct", None
+
+        # While an admitted plan queue is active, NEVER guess phase identity from waypoint proximity!
+        if plan_id is None or phase_id is None:
+            return "blocked", None
+
+        req_plan = int(plan_id)
+        req_phase = int(phase_id)
+        head = self._pinned_phase_queue[0]
+        head_plan = head.get("plan_id")
+        head_phase = head.get("phase_id")
+        if head_plan is None or head_phase is None:
+            return "blocked", None
+
+        def _entry_step_permitted(e: Dict[str, Any]) -> bool:
+            arm_k = str(e.get("arm", ""))
+            if arm_k not in self._arms:
+                return False
+            eg = e.get("gripper")
+            if eg is not None and abs(float(gripper) - float(eg)) > 0.15:
+                return False
+            # Hard payload preservation (B1): non-release open command forbidden on carrying arm
+            if (not bool(e.get("is_release", False))) and float(gripper) >= 0.5 and self._is_arm_carrying_payload(arm_k):
+                return False
+            # Hard loaded-carry precondition (B4): strictly requires live verified holding (`gripper_width_valid==True`)
+            if (
+                str(e.get("op_type", "")) == "loaded_carry" or bool(e.get("requires_holding", False))
+            ) and not self._is_arm_holding_strict(arm_k):
+                return False
+            return True
+
+        # 1. Explicit match on queue head: stay strictly on `head` (dwell ticks NEVER promote `queue[1]`)!
+        if req_plan == int(head_plan) and req_phase == int(head_phase):
+            if not _entry_step_permitted(head):
+                return "blocked", None
+            head["active"] = True
+            return "ok", head
+
+        # 2. Explicit match on immediate successor `queue[1]`: promote ONLY if `head` completed exact stop
+        #    OR (within the same plan) qualified for an explicitly authorized free-space non-contact
+        #    same-jaw corner blend!
+        if len(self._pinned_phase_queue) >= 2:
+            nxt = self._pinned_phase_queue[1]
+            nxt_plan = nxt.get("plan_id", head_plan)
+            nxt_phase = nxt.get("phase_id")
+            if nxt_phase is not None and req_phase == int(nxt_phase) and req_plan == int(nxt_plan):
+                same_plan = bool(int(nxt_plan) == int(head_plan))
+                exact_done = bool(head.get("reached", False)) and (
+                    same_plan or int(nxt_plan) > int(head_plan)
+                )
+                blend_done = (
+                    same_plan
+                    and bool(head.get("allow_blend", False))
+                    and bool(head.get("blend_ready", False))
+                    and str(head.get("arm", "")) == str(nxt.get("arm", ""))
+                    and head.get("gripper") is not None
+                    and nxt.get("gripper") is not None
+                    and abs(float(head["gripper"]) - float(nxt["gripper"])) <= 1e-3
+                    and bool(head.get("requires_holding", False)) == bool(nxt.get("requires_holding", False))
+                    and (
+                        not bool(head.get("requires_holding", False))
+                        or self._is_arm_holding_strict(str(head["arm"]))
+                    )
+                )
+                if not (exact_done or blend_done):
+                    return "blocked", None
+                if not _entry_step_permitted(nxt):
+                    return "blocked", None
+                self._pinned_phase_queue.pop(0)
+                self._active_plan_id = int(nxt_plan)
+                nxt["active"] = True
+                return "ok", nxt
+
+        # Any other phase_id (skipped phase / stale plan / unknown ID): strictly blocked with ZERO mutation!
+        return "blocked", None
 
     def check_ik_reachable(
         self, target_pos_f: Sequence[float], target_rpy: Sequence[float] = DEFAULT_TOP_DOWN_RPY
     ) -> Tuple[bool, float]:
-        """Fast robot-only URDF IK reachability probe across available arms (<0.4ms)."""
+        """Fast robot-only URDF IK reachability probe across available arms (<0.5ms, parallel-jaw symmetric)."""
         p = np.asarray(target_pos_f, dtype=np.float64)[:3]
         rpy = np.asarray(target_rpy, dtype=np.float64)[:3]
         if float(np.linalg.norm(p - self.shoulder_pos_frame)) > self.max_arm_reach_m:
             return False, 0.5
 
+        cand_rpys = [rpy, flip_parallel_jaw_180_rpy(rpy)]
         best_err = 999.0
         for key in self._arm_order:
-            ok, err, _ = self._check_arm_ik_reachable(key, p, rpy)
-            if ok:
-                return True, float(err)
-            if err < best_err:
-                best_err = float(err)
+            for c_rpy in cand_rpys:
+                ok, err, _ = self._check_arm_ik_reachable(key, p, c_rpy)
+                if ok:
+                    return True, float(err)
+                if err < best_err:
+                    best_err = float(err)
         return False, best_err
 
+    def _fk_tcp_pos_frame(self, arm_key: str, qpos: Sequence[float]) -> np.ndarray:
+        """Compute exact URDF FK fingertip TCP position in `robot_base` frame for candidate `qpos`."""
+        info = self._arms[arm_key]
+        p_tcp_b, _ = self._kinematics[arm_key].fk_tcp_base(qpos)
+        p_tcp_w = info["base_rot_w"] @ p_tcp_b + info["base_pos_w"]
+        return self.world_to_frame(p_tcp_w)
+
     def check_local_clearance(
-        self, x: float, y: float, z: float, min_z_override: Optional[float] = None
+        self,
+        x: float,
+        y: float,
+        z: float,
+        min_z_override: Optional[float] = None,
     ) -> Optional[str]:
-        """Single-source-of-truth calibrated live RGB-D horizontal support-surface floor check.
+        """Single-source-of-truth calibrated planar tabletop floor safety check.
 
-        Honest robot safety boundary (no ad-hoc single-viewpoint ray-penetration or slab heuristics):
-        - `RoboTwinHarnessEnv` enforces: (1) calibrated live RGB-D horizontal support-plane floor
-          clearance (`z >= z_support_local + height_unc + clearance_margin`), (2) URDF symmetric
-          reach envelope & joint-limited 6-DoF IK, and (3) proprioceptive joint-stall / tracking-lag
-          safety stops. 3D grasp and approach geometry is planned upstream by `VisualRGBDPerception`
-          + VLM rather than via a single-camera ray-penetration rule.
-        - `min_z_override` (if provided, e.g. from `SafetyEnvelope.z_min`) is an absolute floor in
-          `robot_base` frame combined via `max(local_calibrated_floor, min_z_override)` (never
-          double-added onto `z_frame + height_unc`).
+        Honest real-robot safety contract:
+        - `RoboTwinHarnessEnv` enforces: (1) calibrated live RGB-D planar tabletop support floor
+          `z >= max(caller_z_min, live_table_z + live_table_unc + base_clearance)` (identical
+          across `env.z_table_safe`, `obs["z_table_safe"]`, `SafetyEnvelope.z_min`,
+          `gateway_preview()`, and `step_controller()` — both requested target and post-clipped
+          actual FK TCP), (2) URDF symmetric reach envelope & joint-limited 6-DoF IK, and
+          (3) proprioceptive joint-stall / tracking-lag safety stops.
+        - Full multi-view 3D volumetric TSDF obstacle collision checking is explicitly outside
+          this single-camera planar tabletop adapter scope and is planned upstream by
+          `VisualRGBDPerception` + VLM (no ad-hoc single-viewpoint ray-penetration or slab heuristics).
         """
-        margin = float(self._base_z_table_safe)
-        covering = []
-        for p in self._support_patches:
-            (x0, x1), (y0, y1) = p["xy_bounds"]
-            if (x0 - 0.02) <= x <= (x1 + 0.02) and (y0 - 0.02) <= y <= (y1 + 0.02):
-                covering.append(p)
-
-        if covering:
-            covering.sort(key=lambda p: float(p["z_frame"]))
-            low_p = covering[0]
-            eff_low_floor = float(low_p["z_frame"]) + float(low_p.get("height_unc", 0.0)) + margin
-            if min_z_override is not None:
-                eff_low_floor = max(eff_low_floor, float(min_z_override))
-            if z < (eff_low_floor - 1e-6):
-                return (
-                    f"z={z:.4f}m violates local calibrated support surface floor "
-                    f"z_min={eff_low_floor:.4f}m at ({x:.3f},{y:.3f})."
-                )
-            return None
-
-        # Outside measured local patch footprints: enforce calibrated primary support-plane floor
-        eff_prim_floor = float(self._live_primary_z_frame) + float(self.support_plane_uncertainty_m) + margin
-        if min_z_override is not None:
-            eff_prim_floor = max(eff_prim_floor, float(min_z_override))
-        if z < (eff_prim_floor - 1e-6):
+        if not (self._support_plane_valid and self._calibration_initialized):
             return (
-                f"z={z:.4f}m violates calibrated primary support surface floor "
-                f"z_min={eff_prim_floor:.4f}m at ({x:.3f},{y:.3f})."
+                "support_plane_uncalibrated: calibrated planar tabletop floor unavailable; "
+                "refusing table-relative motion."
+            )
+        eff_floor = float(self.z_table_safe)
+        if not math.isfinite(eff_floor):
+            return "support_plane_uncalibrated: non-finite calibrated tabletop floor."
+        if min_z_override is not None:
+            ov = float(min_z_override)
+            if not math.isfinite(ov):
+                return f"non-finite z_min override ({min_z_override!r})."
+            eff_floor = max(eff_floor, ov)
+        if z < (eff_floor - 1e-6):
+            return (
+                f"z={z:.4f}m violates calibrated planar tabletop floor "
+                f"z_min={eff_floor:.4f}m at ({x:.3f},{y:.3f})."
             )
         return None
 
     # ------------------------------------------------------------------
     # Gateway Preview (Pure Robot URDF Kinematics + Calibrated Safety Floor)
     # ------------------------------------------------------------------
+    def cancel_active_plan(self) -> int:
+        """Invalidate all state from the previous plan generation while preserving measured payload ownership (Cat-C #6 / #976)."""
+        self._plan_id_counter += 1
+        self._active_plan_id = int(self._plan_id_counter)
+        self._pinned_phase_queue = []
+        self._previewed_phases = []
+        self._pending_closed_chain_arm = None
+        self._pending_closed_chain_off = None
+        self._last_resolved_loaded_pose = None
+        self._pre_resolve_arm_snapshot = None
+        self._last_step_cmd_pos = None
+        return int(self._active_plan_id)
+
+    reset_active_phase_queue = cancel_active_plan
+
     def gateway_preview(
         self,
         phases: Sequence[Dict[str, Any]],
@@ -2188,100 +3013,527 @@ class RoboTwinHarnessEnv:
         max_phases: int = 16,
     ) -> Optional[str]:
         """Validate 1..16 planned phases strictly using pure robot URDF kinematics & calibrated clearance."""
+        last_res_single = self._last_resolved_loaded_pose
+        self._last_resolved_loaded_pose = None
+        pre_snap = self._pre_resolve_arm_snapshot
+        self._pre_resolve_arm_snapshot = None
+
+        def _reject(msg: str) -> str:
+            if pre_snap is not None:
+                (
+                    self._active_arm,
+                    prev_park,
+                    prev_queue,
+                    self._pending_closed_chain_arm,
+                    prev_chain_off,
+                    prev_unloaded_off,
+                    prev_step_off,
+                    prev_previewed,
+                    self._active_plan_id,
+                    self._plan_id_counter,
+                    self._phase_id_counter,
+                ) = pre_snap
+                self._arm_parking = dict(prev_park)
+                self._pinned_phase_queue = list(prev_queue)
+                self._pending_closed_chain_off = prev_chain_off.copy() if prev_chain_off is not None else None
+                self._last_unloaded_resolved_off = {
+                    k: (v.copy() if v is not None else None) for k, v in prev_unloaded_off.items()
+                }
+                self._grasp_step_rot_offset = {
+                    k: (v.copy() if v is not None else None) for k, v in prev_step_off.items()
+                }
+                self._previewed_phases = list(prev_previewed)
+            return msg
+
         fresh_err = self._ensure_fresh_depth_validation()
         if fresh_err is not None:
-            return fresh_err
+            return _reject(fresh_err)
         z_floor = None if z_min is None else float(z_min)
         if not isinstance(phases, (list, tuple)) or len(phases) == 0:
-            return "Empty phases list: expected 1 to 16 trajectory phases."
+            return _reject("Empty phases list: expected 1 to 16 trajectory phases.")
         if len(phases) > int(max_phases):
-            return f"Too many phases ({len(phases)} > {int(max_phases)})."
+            return _reject(f"Too many phases ({len(phases)} > {int(max_phases)}).")
 
         ik_seeds: Dict[str, Optional[np.ndarray]] = {k: None for k in self._arm_order}
         sim_active_arm = self._active_arm
-        sim_holding = self._is_arm_holding(sim_active_arm)
+        sim_holding_arms = {
+            k
+            for k in self._arm_order
+            if self._is_arm_holding(k) or self._holding_or_releasing.get(k, False)
+        }
+        sim_strict_holding_arms = {
+            k for k in self._arm_order if self._is_arm_holding_strict(k)
+        }
+        sim_rot_offsets: Dict[str, Optional[np.ndarray]] = {
+            k: (self._grasp_rot_offset[k].copy() if self._grasp_rot_offset.get(k) is not None else None)
+            for k in self._arm_order
+        }
+        sim_arm_tcp: Dict[str, np.ndarray] = {
+            k: self._get_arm_tcp_pos_and_mat(k)[0].copy() for k in self._arm_order
+        }
+        sim_arm_grip: Dict[str, float] = {
+            k: float(self._last_gripper_cmd.get(k, 1.0)) for k in self._arm_order
+        }
+        pending_previewed: List[Dict[str, Any]] = []
+        approved_already_resolved_single = False
+        lr_match_plan_id: Optional[int] = None
+        lr_match_phase_id: Optional[int] = None
+
+        def _infer_phase_is_release(
+            ph_idx: int,
+            ph_dict: Mapping[str, Any],
+            pos_vec: np.ndarray,
+            rpy_vec: np.ndarray,
+            g_val: float,
+            hold_arms: set,
+            already_res_arm: Optional[str] = None,
+        ) -> bool:
+            """Typed/structural release classification (ZERO string-name matching; Audit R30 #943 B1)."""
+            if ph_dict.get("is_release") is not None:
+                return bool(ph_dict["is_release"])
+            if str(ph_dict.get("op", "")).strip().lower() == "release":
+                return True
+            if not hold_arms or g_val < 0.5:
+                return False
+            # Structural pre-grasp exemption: an open phase while another arm holds is treated as
+            # a release (`True`) UNLESS structurally followed in this macro by a closing grasp (`g < 0.5`)
+            # reachable by the same idle arm (preserving dual-arm pickup/handover while rejecting any
+            # unreachable release regardless of display name!).
+            found_close_pos: Optional[np.ndarray] = None
+            found_close_rpy: Optional[np.ndarray] = None
+            for nxt_ph in phases[ph_idx + 1 :]:
+                if (
+                    nxt_ph.get("is_release") is True
+                    or str(nxt_ph.get("op", "")).strip().lower() == "release"
+                ):
+                    break
+                nxt_pose = nxt_ph.get("tcp_pose")
+                if not isinstance(nxt_pose, (list, tuple, np.ndarray)) or len(nxt_pose) != 6:
+                    break
+                nxt_arr = np.asarray(nxt_pose, dtype=np.float64)
+                if not np.all(np.isfinite(nxt_arr)):
+                    break
+                try:
+                    nxt_g = float(nxt_ph.get("gripper", 1.0))
+                except Exception:
+                    break
+                if not (0.0 <= nxt_g <= 1.0):
+                    break
+                if nxt_g < 0.5:
+                    found_close_pos = nxt_arr[:3]
+                    found_close_rpy = nxt_arr[3:6]
+                    break
+                if float(np.linalg.norm(nxt_arr[:2] - pos_vec[:2])) > 0.25:
+                    break
+            if found_close_pos is not None and found_close_rpy is not None:
+                for idle_arm in self._arm_order:
+                    if idle_arm in hold_arms:
+                        continue
+                    ok_cur_i, _, _ = self._check_arm_ik_reachable(
+                        idle_arm,
+                        pos_vec,
+                        rpy_vec,
+                        allow_radial_tilt=True,
+                        radial_tilt_degs=UNLOADED_RADIAL_TILT_DEGS,
+                    )
+                    if not ok_cur_i:
+                        continue
+                    ok_cls_i, _, _ = self._check_arm_ik_reachable(
+                        idle_arm,
+                        found_close_pos,
+                        found_close_rpy,
+                        allow_radial_tilt=True,
+                        radial_tilt_degs=UNLOADED_RADIAL_TILT_DEGS,
+                    )
+                    if ok_cls_i:
+                        return False
+            # For an `already_resolved_single` re-preview of a phase popped from an earlier multi-phase
+            # preview, verify whether the remaining validated `_previewed_phases` tail structurally
+            # continues immediately to a closing grasp (`g < 0.5`) on `already_res_arm`.
+            if (
+                already_res_arm is not None
+                and already_res_arm not in hold_arms
+                and self._previewed_phases
+            ):
+                for tail_e in self._previewed_phases:
+                    if bool(tail_e.get("from_already_resolved_single", False)):
+                        continue
+                    if str(tail_e.get("chosen_arm", "")) != already_res_arm:
+                        break
+                    if bool(tail_e.get("is_release", False)):
+                        break
+                    if float(tail_e.get("gripper", 1.0)) < 0.5:
+                        return False
+                    if float(np.linalg.norm(tail_e["pos"][:2] - pos_vec[:2])) > 0.25:
+                        break
+            return True
 
         for idx, ph in enumerate(phases):
             pname = str(ph.get("name", f"phase_{idx}"))
             pose = ph.get("tcp_pose")
             if not isinstance(pose, (list, tuple, np.ndarray)) or len(pose) != 6:
-                return f"Phase {idx} ({pname}): tcp_pose must have 6 finite floats [x,y,z,r,p,y]."
+                return _reject(f"Phase {idx} ({pname}): tcp_pose must have 6 finite floats [x,y,z,r,p,y].")
             arr = np.asarray(pose, dtype=np.float64)
             if not np.all(np.isfinite(arr)):
-                return f"Phase {idx} ({pname}): non-finite tcp_pose {pose}."
+                return _reject(f"Phase {idx} ({pname}): non-finite tcp_pose {pose}.")
 
             gripper = ph.get("gripper", 1.0)
             try:
                 gval = float(gripper)
             except Exception:
-                return f"Phase {idx} ({pname}): invalid gripper value {gripper!r}."
+                return _reject(f"Phase {idx} ({pname}): invalid gripper value {gripper!r}.")
             if not (0.0 <= gval <= 1.0):
-                return f"Phase {idx} ({pname}): gripper={gval:.3f} out of [0.0, 1.0] range."
+                return _reject(f"Phase {idx} ({pname}): gripper={gval:.3f} out of [0.0, 1.0] range.")
 
             x, y, z, roll, pitch, yaw = arr.tolist()
             clearance_err = self.check_local_clearance(x, y, z, z_floor)
             if clearance_err is not None:
-                return f"Phase {idx} ({pname}): {clearance_err}"
+                return _reject(f"Phase {idx} ({pname}): {clearance_err}")
             if not (self.workspace_x_bounds[0] <= x <= self.workspace_x_bounds[1]):
-                return (
+                return _reject(
                     f"Phase {idx} ({pname}): x={x:.3f}m outside workcell bounds "
                     f"[{self.workspace_x_bounds[0]:.2f}, {self.workspace_x_bounds[1]:.2f}]m."
                 )
             if not (self.workspace_y_bounds[0] <= y <= self.workspace_y_bounds[1]):
-                return (
+                return _reject(
                     f"Phase {idx} ({pname}): y={y:.3f}m outside workcell bounds "
                     f"[{self.workspace_y_bounds[0]:.2f}, {self.workspace_y_bounds[1]:.2f}]m."
                 )
             if z > self.workspace_z_max:
-                return f"Phase {idx} ({pname}): z={z:.3f}m exceeds max height {self.workspace_z_max:.2f}m."
+                return _reject(f"Phase {idx} ({pname}): z={z:.3f}m exceeds max height {self.workspace_z_max:.2f}m.")
 
             pos_f = arr[:3]
             rpy = arr[3:6]
-            allow_sym = bool(gval >= 0.5 and not sim_holding and ph.get("allow_jaw_symmetry", True))
-            cand_rpys = [rpy] + ([flip_parallel_jaw_180_rpy(rpy)] if allow_sym else [])
+            ph_allow_sym = bool(ph.get("allow_jaw_symmetry", True))
+            ph_allow_tilt_raw = ph.get("allow_radial_tilt", None)
+            ph_allow_tilt_opt: Optional[bool] = None if ph_allow_tilt_raw is None else bool(ph_allow_tilt_raw)
 
-            if not sim_holding and len(self._arm_order) > 1:
-                chosen_arm = self.select_arm_for_target(pos_f, rpy, gripper=gval)
+            already_resolved_single = False
+            lr_match_arm: Optional[str] = None
+            if len(phases) == 1 and idx == 0 and last_res_single is not None:
+                lr_arm, lr_pos, lr_rpy, lr_g, lr_used_sym, lr_used_tilt, _, lr_pid, lr_phid = last_res_single
+                if (
+                    lr_arm in self._arms
+                    and float(np.linalg.norm(pos_f - lr_pos)) <= 0.005
+                    and abs(float(gval) - lr_g) <= 0.15
+                    and (ph_allow_sym or not lr_used_sym)
+                    and (ph_allow_tilt_opt is not False or not lr_used_tilt)
+                ):
+                    R_in_lr = R.from_euler("xyz", rpy).as_matrix()
+                    R_lr = R.from_euler("xyz", lr_rpy).as_matrix()
+                    if float(np.linalg.norm(_rotmat_to_rotvec_fast(R_in_lr @ R_lr.T))) <= 1e-2:
+                        already_resolved_single = True
+                        lr_match_arm = lr_arm
+                        lr_match_plan_id = int(lr_pid)
+                        lr_match_phase_id = int(lr_phid)
+
+            rel_hold_arms = set(sim_holding_arms)
+            if len(phases) == 1 and self._pending_closed_chain_arm in self._arms:
+                rel_hold_arms.add(str(self._pending_closed_chain_arm))
+            is_release_ph = _infer_phase_is_release(
+                idx,
+                ph,
+                pos_f,
+                rpy,
+                gval,
+                rel_hold_arms if already_resolved_single else sim_holding_arms,
+                already_res_arm=lr_match_arm if already_resolved_single else None,
+            )
+            if already_resolved_single and lr_match_arm is not None:
+                approved_already_resolved_single = True
+                chosen_arm = lr_match_arm
+                if is_release_ph and rel_hold_arms and chosen_arm not in rel_hold_arms:
+                    # Reject empty-arm pre-resolved release & roll back `_pre_resolve_arm_snapshot` (Audit R28 #918 B1 / R30 #943 B1).
+                    return _reject(
+                        f"Phase {idx} ({pname}): cannot assign release to empty arm '{chosen_arm}' "
+                        f"while holding arm(s) {sorted(rel_hold_arms)} remain closed."
+                    )
+                if (not is_release_ph) and gval >= 0.5 and chosen_arm in rel_hold_arms:
+                    # Hard payload preservation (Audit R31 B1): non-release open command forbidden on holding arm!
+                    return _reject(
+                        f"Phase {idx} ({pname}): payload preservation forbids non-release open command "
+                        f"(g={gval:.2f}) on holding arm '{chosen_arm}'; use an idle arm or explicit release."
+                    )
+            elif len(self._arm_order) > 1:
+                chosen_arm = self.select_arm_for_target(
+                    pos_f,
+                    rpy,
+                    gripper=gval,
+                    cur_arm=sim_active_arm,
+                    holding_arms=sim_holding_arms,
+                    grasp_rot_offsets=sim_rot_offsets,
+                    tcp_pos_override=sim_arm_tcp,
+                    ik_seeds=ik_seeds,
+                    allow_jaw_symmetry=ph_allow_sym,
+                    allow_radial_tilt=ph_allow_tilt_opt,
+                    is_release=is_release_ph,
+                )
             else:
                 chosen_arm = sim_active_arm
+
+            # Hard payload-preservation routing invariant (Audit R31 B1):
+            # whenever `not is_release_ph` and `gval >= 0.5`, a holding arm MUST NEVER be commanded open!
+            if (not is_release_ph) and gval >= 0.5 and chosen_arm in sim_holding_arms:
+                return _reject(
+                    f"Phase {idx} ({pname}): payload preservation forbids non-release open command "
+                    f"(g={gval:.2f}) on holding arm '{chosen_arm}'; assign an idle arm or issue an explicit release."
+                )
+
+            is_arm_loaded = bool(chosen_arm in sim_holding_arms)
+            # Unloaded parallel-jaw symmetry is disabled once holding; bounded <=14-deg TCP-centered
+            # ergonomic wrist-pitch relief (LOADED_RADIAL_TILT_DEGS) relieves 6-DoF ARX-5 reach saturation
+            # on midline carries while preserving exact 0-deg upright placement on the table.
+            allow_sym = bool((not is_arm_loaded) and ph_allow_sym)
+            if already_resolved_single:
+                # Single post-resolve phase from `resolve_reachable_pose()` (loaded or unloaded)
+                # already carries its exact pinned arm & resolved orientation; validate strictly
+                # as-is on that exact arm with zero double-rotation, zero stacked tilt, and zero arm swap!
+                req_rpy = rpy
+                cand_rpys = [req_rpy]
+                allow_tilt = False
+                tilt_degs = ()
+            elif is_arm_loaded:
+                req_rpy = apply_local_rot_offset_rpy(rpy, sim_rot_offsets.get(chosen_arm))
+                cand_rpys = [req_rpy]
+                allow_tilt = True if ph_allow_tilt_opt is None else bool(ph_allow_tilt_opt)
+                tilt_degs = LOADED_RADIAL_TILT_DEGS if allow_tilt else ()
+            else:
+                cand_rpys = [rpy] + ([flip_parallel_jaw_180_rpy(rpy)] if allow_sym else [])
+                allow_tilt = bool(allow_sym) if ph_allow_tilt_opt is None else bool(ph_allow_tilt_opt)
+                # Unloaded motion (including pre-lift closing grasp onto a table-supported object)
+                # uses `UNLOADED_RADIAL_TILT_DEGS` identically in preview & resolve (0 deg first; #928 §1);
+                # post-closure held carries enforce strict `LOADED_RADIAL_TILT_DEGS` (<=14 deg).
+                tilt_degs = UNLOADED_RADIAL_TILT_DEGS if allow_tilt else ()
 
             ok = False
             err = 999.0
             q_out: Optional[np.ndarray] = None
+            achieved_rpy = cand_rpys[0]
             for cand_rpy in cand_rpys:
-                ok_c, err_c, q_c = self._check_arm_ik_reachable(
-                    chosen_arm, pos_f, cand_rpy, seed_qpos=ik_seeds.get(chosen_arm)
+                ok_c, err_c, q_c, ach_c = self._check_arm_ik_reachable_with_rpy(
+                    chosen_arm,
+                    pos_f,
+                    cand_rpy,
+                    seed_qpos=ik_seeds.get(chosen_arm),
+                    allow_radial_tilt=allow_tilt,
+                    radial_tilt_degs=tilt_degs,
                 )
                 if err_c < err:
                     err = err_c
                 if ok_c:
-                    ok, err, q_out = ok_c, err_c, q_c
+                    ok, err, q_out, achieved_rpy = ok_c, err_c, q_c, ach_c
                     break
 
-            if not ok and not sim_holding and len(self._arm_order) > 1:
+            if (
+                not ok
+                and not is_arm_loaded
+                and not is_release_ph
+                and not already_resolved_single
+                and len(self._arm_order) > 1
+            ):
                 for alt_arm in self._arm_order:
-                    if alt_arm == chosen_arm:
+                    if alt_arm == chosen_arm or alt_arm in sim_holding_arms:
                         continue
                     for cand_rpy in cand_rpys:
-                        ok2, err2, q_out2 = self._check_arm_ik_reachable(
-                            alt_arm, pos_f, cand_rpy, seed_qpos=ik_seeds.get(alt_arm)
+                        ok2, err2, q_out2, ach2 = self._check_arm_ik_reachable_with_rpy(
+                            alt_arm,
+                            pos_f,
+                            cand_rpy,
+                            seed_qpos=ik_seeds.get(alt_arm),
+                            allow_radial_tilt=allow_tilt,
+                            radial_tilt_degs=tilt_degs,
                         )
                         if err2 < err:
                             err = err2
                         if ok2:
-                            chosen_arm, ok, err, q_out = alt_arm, ok2, err2, q_out2
+                            chosen_arm, ok, err, q_out, achieved_rpy = alt_arm, ok2, err2, q_out2, ach2
                             break
                     if ok:
                         break
             if not ok:
-                return (
+                handoff_hint = ""
+                if is_arm_loaded and len(self._arm_order) > 1:
+                    for alt_arm in self._arm_order:
+                        if alt_arm == chosen_arm or alt_arm in sim_holding_arms:
+                            continue
+                        ok_alt, _, _ = self._check_arm_ik_reachable(
+                            alt_arm,
+                            pos_f,
+                            rpy,
+                            allow_radial_tilt=True,
+                            radial_tilt_degs=LOADED_RADIAL_TILT_DEGS,
+                        )
+                        if ok_alt:
+                            handoff_hint = (
+                                f" (holding arm '{chosen_arm}' cannot reach target; "
+                                f"target is within kinematic reach of '{alt_arm}')"
+                            )
+                            break
+                return _reject(
                     f"Phase {idx} ({pname}): IK unreachable for target [{x:.3f},{y:.3f},{z:.3f}] "
-                    f"(min_pos_err={err:.3f}m)."
+                    f"(min_pos_err={err:.3f}m){handoff_hint}."
                 )
+            # Typed operation classification (`free_move` | `grasp_close` | `loaded_carry` | `release`; Audit R31 B4)
+            eff_loaded_for_op = bool(
+                is_arm_loaded
+                or (already_resolved_single and chosen_arm in rel_hold_arms)
+            )
+            start_pos_cur = sim_arm_tcp[chosen_arm].copy()
+            start_g_cur = float(sim_arm_grip.get(chosen_arm, 1.0))
+            pname_l = pname.strip().lower()
+            explicit_op_type = ph.get("op_type")
+            explicit_req_hold = ph.get("requires_holding")
+            explicit_exp_hold = ph.get("expect_holding")
+            if explicit_op_type is not None:
+                ph_op_type = str(explicit_op_type).strip().lower()
+                ph_requires_holding = (
+                    bool(explicit_req_hold)
+                    if explicit_req_hold is not None
+                    else bool(ph_op_type == "loaded_carry")
+                )
+            elif is_release_ph:
+                ph_op_type = "release"
+                ph_requires_holding = bool(explicit_req_hold) if explicit_req_hold is not None else False
+            elif gval <= 0.15:
+                if explicit_exp_hold is False or explicit_req_hold is False:
+                    ph_op_type = "free_move"
+                    ph_requires_holding = False
+                elif eff_loaded_for_op:
+                    ph_op_type = "loaded_carry"
+                    ph_requires_holding = True
+                elif (
+                    explicit_exp_hold is True
+                    or pname_l in ("grasp", "close", "pick", "grip")
+                    or (
+                        start_g_cur >= 0.5
+                        and pname_l not in ("approach", "press", "push", "click", "touch", "poke", "retreat")
+                    )
+                ):
+                    ph_op_type = "grasp_close"
+                    ph_requires_holding = bool(explicit_req_hold) if explicit_req_hold is not None else False
+                else:
+                    ph_op_type = "free_move"
+                    ph_requires_holding = bool(explicit_req_hold) if explicit_req_hold is not None else False
+            else:
+                ph_op_type = "free_move"
+                ph_requires_holding = bool(explicit_req_hold) if explicit_req_hold is not None else False
+
+            # Hard loaded-carry precondition check (Audit R31 B4): `loaded_carry` / `requires_holding=True`
+            # strictly requires verified valid-encoder holding (or an earlier `grasp_close` in the same
+            # batch / pending close chain in `async_3clock`) — NEVER satisfied by invalid finger width or empty jaws!
+            if ph_op_type == "loaded_carry" or ph_requires_holding:
+                strict_ready = bool(
+                    chosen_arm in sim_strict_holding_arms
+                    or (already_resolved_single and chosen_arm == self._pending_closed_chain_arm)
+                )
+                if not strict_ready:
+                    return _reject(
+                        f"Phase {idx} ({pname}): loaded_carry/requires_holding rejected on arm '{chosen_arm}' "
+                        f"without verified valid-encoder grasp (gripper_width_valid=True required)."
+                    )
+
+            is_contact_bar = self._is_contact_barrier_phase(pname, start_pos_cur, pos_f)
+            explicit_ab_raw = ph.get("allow_blend", None)
+            explicit_ab_opt: Optional[bool] = None if explicit_ab_raw is None else bool(explicit_ab_raw)
+
+            pending_previewed.append(
+                {
+                    "pos": pos_f.copy(),
+                    "start_pos": start_pos_cur,
+                    "rpy": rpy.copy(),
+                    "start_gripper": start_g_cur,
+                    "gripper": float(gval),
+                    "allow_sym": bool(ph_allow_sym),
+                    "allow_tilt": bool(allow_tilt),
+                    "max_tilt_deg": float(max(tilt_degs) if (allow_tilt and tilt_degs) else 0.0),
+                    "chosen_arm": str(chosen_arm),
+                    "achieved_rpy": np.asarray(achieved_rpy, dtype=np.float64)[:3].copy(),
+                    "loaded": bool(eff_loaded_for_op),
+                    "is_release": bool(is_release_ph),
+                    "op_type": ph_op_type,
+                    "requires_holding": bool(ph_requires_holding),
+                    "is_contact_barrier": bool(is_contact_bar),
+                    "explicit_allow_blend": explicit_ab_opt,
+                    "allow_blend": False,
+                }
+            )
             sim_active_arm = chosen_arm
             ik_seeds[chosen_arm] = q_out
-            sim_holding = bool(gval < 0.5)
+            sim_arm_tcp[chosen_arm] = pos_f.copy()
+            sim_arm_grip[chosen_arm] = float(gval)
+            # Synchronize closing-grasp threshold (`<= 0.15`) with `resolve_reachable_pose()` (Audit R26 #897 B5).
+            if gval <= 0.15 and ph_op_type in ("grasp_close", "loaded_carry"):
+                if chosen_arm not in sim_holding_arms:
+                    R_req_g = R.from_euler("xyz", rpy).as_matrix()
+                    R_ach_g = R.from_euler("xyz", achieved_rpy).as_matrix()
+                    R_off = R_req_g.T @ R_ach_g
+                    off_ang = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_off)))
+                    sim_rot_offsets[chosen_arm] = R_off if off_ang > 0.05 else None
+                sim_holding_arms.add(chosen_arm)
+                sim_strict_holding_arms.add(chosen_arm)
+            elif gval >= 0.5 and is_release_ph:
+                # Only discard simulated holding ownership on an authorized release (Audit R31 B1)!
+                sim_holding_arms.discard(chosen_arm)
+                sim_strict_holding_arms.discard(chosen_arm)
+                sim_rot_offsets[chosen_arm] = None
 
+        # Separate candidate preview staging from committed `_pinned_phase_queue` & pending grasp chain;
+        # stamp explicit `(plan_id, phase_id)` + typed `allow_blend` strictly after ALL phases pass (#976).
+        if approved_already_resolved_single and last_res_single is not None:
+            self._last_resolved_loaded_pose = last_res_single
+            head_e = dict(pending_previewed[0])
+            head_e["plan_id"] = int(lr_match_plan_id) if lr_match_plan_id is not None else int(self._active_plan_id)
+            head_e["phase_id"] = int(lr_match_phase_id) if lr_match_phase_id is not None else int(self._phase_id_counter)
+            head_e["from_already_resolved_single"] = True
+            # Stamp caller's single phase dict with the exact pinned `(plan_id, phase_id)`!
+            if isinstance(phases[0], dict):
+                phases[0]["_plan_id"] = int(head_e["plan_id"])
+                phases[0]["_phase_id"] = int(head_e["phase_id"])
+            # Update matching pinned queue entry's typed semantics (`op_type`, `requires_holding`,
+            # `is_contact_barrier`, `explicit_allow_blend`) and recompute predecessor's `allow_blend`!
+            for q_idx, qe in enumerate(self._pinned_phase_queue):
+                if (
+                    qe.get("plan_id") == head_e["plan_id"]
+                    and qe.get("phase_id") == head_e["phase_id"]
+                ):
+                    qe["op_type"] = head_e["op_type"]
+                    qe["requires_holding"] = bool(head_e["requires_holding"])
+                    qe["is_release"] = bool(head_e["is_release"])
+                    qe["is_contact_barrier"] = bool(head_e["is_contact_barrier"])
+                    qe["explicit_allow_blend"] = head_e["explicit_allow_blend"]
+                    qe["allow_blend"] = False
+                    if q_idx > 0:
+                        prev_qe = self._pinned_phase_queue[q_idx - 1]
+                        prev_qe["allow_blend"] = self._compute_pair_allow_blend(prev_qe, qe)
+                    break
+            lr_popped_preview = bool(last_res_single[6])
+            if (not lr_popped_preview) and self._previewed_phases:
+                e0 = self._previewed_phases[0]
+                if (
+                    float(np.linalg.norm(e0["pos"] - head_e["pos"])) <= 0.005
+                    and abs(float(e0["gripper"]) - float(head_e["gripper"])) <= 0.15
+                ):
+                    self._previewed_phases = [head_e] + self._previewed_phases[1:]
+                else:
+                    self._previewed_phases = [head_e] + list(self._previewed_phases)
+            else:
+                self._previewed_phases = [head_e] + list(self._previewed_phases)
+        else:
+            # Transactional allocation of monotonic `(plan_id, phase_id)` & explicit per-pair `allow_blend`
+            self._plan_id_counter += 1
+            new_plan_id = int(self._plan_id_counter)
+            for i_e, pe in enumerate(pending_previewed):
+                self._phase_id_counter += 1
+                pe["plan_id"] = new_plan_id
+                pe["phase_id"] = int(self._phase_id_counter)
+                if i_e + 1 < len(pending_previewed):
+                    pe["allow_blend"] = self._compute_pair_allow_blend(pe, pending_previewed[i_e + 1])
+                else:
+                    pe["allow_blend"] = False
+                if isinstance(phases[i_e], dict):
+                    phases[i_e]["_plan_id"] = int(pe["plan_id"])
+                    phases[i_e]["_phase_id"] = int(pe["phase_id"])
+            self._previewed_phases = pending_previewed
         return None
 
     # ------------------------------------------------------------------
@@ -2298,8 +3550,6 @@ class RoboTwinHarnessEnv:
         if allow_jaw_symmetry is False:
             return tgt
         if allow_jaw_symmetry is None:
-            if gripper is None or float(gripper) < 0.5:
-                return tgt
             if self._is_arm_holding(self._active_arm):
                 return tgt
         _, R_cur = self._get_tcp_pos_and_mat()
@@ -2318,17 +3568,99 @@ class RoboTwinHarnessEnv:
         speed: str = "normal",
         gripper: Optional[float] = None,
         allow_jaw_symmetry: Optional[bool] = None,
+        allow_radial_tilt: Optional[bool] = None,
+        *,
+        is_release: Optional[bool] = None,
+        plan_id: Optional[int] = None,
+        phase_id: Optional[int] = None,
     ) -> List[np.ndarray]:
         """Generate SI-unit time-parameterized Cartesian TCP waypoints from physical speeds."""
         tgt_raw = np.asarray(target_pose, dtype=np.float64).copy()
-        desired_arm = self.select_arm_for_target(tgt_raw[:3], tgt_raw[3:6], gripper=gripper)
-        if desired_arm != self._active_arm:
-            self._switch_active_arm(desired_arm)
+        g_eff = 1.0 if gripper is None else float(np.clip(float(gripper), 0.0, 1.0))
 
-        tgt = self._wrap_topdown_yaw_symmetry(
-            tgt_raw, gripper=gripper, allow_jaw_symmetry=allow_jaw_symmetry
+        # Consume single-shot immediately-preceding resolve_reachable_pose() result explicitly inside
+        # interpolate_40hz so non-OTG `resolve_reachable_pose() -> interpolate_40hz()` never double-composes
+        # grasp offset, while direct external `resolve_reachable_pose(raw_pose)` calls NEVER skip offset
+        # composition via pose-equality guessing (Audit R26 #897 B3 / R27 #908 B5).
+        already_res_interp = False
+        lr_prev = self._last_resolved_loaded_pose
+        eff_pid = plan_id
+        eff_phid = phase_id
+        if lr_prev is not None and tgt_raw.size >= 6 and np.all(np.isfinite(tgt_raw[:6])):
+            lr_arm, lr_pos, lr_rpy, lr_g, _, _, _, lr_pid, lr_phid = lr_prev
+            if (
+                lr_arm in self._arms
+                and float(np.linalg.norm(tgt_raw[:3] - lr_pos)) <= 0.005
+                and abs(g_eff - float(lr_g)) <= 0.15
+            ):
+                R_in_i = R.from_euler("xyz", tgt_raw[3:6]).as_matrix()
+                R_lr_i = R.from_euler("xyz", lr_rpy).as_matrix()
+                if float(np.linalg.norm(_rotmat_to_rotvec_fast(R_in_i @ R_lr_i.T))) <= 1e-2:
+                    already_res_interp = True
+                    if eff_pid is None:
+                        eff_pid = int(lr_pid)
+                    if eff_phid is None:
+                        eff_phid = int(lr_phid)
+                    self._last_resolved_loaded_pose = None
+
+        existing_pin_meta: Optional[Dict[str, Any]] = None
+        if already_res_interp and eff_pid is not None and eff_phid is not None:
+            for qe_m in reversed(self._pinned_phase_queue):
+                if qe_m.get("plan_id") == int(eff_pid) and qe_m.get("phase_id") == int(eff_phid):
+                    existing_pin_meta = dict(qe_m)
+                    break
+
+        resolved = self.resolve_reachable_pose(
+            tgt_raw,
+            gripper=g_eff,
+            allow_jaw_symmetry=allow_jaw_symmetry,
+            allow_radial_tilt=allow_radial_tilt,
+            is_release=(
+                is_release
+                if is_release is not None
+                else (bool(existing_pin_meta["is_release"]) if existing_pin_meta is not None else None)
+            ),
+            plan_id=eff_pid,
+            phase_id=eff_phid,
+            op_type=(str(existing_pin_meta["op_type"]) if existing_pin_meta is not None else None),
+            requires_holding=(
+                bool(existing_pin_meta["requires_holding"]) if existing_pin_meta is not None else None
+            ),
+            allow_blend=(bool(existing_pin_meta["allow_blend"]) if existing_pin_meta is not None else None),
+            _already_resolved=already_res_interp,
         )
-        cur_pos, R_cur = self._get_tcp_pos_and_mat()
+        if resolved is None:
+            raise ValueError(
+                f"interpolate_40hz: target pose {tgt_raw.tolist()!r} is kinematically unreachable "
+                f"(allow_jaw_symmetry={allow_jaw_symmetry!r}, allow_radial_tilt={allow_radial_tilt!r})."
+            )
+        if self._pinned_phase_queue:
+            latest_pin = dict(self._pinned_phase_queue[-1])
+            if existing_pin_meta is not None:
+                latest_pin["is_contact_barrier"] = bool(existing_pin_meta.get("is_contact_barrier", True))
+                latest_pin["explicit_allow_blend"] = existing_pin_meta.get("explicit_allow_blend")
+            owner = str(latest_pin["arm"])
+        else:
+            latest_pin = None
+            owner = self._active_arm
+        # Synchronous interpolate_40hz commits directly without a subsequent gateway_preview;
+        # clear pre-resolve rollback snapshot so a later unrelated preview rejection never rolls back past it.
+        self._pre_resolve_arm_snapshot = None
+        if owner != self._active_arm:
+            self._switch_active_arm(owner)
+        tgt = np.asarray(resolved, dtype=np.float64).copy()
+        cur_pos, R_cur = self._get_arm_tcp_pos_and_mat(owner)
+        if latest_pin is not None:
+            # Anchor retained synchronous pin to the owner's LIVE measured start TCP (Audit R28 #918 B2)
+            # so a re-resolved interpolate_40hz call never leaves a zero-length pin `p0 == p1`!
+            latest_pin["p0"] = cur_pos.copy()
+            latest_pin["start_rpy"] = np.asarray(rot_to_euler_xyz_canonical(R_cur), dtype=np.float64)
+            latest_pin["active"] = False
+            latest_pin["reached"] = False
+            latest_pin["blend_ready"] = False
+            self._pinned_phase_queue = [latest_pin]
+            if latest_pin.get("plan_id") is not None:
+                self._active_plan_id = int(latest_pin["plan_id"])
         tgt_pos = tgt[:3]
         R_tgt = R.from_euler("xyz", tgt[3:6]).as_matrix()
         dt = max(1e-3, float(self.control_dt))
@@ -2371,41 +3703,748 @@ class RoboTwinHarnessEnv:
         if new_arm == self._active_arm or new_arm not in self._arms:
             return
         prev_arm = self._active_arm
-        if not self._is_arm_holding(prev_arm):
+        if not self._is_arm_carrying_payload(prev_arm):
             self._arm_parking[prev_arm] = True
+        else:
+            self._arm_parking[prev_arm] = False
         self._arm_parking[new_arm] = False
         self._active_arm = new_arm
 
     def _solve_arm_ik_for_step(
-        self, arm_key: str, target_pos_f: np.ndarray, target_rpy: np.ndarray, gripper_norm: float
-    ) -> Tuple[np.ndarray, bool, np.ndarray]:
-        """Solve pure robot URDF damped-least-squares IK (with open-jaw local-Z pi-symmetry fallback)."""
+        self,
+        arm_key: str,
+        target_pos_f: np.ndarray,
+        target_rpy: np.ndarray,
+        gripper_norm: float,
+        *,
+        allow_jaw_symmetry: Optional[bool] = None,
+        allow_radial_tilt: bool = False,
+        radial_tilt_degs: Tuple[float, ...] = UNLOADED_RADIAL_TILT_DEGS,
+    ) -> Tuple[np.ndarray, bool, np.ndarray, bool]:
+        """Solve pure robot URDF damped-least-squares IK (unloaded pi-symmetry; radial tilt opt-in for resolver only)."""
         cur_q = self._backend.get_arm_state(arm_key)["qpos"]
         eff_rpy = np.asarray(target_rpy, dtype=np.float64).reshape(3)
-        p_l6_b, R_l6_b = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, eff_rpy)
-        with self._ik_lock:
-            ok, _, q_dls = self._kinematics[arm_key].solve_ik_link6_base(
-                p_l6_b, R_l6_b, seed_qpos=cur_q, max_iters=28, rot_weight=0.45
-            )
-        if ok and np.all(np.isfinite(q_dls)):
-            return q_dls.copy(), True, eff_rpy
+        allow_sym = (
+            bool(not (self._is_arm_holding(arm_key) or self._holding_or_releasing.get(arm_key, False)))
+            if allow_jaw_symmetry is None
+            else bool(allow_jaw_symmetry)
+        )
+        # Keep radial wrist-pitch tilts strictly opt-in (resolve_reachable_pose only — exact 0 deg
+        # always tried first; step_controller NEVER independently tilts the requested approach axis!).
+        use_tilt = bool(allow_radial_tilt and radial_tilt_degs)
 
-        if gripper_norm >= 0.5 and not self._is_arm_holding(arm_key):
-            alt_rpy = flip_parallel_jaw_180_rpy(eff_rpy)
-            p_l6_b2, R_l6_b2 = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, alt_rpy)
+        # 1. Exact requested orientation (and symmetric 180-deg parallel-jaw branch ONLY when unloaded):
+        # evaluate exact-pitch candidates and pick minimum joint-space travel solution.
+        cand_entries: List[Tuple[np.ndarray, bool]] = [(eff_rpy, False)]
+        if allow_sym:
+            cand_entries.append((flip_parallel_jaw_180_rpy(eff_rpy), True))
+        best_ok = False
+        best_err = 999.0
+        best_q = cur_q.copy()
+        best_rpy = eff_rpy
+        best_flipped = False
+        best_cost = float("inf")
+        for idx_c, (cand_rpy, is_flip) in enumerate(cand_entries):
+            p_l6_b, R_l6_b = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, cand_rpy)
             with self._ik_lock:
-                ok2, _, q_dls2 = self._kinematics[arm_key].solve_ik_link6_base(
-                    p_l6_b2, R_l6_b2, seed_qpos=cur_q, max_iters=28, rot_weight=0.40
+                ok, err_c, q_dls = self._kinematics[arm_key].solve_ik_link6_base(
+                    p_l6_b, R_l6_b, seed_qpos=cur_q, max_iters=28, rot_weight=0.40
                 )
-            if ok2 and np.all(np.isfinite(q_dls2)):
-                return q_dls2.copy(), True, alt_rpy
+            if ok and np.all(np.isfinite(q_dls)):
+                dq_norm = float(np.linalg.norm(q_dls - cur_q))
+                # Small 0.15 rad tie-break favors exact requested branch when joint travel is comparable
+                cost = dq_norm + (0.15 if idx_c > 0 else 0.0) + 25.0 * err_c
+                if (not best_ok) or (cost < best_cost):
+                    best_ok, best_err, best_q, best_rpy, best_flipped, best_cost = (
+                        True,
+                        err_c,
+                        q_dls.copy(),
+                        cand_rpy,
+                        is_flip,
+                        cost,
+                    )
+        if best_ok and best_err <= 0.008:
+            self._last_exec_jaw_flipped[arm_key] = bool(best_flipped)
+            return best_q, True, best_rpy, bool(best_flipped)
 
-        return cur_q.copy(), False, eff_rpy
+        # 2. General 6-DoF minimal radial wrist-pitch tilt fallback (opt-in resolver only; relieves reach/joint4 saturation).
+        # Score ALL parallel-jaw branches at each tilt tier by minimum joint travel `||q_t - cur_q||`
+        # so consecutive phases never experience 180-deg wrist whiplash across tilt tiers (#878)!
+        if use_tilt:
+            for deg in radial_tilt_degs:
+                tier_ok = False
+                tier_err = 999.0
+                tier_q = cur_q.copy()
+                tier_rpy = eff_rpy
+                tier_flipped = False
+                tier_cost = float("inf")
+                for idx_c, (base_rpy, is_flip) in enumerate(cand_entries):
+                    for tilt_rpy in self._radial_wrist_tilt_candidates_rpy(
+                        arm_key, target_pos_f, base_rpy, tilt_degs=(float(deg),)
+                    ):
+                        p_t, R_t = self._tcp_frame_to_arm_base_link6(arm_key, target_pos_f, tilt_rpy)
+                        with self._ik_lock:
+                            ok_t, err_t, q_t = self._kinematics[arm_key].solve_ik_link6_base(
+                                p_t, R_t, seed_qpos=cur_q, max_iters=28, rot_weight=0.40
+                            )
+                        if ok_t and err_t < 0.012 and np.all(np.isfinite(q_t)):
+                            dq_t = float(np.linalg.norm(q_t - cur_q))
+                            cost_t = dq_t + (0.15 if idx_c > 0 else 0.0) + 25.0 * err_t
+                            if (not tier_ok) or (cost_t < tier_cost):
+                                tier_ok, tier_err, tier_q, tier_rpy, tier_flipped, tier_cost = (
+                                    True,
+                                    err_t,
+                                    q_t.copy(),
+                                    tilt_rpy,
+                                    is_flip,
+                                    cost_t,
+                                )
+                            if (not best_ok) or (cost_t < best_cost):
+                                best_ok, best_err, best_q, best_rpy, best_flipped, best_cost = (
+                                    True,
+                                    err_t,
+                                    q_t.copy(),
+                                    tilt_rpy,
+                                    is_flip,
+                                    cost_t,
+                                )
+                if tier_ok and tier_err <= 0.008:
+                    self._last_exec_jaw_flipped[arm_key] = bool(tier_flipped)
+                    return tier_q, True, tier_rpy, bool(tier_flipped)
+
+        self._last_exec_jaw_flipped[arm_key] = bool(best_flipped)
+        return best_q, best_ok, best_rpy, bool(best_flipped)
+
+    def _find_matching_previewed_phase(
+        self,
+        pos_f: np.ndarray,
+        rpy: np.ndarray,
+        g_norm: float,
+        req_allow_sym: bool,
+        req_allow_tilt: Optional[bool] = None,
+        *,
+        allow_already_resolved: bool = False,
+        plan_id: Optional[int] = None,
+        phase_id: Optional[int] = None,
+    ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+        """Locate the earliest preview-approved phase assignment without consuming it (Audit R27 #908 B3 / R31 #976)."""
+        if not self._previewed_phases:
+            return None, None
+        if plan_id is not None and phase_id is not None:
+            for idx, entry in enumerate(self._previewed_phases):
+                if (not allow_already_resolved) and bool(entry.get("from_already_resolved_single", False)):
+                    continue
+                if entry.get("plan_id") == int(plan_id) and entry.get("phase_id") == int(phase_id):
+                    if (not req_allow_sym) and bool(entry.get("allow_sym", True)):
+                        continue
+                    if req_allow_tilt is False and bool(entry.get("allow_tilt", True)):
+                        continue
+                    return idx, entry
+        R_in = R.from_euler("xyz", rpy).as_matrix()
+        for idx, entry in enumerate(self._previewed_phases):
+            if (not allow_already_resolved) and bool(entry.get("from_already_resolved_single", False)):
+                continue
+            if float(np.linalg.norm(entry["pos"] - pos_f)) > 1e-3:
+                continue
+            if abs(float(entry["gripper"]) - g_norm) > 0.15:
+                continue
+            if (not req_allow_sym) and bool(entry.get("allow_sym", True)):
+                continue
+            if req_allow_tilt is False and bool(entry.get("allow_tilt", True)):
+                continue
+            R_e = R.from_euler("xyz", entry["rpy"]).as_matrix()
+            R_a = R.from_euler("xyz", entry["achieved_rpy"]).as_matrix()
+            ang_e = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_in @ R_e.T)))
+            ang_a = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_in @ R_a.T)))
+            if min(ang_e, ang_a) <= 1e-2:
+                return idx, entry
+        return None, None
+
+    def resolve_reachable_pose(
+        self,
+        target_pose: Sequence[float],
+        gripper: float = 1.0,
+        allow_jaw_symmetry: Optional[bool] = None,
+        allow_radial_tilt: Optional[bool] = None,
+        *,
+        is_release: Optional[bool] = None,
+        _already_resolved: bool = False,
+        plan_id: Optional[int] = None,
+        phase_id: Optional[int] = None,
+        op_type: Optional[str] = None,
+        requires_holding: Optional[bool] = None,
+        allow_blend: Optional[bool] = None,
+    ) -> Optional[List[float]]:
+        """Resolve closest kinematically achievable TCP pose (pure URDF IK + grasp jaw-parity preservation).
+
+        Zero scene oracle: enforces calibrated floor & workcell bounds before any arm-ownership
+        mutation, enforces hard payload preservation (`not is_release and g >= 0.5` forbids holding arms)
+        and strict valid-encoder `loaded_carry`/`requires_holding` gating, verifies live URDF IK under
+        exact independent `(allow_jaw_symmetry, allow_radial_tilt)` constraints (reusing preview-approved
+        `(plan_id, phase_id, arm, achieved_rpy, op_type, allow_blend, is_release)` when live-feasible),
+        snapshots prior arm + plan + `_previewed_phases` state BEFORE any pop/slice for atomic
+        `gateway_preview` rollback, and fails closed (`None`) if no authorized arm can reach the target.
+        """
+        arr = np.asarray(target_pose, dtype=np.float64).reshape(-1)
+        if arr.size < 6 or not np.all(np.isfinite(arr[:6])):
+            # Preserve any existing valid queued phases & pending chain on candidate rejection (Audit R26 #897 B1).
+            self._last_resolved_loaded_pose = None
+            self._pre_resolve_arm_snapshot = None
+            return None
+        pos_f = arr[:3]
+        rpy = arr[3:6]
+        x_r, y_r, z_r = float(pos_f[0]), float(pos_f[1]), float(pos_f[2])
+        if (
+            self.check_local_clearance(x_r, y_r, z_r) is not None
+            or not (self.workspace_x_bounds[0] <= x_r <= self.workspace_x_bounds[1])
+            or not (self.workspace_y_bounds[0] <= y_r <= self.workspace_y_bounds[1])
+            or z_r > (self.workspace_z_max + 1e-6)
+        ):
+            self._last_resolved_loaded_pose = None
+            self._pre_resolve_arm_snapshot = None
+            return None
+
+        g_norm = float(np.clip(float(gripper), 0.0, 1.0))
+        req_allow_sym = True if allow_jaw_symmetry is None else bool(allow_jaw_symmetry)
+        req_allow_tilt_opt: Optional[bool] = None if allow_radial_tilt is None else bool(allow_radial_tilt)
+
+        live_holding = {
+            k
+            for k in self._arm_order
+            if self._is_arm_holding(k) or self._holding_or_releasing.get(k, False)
+        }
+        # In `async_3clock`, queued carry/release phases (`lift`/`move`/`descend`/`release`) are
+        # pre-resolved right after `grasp` (`g<=0.15`) BEFORE physical finger closure finishes:
+        # include `_pending_closed_chain_arm` in effective holding so pre-enqueued carry/release
+        # phases preserve the exact same arm, 0-deg jaw parity, and <=14-deg loaded tilt cap (#878)!
+        pending_arm = self._pending_closed_chain_arm if self._pending_closed_chain_arm in self._arms else None
+        effective_holding = set(live_holding)
+        effective_rot_offsets: Dict[str, Optional[np.ndarray]] = {
+            k: self._grasp_rot_offset.get(k) for k in self._arm_order
+        }
+        if pending_arm is not None and pending_arm not in effective_holding:
+            effective_holding.add(pending_arm)
+            effective_rot_offsets[pending_arm] = self._pending_closed_chain_off
+
+        preview_idx, preview_entry = self._find_matching_previewed_phase(
+            pos_f,
+            rpy,
+            g_norm,
+            req_allow_sym,
+            req_allow_tilt=req_allow_tilt_opt,
+            allow_already_resolved=bool(_already_resolved),
+            plan_id=plan_id,
+            phase_id=phase_id,
+        )
+        if preview_entry is not None:
+            if allow_jaw_symmetry is None:
+                req_allow_sym = bool(preview_entry.get("allow_sym", True))
+            if allow_radial_tilt is None and "allow_tilt" in preview_entry:
+                req_allow_tilt_opt = bool(preview_entry["allow_tilt"])
+        eff_unloaded_tilt = req_allow_sym if req_allow_tilt_opt is None else bool(req_allow_tilt_opt)
+        eff_loaded_tilt = True if req_allow_tilt_opt is None else bool(req_allow_tilt_opt)
+
+        # Typed/structural release ownership parity (Audit R30 #943 B1 / R31 B1):
+        # honor explicit `is_release`, else inherit validated `preview_entry["is_release"]`,
+        # else fail-closed to `True` whenever any arm is holding and `g_norm >= 0.5`.
+        if is_release is not None:
+            eff_is_release = bool(is_release)
+        elif preview_entry is not None and "is_release" in preview_entry:
+            eff_is_release = bool(preview_entry["is_release"])
+        elif effective_holding and g_norm >= 0.5:
+            eff_is_release = True
+        else:
+            eff_is_release = False
+
+        # Hard payload-preservation constraint (Audit R31 B1): non-release open command strictly forbids holding arms!
+        forbid_holding_arms = bool((not eff_is_release) and g_norm >= 0.5)
+
+        proj_cur_arm = (
+            str(self._pinned_phase_queue[-1]["arm"]) if self._pinned_phase_queue else self._active_arm
+        )
+        proj_tcp_override: Optional[Dict[str, np.ndarray]] = None
+        proj_rpy_override: Optional[Dict[str, np.ndarray]] = None
+        if self._pinned_phase_queue:
+            proj_tcp_override = {}
+            proj_rpy_override = {}
+            for k in self._arm_order:
+                p_k, R_k = self._get_arm_tcp_pos_and_mat(k)
+                proj_tcp_override[k] = p_k.copy()
+                proj_rpy_override[k] = np.asarray(rot_to_euler_xyz_canonical(R_k), dtype=np.float64)
+            for qe in self._pinned_phase_queue:
+                q_arm = str(qe["arm"])
+                if q_arm in proj_tcp_override:
+                    proj_tcp_override[q_arm] = qe["p1"].copy()
+                    if qe.get("rpy") is not None:
+                        proj_rpy_override[q_arm] = np.asarray(qe["rpy"], dtype=np.float64)[:3].copy()
+
+        preview_arm: Optional[str] = None
+        if preview_entry is not None:
+            cand_p_arm = str(preview_entry.get("chosen_arm", ""))
+            if cand_p_arm in self._arms:
+                # Never allow a stale preview entry to steal a holding arm on closed/release phases
+                # OR command a holding arm open on a non-release phase (Audit R31 B1)!
+                if not (
+                    (self._active_arm in effective_holding and cand_p_arm != self._active_arm and g_norm < 0.5)
+                    or (proj_cur_arm in effective_holding and cand_p_arm != proj_cur_arm and g_norm < 0.5)
+                    or (eff_is_release and effective_holding and cand_p_arm not in effective_holding)
+                    or (forbid_holding_arms and cand_p_arm in effective_holding)
+                ):
+                    preview_arm = cand_p_arm
+
+        primary_arm = self.select_arm_for_target(
+            pos_f,
+            rpy,
+            gripper=g_norm,
+            cur_arm=proj_cur_arm,
+            holding_arms=effective_holding,
+            grasp_rot_offsets=effective_rot_offsets,
+            tcp_pos_override=proj_tcp_override,
+            allow_jaw_symmetry=req_allow_sym,
+            allow_radial_tilt=req_allow_tilt_opt,
+            is_release=eff_is_release,
+        )
+        primary_loaded = bool(primary_arm in effective_holding)
+
+        candidate_arms: List[str] = []
+        if (
+            preview_arm is not None
+            and (not primary_loaded or preview_arm == primary_arm)
+            and (not (eff_is_release and effective_holding) or preview_arm in effective_holding)
+            and (not (forbid_holding_arms and preview_arm in effective_holding))
+        ):
+            candidate_arms.append(preview_arm)
+        if primary_arm not in candidate_arms and not (forbid_holding_arms and primary_arm in effective_holding):
+            candidate_arms.append(primary_arm)
+        if not primary_loaded and not (eff_is_release and effective_holding) and len(self._arm_order) > 1:
+            for alt_arm in self._arm_order:
+                if alt_arm not in candidate_arms and alt_arm not in effective_holding:
+                    candidate_arms.append(alt_arm)
+
+        if not candidate_arms:
+            self._last_resolved_loaded_pose = None
+            self._pre_resolve_arm_snapshot = None
+            return None
+
+        eff_plan_id: Optional[int] = (
+            int(plan_id)
+            if plan_id is not None
+            else (
+                int(preview_entry["plan_id"])
+                if (preview_entry is not None and preview_entry.get("plan_id") is not None)
+                else None
+            )
+        )
+        eff_phase_id: Optional[int] = (
+            int(phase_id)
+            if phase_id is not None
+            else (
+                int(preview_entry["phase_id"])
+                if (preview_entry is not None and preview_entry.get("phase_id") is not None)
+                else None
+            )
+        )
+        base_allow_blend = (
+            bool(allow_blend)
+            if allow_blend is not None
+            else bool(preview_entry.get("allow_blend", False)) if preview_entry is not None else False
+        )
+        base_contact_barrier = (
+            bool(preview_entry.get("is_contact_barrier", True)) if preview_entry is not None else True
+        )
+        base_explicit_ab: Optional[bool] = (
+            bool(allow_blend)
+            if allow_blend is not None
+            else (preview_entry.get("explicit_allow_blend") if preview_entry is not None else None)
+        )
+
+        def _clone_entries(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            out_list: List[Dict[str, Any]] = []
+            for it in items:
+                d_it = {}
+                for kk, vv in it.items():
+                    d_it[kk] = vv.copy() if isinstance(vv, np.ndarray) else vv
+                out_list.append(d_it)
+            return out_list
+
+        def _make_pre_resolve_snapshot() -> Tuple[
+            str,
+            Dict[str, bool],
+            List[Dict[str, Any]],
+            Optional[str],
+            Optional[np.ndarray],
+            Dict[str, Optional[np.ndarray]],
+            Dict[str, Optional[np.ndarray]],
+            List[Dict[str, Any]],
+            int,
+            int,
+            int,
+        ]:
+            return (
+                self._active_arm,
+                dict(self._arm_parking),
+                _clone_entries(self._pinned_phase_queue),
+                self._pending_closed_chain_arm,
+                self._pending_closed_chain_off.copy()
+                if self._pending_closed_chain_off is not None
+                else None,
+                {k: (v.copy() if v is not None else None) for k, v in self._last_unloaded_resolved_off.items()},
+                {k: (v.copy() if v is not None else None) for k, v in self._grasp_step_rot_offset.items()},
+                _clone_entries(self._previewed_phases),
+                int(self._active_plan_id),
+                int(self._plan_id_counter),
+                int(self._phase_id_counter),
+            )
+
+        for cand_arm in candidate_arms:
+            hold_or_rel = bool(cand_arm in effective_holding)
+            already_res_cand = bool(_already_resolved)
+            if op_type is not None:
+                cand_op_type = str(op_type).strip().lower()
+            elif preview_entry is not None and preview_entry.get("op_type") is not None:
+                cand_op_type = str(preview_entry["op_type"]).strip().lower()
+            elif eff_is_release:
+                cand_op_type = "release"
+            elif hold_or_rel and g_norm <= 0.15:
+                cand_op_type = "loaded_carry"
+            elif g_norm <= 0.15:
+                cand_op_type = "grasp_close"
+            else:
+                cand_op_type = "free_move"
+
+            if requires_holding is not None:
+                cand_req_hold = bool(requires_holding)
+            elif preview_entry is not None and "requires_holding" in preview_entry:
+                cand_req_hold = bool(preview_entry["requires_holding"])
+            else:
+                cand_req_hold = bool(cand_op_type == "loaded_carry")
+
+            # Hard loaded-carry precondition gate (Audit R31 B4): fail closed if arm does not have
+            # verified valid-encoder live holding (or pending close in the active plan chain)!
+            if cand_op_type == "loaded_carry" or cand_req_hold:
+                if cand_arm != pending_arm and not self._is_arm_holding_strict(cand_arm):
+                    continue
+
+            if hold_or_rel:
+                if already_res_cand:
+                    # Explicit internal pass from `interpolate_40hz` on an already-resolved pose:
+                    # validate strictly as-is with zero double-composition (`R @ F @ F`) (Audit R27 #908 B5).
+                    req_rpy = rpy
+                    _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                        cand_arm,
+                        pos_f,
+                        req_rpy,
+                        g_norm,
+                        allow_jaw_symmetry=False,
+                        allow_radial_tilt=False,
+                        radial_tilt_degs=(),
+                    )
+                else:
+                    req_rpy = apply_local_rot_offset_rpy(rpy, effective_rot_offsets.get(cand_arm))
+                    _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                        cand_arm,
+                        pos_f,
+                        req_rpy,
+                        g_norm,
+                        allow_jaw_symmetry=False,
+                        allow_radial_tilt=eff_loaded_tilt,
+                        radial_tilt_degs=LOADED_RADIAL_TILT_DEGS if eff_loaded_tilt else (),
+                    )
+                if (
+                    not ik_ok
+                    and (not already_res_cand)
+                    and eff_loaded_tilt
+                    and preview_entry is not None
+                    and cand_arm == preview_arm
+                    and bool(preview_entry.get("loaded", False))
+                ):
+                    p_rpy = preview_entry["achieved_rpy"]
+                    R_req_l = R.from_euler("xyz", req_rpy).as_matrix()
+                    R_pre_l = R.from_euler("xyz", p_rpy).as_matrix()
+                    tilt_ang = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_req_l.T @ R_pre_l)))
+                    if tilt_ang <= math.radians(max(LOADED_RADIAL_TILT_DEGS) + 0.5):
+                        _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                            cand_arm,
+                            pos_f,
+                            p_rpy,
+                            g_norm,
+                            allow_jaw_symmetry=False,
+                            allow_radial_tilt=False,
+                        )
+                if ik_ok:
+                    # Snapshot state strictly BEFORE popping `_previewed_phases` so any preview rejection
+                    # atomically restores `_previewed_phases` + plan counters alongside arm/queue state (Audit R30 #943 B3).
+                    self._pre_resolve_arm_snapshot = _make_pre_resolve_snapshot()
+                    popped_preview = False
+                    if preview_idx is not None and preview_idx < len(self._previewed_phases):
+                        self._previewed_phases = self._previewed_phases[preview_idx + 1 :]
+                        popped_preview = True
+                    if proj_tcp_override is not None and cand_arm in proj_tcp_override:
+                        cur_arm_pos = proj_tcp_override[cand_arm].copy()
+                        cur_arm_rpy = proj_rpy_override[cand_arm].copy() if proj_rpy_override is not None else None
+                    else:
+                        cur_arm_pos, cur_arm_R = self._get_arm_tcp_pos_and_mat(cand_arm)
+                        cur_arm_rpy = np.asarray(rot_to_euler_xyz_canonical(cur_arm_R), dtype=np.float64)
+                    pinned_e = self._pin_phase_arm(
+                        cand_arm,
+                        cur_arm_pos,
+                        pos_f,
+                        start_rpy=cur_arm_rpy,
+                        resolved_rpy=eff_rpy,
+                        start_gripper=float(
+                            preview_entry.get("start_gripper", self._last_gripper_cmd.get(cand_arm, 1.0))
+                            if preview_entry is not None
+                            else self._last_gripper_cmd.get(cand_arm, 1.0)
+                        ),
+                        gripper=g_norm,
+                        rot_offset=effective_rot_offsets.get(cand_arm),
+                        was_holding=bool(cand_arm in live_holding),
+                        planned_loaded=bool(cand_arm in effective_holding),
+                        plan_id=eff_plan_id,
+                        phase_id=eff_phase_id,
+                        op_type=cand_op_type,
+                        requires_holding=cand_req_hold,
+                        allow_blend=base_allow_blend,
+                        is_release=eff_is_release,
+                        is_contact_barrier=base_contact_barrier,
+                        explicit_allow_blend=base_explicit_ab,
+                    )
+                    if len(self._pinned_phase_queue) == 1:
+                        # Single/head phase: safe to clear direct-step repeat offset & activate owner.
+                        self._grasp_step_rot_offset[cand_arm] = None
+                        if cand_arm != self._active_arm:
+                            self._switch_active_arm(cand_arm)
+                    if g_norm >= 0.5 and cand_arm == self._pending_closed_chain_arm:
+                        self._pending_closed_chain_arm = None
+                        self._pending_closed_chain_off = None
+                    self._last_resolved_loaded_pose = (
+                        cand_arm,
+                        pos_f.copy(),
+                        np.asarray(eff_rpy, dtype=np.float64)[:3].copy(),
+                        float(g_norm),
+                        False,
+                        bool(eff_loaded_tilt),
+                        popped_preview,
+                        int(pinned_e["plan_id"]),
+                        int(pinned_e["phase_id"]),
+                    )
+                    return [
+                        float(pos_f[0]),
+                        float(pos_f[1]),
+                        float(pos_f[2]),
+                        float(eff_rpy[0]),
+                        float(eff_rpy[1]),
+                        float(eff_rpy[2]),
+                    ]
+                continue
+
+            # Unloaded closing grasp (`not holding`, `g<=0.15`) uses `UNLOADED_RADIAL_TILT_DEGS`
+            # (0 deg tried first; ergonomic reach on far-edge x=0.53-0.72m objects, 100% parity with
+            # gateway_preview; #928 §1) and latches realized `off_mat` onto `_pending_closed_chain_*`
+            # so all subsequent carried phases enforce `<=14 deg` `LOADED_RADIAL_TILT_DEGS`!
+            is_initial_close = bool(g_norm <= 0.15 and cand_op_type == "grasp_close")
+            unloaded_degs = UNLOADED_RADIAL_TILT_DEGS if eff_unloaded_tilt else ()
+            if already_res_cand:
+                _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                    cand_arm,
+                    pos_f,
+                    rpy,
+                    g_norm,
+                    allow_jaw_symmetry=False,
+                    allow_radial_tilt=False,
+                    radial_tilt_degs=(),
+                )
+            else:
+                _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                    cand_arm,
+                    pos_f,
+                    rpy,
+                    g_norm,
+                    allow_jaw_symmetry=req_allow_sym,
+                    allow_radial_tilt=eff_unloaded_tilt,
+                    radial_tilt_degs=unloaded_degs,
+                )
+            if (
+                not ik_ok
+                and (not already_res_cand)
+                and preview_entry is not None
+                and cand_arm == preview_arm
+                and (not bool(preview_entry.get("loaded", False)))
+                and (bool(preview_entry.get("allow_sym", True)) == req_allow_sym)
+                and (bool(preview_entry.get("allow_tilt", True)) == eff_unloaded_tilt)
+            ):
+                p_rpy = preview_entry["achieved_rpy"]
+                max_auth_deg = float(max(unloaded_degs)) if (eff_unloaded_tilt and unloaded_degs) else 0.0
+                max_auth_rad = math.radians(max_auth_deg + 0.5)
+                R_req_u0 = R.from_euler("xyz", rpy).as_matrix()
+                R_pre_u0 = R.from_euler("xyz", p_rpy).as_matrix()
+                axis_cos = float(np.clip(np.dot(R_req_u0[:, 2], R_pre_u0[:, 2]), -1.0, 1.0))
+                axis_tilt = float(math.acos(axis_cos))
+                so3_tilt = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_req_u0.T @ R_pre_u0)))
+                if req_allow_sym:
+                    R_req_u1 = R.from_euler("xyz", flip_parallel_jaw_180_rpy(rpy)).as_matrix()
+                    so3_tilt = min(
+                        so3_tilt,
+                        float(np.linalg.norm(_rotmat_to_rotvec_fast(R_req_u1.T @ R_pre_u0))),
+                    )
+                if (
+                    float(preview_entry.get("max_tilt_deg", max_auth_deg)) <= (max_auth_deg + 1e-6)
+                    and axis_tilt <= max_auth_rad
+                    and so3_tilt <= max_auth_rad
+                ):
+                    _, ik_ok, eff_rpy, _ = self._solve_arm_ik_for_step(
+                        cand_arm,
+                        pos_f,
+                        p_rpy,
+                        g_norm,
+                        allow_jaw_symmetry=False,
+                        allow_radial_tilt=False,
+                    )
+            if ik_ok:
+                # Snapshot state strictly BEFORE popping `_previewed_phases` so any preview rejection
+                # atomically restores `_previewed_phases` + plan counters alongside arm/queue state (Audit R30 #943 B3).
+                self._pre_resolve_arm_snapshot = _make_pre_resolve_snapshot()
+                popped_preview = False
+                if preview_idx is not None and preview_idx < len(self._previewed_phases):
+                    self._previewed_phases = self._previewed_phases[preview_idx + 1 :]
+                    popped_preview = True
+                # Record ONLY the explicit chosen IK branch transform `R_req.T @ R_eff` directly on the
+                # queued phase entry so speculative tail resolutions never overwrite an earlier phase's
+                # offset before physical closure (Audit R26 #897 B4).
+                R_req_u = R.from_euler("xyz", rpy).as_matrix()
+                R_eff_u = R.from_euler("xyz", eff_rpy).as_matrix()
+                R_off_u = R_req_u.T @ R_eff_u
+                ang_u = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_off_u)))
+                off_mat = R_off_u if ang_u > 1e-4 else None
+                if proj_tcp_override is not None and cand_arm in proj_tcp_override:
+                    cur_arm_pos = proj_tcp_override[cand_arm].copy()
+                    cur_arm_rpy = proj_rpy_override[cand_arm].copy() if proj_rpy_override is not None else None
+                else:
+                    cur_arm_pos, cur_arm_R = self._get_arm_tcp_pos_and_mat(cand_arm)
+                    cur_arm_rpy = np.asarray(rot_to_euler_xyz_canonical(cur_arm_R), dtype=np.float64)
+                pinned_e = self._pin_phase_arm(
+                    cand_arm,
+                    cur_arm_pos,
+                    pos_f,
+                    start_rpy=cur_arm_rpy,
+                    resolved_rpy=eff_rpy,
+                    start_gripper=float(
+                        preview_entry.get("start_gripper", self._last_gripper_cmd.get(cand_arm, 1.0))
+                        if preview_entry is not None
+                        else self._last_gripper_cmd.get(cand_arm, 1.0)
+                    ),
+                    gripper=g_norm,
+                    rot_offset=off_mat,
+                    was_holding=False,
+                    planned_loaded=False,
+                    plan_id=eff_plan_id,
+                    phase_id=eff_phase_id,
+                    op_type=cand_op_type,
+                    requires_holding=cand_req_hold,
+                    allow_blend=base_allow_blend,
+                    is_release=eff_is_release,
+                    is_contact_barrier=base_contact_barrier,
+                    explicit_allow_blend=base_explicit_ab,
+                )
+                if len(self._pinned_phase_queue) == 1:
+                    self._last_unloaded_resolved_off[cand_arm] = off_mat
+                    if cand_arm != self._active_arm:
+                        self._switch_active_arm(cand_arm)
+                if is_initial_close:
+                    self._pending_closed_chain_arm = cand_arm
+                    self._pending_closed_chain_off = off_mat.copy() if off_mat is not None else None
+                self._last_resolved_loaded_pose = (
+                    cand_arm,
+                    pos_f.copy(),
+                    np.asarray(eff_rpy, dtype=np.float64)[:3].copy(),
+                    float(g_norm),
+                    bool(req_allow_sym),
+                    bool(eff_unloaded_tilt),
+                    popped_preview,
+                    int(pinned_e["plan_id"]),
+                    int(pinned_e["phase_id"]),
+                )
+                return [
+                    float(pos_f[0]),
+                    float(pos_f[1]),
+                    float(pos_f[2]),
+                    float(eff_rpy[0]),
+                    float(eff_rpy[1]),
+                    float(eff_rpy[2]),
+                ]
+
+        # Candidate failed IK: leave existing `_pinned_phase_queue`, `_pending_closed_chain_*`,
+        # and per-arm offsets intact (Audit R26 #897 B1).
+        self._last_resolved_loaded_pose = None
+        self._pre_resolve_arm_snapshot = None
+        return None
+
+    def _make_blocked_step_state(
+        self, tgt_pos: np.ndarray, tgt_rpy: np.ndarray
+    ) -> ControllerStepState:
+        """Fail-closed stationary receipt (`advanced=False, ik_ok=False`, ZERO physics step & ZERO state mutation)."""
+        active = self._active_arm
+        cur_pos_b, cur_R_b = self._get_arm_tcp_pos_and_mat(active)
+        R_tgt_b = R.from_euler("xyz", tgt_rpy).as_matrix()
+        pos_err_b = float(np.linalg.norm(tgt_pos - cur_pos_b))
+        rot_err_b = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_tgt_b @ cur_R_b.T)))
+        st_b = self._backend.get_arm_state(active)
+        gw_b = float(st_b["gripper_width_m"])
+        gw_valid_b = bool(st_b.get("gripper_width_valid", True))
+        max_w_b = self._max_gripper_width_for_arm(active)
+        prev_g_b = float(self._last_gripper_cmd.get(active, 1.0))
+        exp_w_b = self._expected_unloaded_gripper_width(active, prev_g_b)
+        min_hold_w_b = (
+            float(self.empty_grasp_width)
+            if exp_w_b <= 1e-6
+            else max(float(self.empty_grasp_width), exp_w_b + 0.004)
+        )
+        hold_hint_b = bool(
+            prev_g_b <= 0.15 and gw_valid_b and (min_hold_w_b <= gw_b < (max_w_b - 0.004))
+        )
+        euler_b = rot_to_euler_xyz_canonical(cur_R_b)
+        return ControllerStepState(
+            pos_error=pos_err_b,
+            rot_error=rot_err_b,
+            force_exceeded=False,
+            gripper_width_m=gw_b,
+            tcp_pose=[
+                round(float(cur_pos_b[0]), 5),
+                round(float(cur_pos_b[1]), 5),
+                round(float(cur_pos_b[2]), 5),
+                round(float(euler_b[0]), 5),
+                round(float(euler_b[1]), 5),
+                round(float(euler_b[2]), 5),
+            ],
+            holding_object_hint=hold_hint_b,
+            max_contact_force_n=0.0,
+            advanced=False,
+            ik_ok=False,
+        )
 
     def step_controller(
-        self, target_pose: Sequence[float], gripper: float
+        self,
+        target_pose: Sequence[float],
+        gripper: float,
+        z_min: Optional[float] = None,
+        allow_jaw_symmetry: bool = False,
+        *,
+        is_release: Optional[bool] = None,
+        plan_id: Optional[int] = None,
+        phase_id: Optional[int] = None,
     ) -> ControllerStepState:
-        """Execute one closed-loop robot-only control tick toward `target_pose` + normalized `gripper`."""
+        """Execute one closed-loop robot-only control tick toward `target_pose` + normalized `gripper`.
+
+        Tracks the exact commanded `target_pose` orientation by default (`allow_jaw_symmetry=False`;
+        `resolve_reachable_pose()` / `interpolate_40hz()` already resolve optimal unloaded symmetry
+        once per phase when permitted, so `step_controller()` never silently flips a forbidden
+        `allow_jaw_symmetry=False` orientation). While an admitted plan queue is active, requires
+        explicit authorized `(plan_id, phase_id)` — missing/mismatched/unreached/unheld commands
+        return a stationary blocked receipt (`advanced=False, ik_ok=False`) with ZERO step consumption
+        and ZERO routing mutation (Audit R31 B1–B4 / #976).
+        """
+        if self._step_faulted:
+            raise RuntimeError("env_step_faulted: refusing control tick after mid-step physics/encoder fault.")
         fresh_err = self._ensure_fresh_depth_validation()
         if fresh_err is not None:
             raise RuntimeError(f"step_controller: {fresh_err}")
@@ -2422,10 +4461,11 @@ class RoboTwinHarnessEnv:
         if not math.isfinite(g_raw) or not (-0.01 <= g_raw <= 1.01):
             raise ValueError(f"step_controller gripper={g_raw!r} outside [0.0, 1.0].")
         g_norm = float(np.clip(g_raw, 0.0, 1.0))
+        z_override = None if z_min is None else float(z_min)
 
-        # Exact calibrated live support-surface floor & workcell bounds
+        # Exact calibrated planar tabletop floor & workcell bounds on requested target
         clearance_err = self.check_local_clearance(
-            float(tgt_pos[0]), float(tgt_pos[1]), float(tgt_pos[2])
+            float(tgt_pos[0]), float(tgt_pos[1]), float(tgt_pos[2]), min_z_override=z_override
         )
         if clearance_err is not None:
             raise ValueError(f"step_controller: {clearance_err}")
@@ -2442,22 +4482,141 @@ class RoboTwinHarnessEnv:
                 f"step_controller target z={float(tgt_pos[2]):.3f}m exceeds workspace_z_max={self.workspace_z_max:.3f}m."
             )
 
-        desired_arm = self.select_arm_for_target(tgt_pos, tgt_rpy, gripper=g_norm)
+        # Check episode step budget FIRST before mutating any pin queue, active-arm routing,
+        # parking flags, or grasp ownership state (Audit R30 #943 B2).
+        if int(self._sim_steps_total) >= int(self.step_lim):
+            return self._make_blocked_step_state(tgt_pos, tgt_rpy)
+
+        # Snapshot pre-step routing/pin queue so a backend budget rejection (`advanced is False`)
+        # leaves ZERO pin/routing mutations behind (Audit R30 #943 B2).
+        pre_step_active_arm = self._active_arm
+        pre_step_active_plan_id = int(self._active_plan_id)
+        pre_step_parking = dict(self._arm_parking)
+        pre_step_queue = [
+            {k: (v.copy() if isinstance(v, np.ndarray) else v) for k, v in e.items()}
+            for e in self._pinned_phase_queue
+        ]
+
+        auth_status, active_pin_entry = self._authorize_pinned_phase_step(
+            plan_id=plan_id,
+            phase_id=phase_id,
+            gripper=g_norm,
+        )
+        if auth_status == "blocked":
+            self._active_arm = pre_step_active_arm
+            self._active_plan_id = pre_step_active_plan_id
+            self._arm_parking = pre_step_parking
+            self._pinned_phase_queue = pre_step_queue
+            return self._make_blocked_step_state(tgt_pos, tgt_rpy)
+        if auth_status == "ok" and active_pin_entry is not None:
+            desired_arm = str(active_pin_entry["arm"])
+        else:
+            desired_arm = self.select_arm_for_target(
+                tgt_pos,
+                tgt_rpy,
+                gripper=g_norm,
+                allow_jaw_symmetry=bool(allow_jaw_symmetry),
+                allow_radial_tilt=False,
+                is_release=is_release,
+            )
+            # Hard payload preservation on direct unqueued steps (Audit R31 B1)
+            if (is_release is False) and g_norm >= 0.5 and self._is_arm_carrying_payload(desired_arm):
+                return self._make_blocked_step_state(tgt_pos, tgt_rpy)
         if desired_arm != self._active_arm:
             self._switch_active_arm(desired_arm)
         active = self._active_arm
 
-        cur_q_act = self._backend.get_arm_state(active)["qpos"]
-        q_des, ik_ok, eff_rpy = self._solve_arm_ik_for_step(active, tgt_pos, tgt_rpy, g_norm)
+        # Snapshot pre-step grasp/release ownership BEFORE mutating _last_gripper_cmd (prevents
+        # 180-deg or tilt twist on grasp tick-2 and release tick-1!).
+        prev_g_cmd = float(self._last_gripper_cmd.get(active, 1.0))
+        was_holding = self._is_arm_holding(active)
+        hold_or_rel_pre = bool(was_holding or self._holding_or_releasing.get(active, False))
+        # When executing an already-resolved pinned phase entry, `tgt_rpy` already includes its
+        # resolved carry orientation (never double-compose `_grasp_step_rot_offset`).
+        pin_carries_resolved_rpy = False
+        if active_pin_entry is not None and active_pin_entry.get("rpy") is not None:
+            R_in_st = R.from_euler("xyz", tgt_rpy).as_matrix()
+            R_pin_st = R.from_euler("xyz", active_pin_entry["rpy"]).as_matrix()
+            if float(np.linalg.norm(_rotmat_to_rotvec_fast(R_in_st @ R_pin_st.T))) <= 0.12:
+                pin_carries_resolved_rpy = True
+        eff_in_rpy = (
+            apply_local_rot_offset_rpy(tgt_rpy, self._grasp_step_rot_offset.get(active))
+            if (hold_or_rel_pre and not pin_carries_resolved_rpy)
+            else tgt_rpy
+        )
 
-        # Transactional command preparation: on failed IK, hold both joints AND previous safe gripper
-        # command (never release/close or park idle arm on a rejected IK command).
+        cur_q_act = np.asarray(self._backend.get_arm_state(active)["qpos"], dtype=np.float64)
+        if cur_q_act.size < 6 or not np.all(np.isfinite(cur_q_act[:6])):
+            self._step_faulted = True
+            raise RuntimeError(f"non_finite_joint_encoder_state: {active}_arm qpos={cur_q_act!r}.")
+
+        step_allow_sym = bool(allow_jaw_symmetry and not hold_or_rel_pre)
+        q_des, ik_ok, eff_rpy, chosen_flipped = self._solve_arm_ik_for_step(
+            active,
+            tgt_pos,
+            eff_in_rpy,
+            g_norm,
+            allow_jaw_symmetry=step_allow_sym,
+            allow_radial_tilt=False,
+        )
+
+        # Transactional command preparation + post-clipped actual FK TCP floor verification:
+        # if a curved joint-space arc dips slightly below z_floor while tgt_pos itself is legal,
+        # re-project cleanly along a half-step or +2.5mm-lifted IK target (STILL strictly verifying
+        # check_local_clearance on the exact committed FK TCP before accepting!).
         if ik_ok:
-            q_cmd = cur_q_act + np.clip(q_des - cur_q_act, -self.max_joint_step_rad, self.max_joint_step_rad)
-            g_cmd_eff = g_norm
+            q_cand = cur_q_act + np.clip(q_des - cur_q_act, -self.max_joint_step_rad, self.max_joint_step_rad)
+            p_cmd_f = self._fk_tcp_pos_frame(active, q_cand)
+            if self.check_local_clearance(
+                float(p_cmd_f[0]), float(p_cmd_f[1]), float(p_cmd_f[2]), min_z_override=z_override
+            ) is None:
+                q_cmd = q_cand
+                g_cmd_eff = g_norm
+            else:
+                accepted_reproj = False
+                eff_floor_z = float(self.z_table_safe)
+                if z_override is not None and math.isfinite(z_override):
+                    eff_floor_z = max(eff_floor_z, z_override)
+                for cand_try in (
+                    cur_q_act + 0.5 * np.clip(q_des - cur_q_act, -self.max_joint_step_rad, self.max_joint_step_rad),
+                ):
+                    p_try = self._fk_tcp_pos_frame(active, cand_try)
+                    if self.check_local_clearance(
+                        float(p_try[0]), float(p_try[1]), float(p_try[2]), min_z_override=z_override
+                    ) is None:
+                        q_cmd = cand_try
+                        g_cmd_eff = g_norm
+                        accepted_reproj = True
+                        break
+                if not accepted_reproj and float(tgt_pos[2]) < eff_floor_z + 0.004:
+                    lifted_pos = np.array([float(tgt_pos[0]), float(tgt_pos[1]), eff_floor_z + 0.0025], dtype=np.float64)
+                    q_lift, ok_lift, eff_lift_rpy, lift_flipped = self._solve_arm_ik_for_step(
+                        active,
+                        lifted_pos,
+                        eff_in_rpy,
+                        g_norm,
+                        allow_jaw_symmetry=step_allow_sym,
+                        allow_radial_tilt=False,
+                    )
+                    if ok_lift:
+                        q_try2 = cur_q_act + np.clip(q_lift - cur_q_act, -self.max_joint_step_rad, self.max_joint_step_rad)
+                        p_try2 = self._fk_tcp_pos_frame(active, q_try2)
+                        if self.check_local_clearance(
+                            float(p_try2[0]), float(p_try2[1]), float(p_try2[2]), min_z_override=z_override
+                        ) is None:
+                            q_cmd = q_try2
+                            eff_rpy = eff_lift_rpy
+                            chosen_flipped = lift_flipped
+                            g_cmd_eff = g_norm
+                            accepted_reproj = True
+                if not accepted_reproj:
+                    ik_ok = False
+                    q_cmd = cur_q_act.copy()
+                    # Hold previous gripper command on IK failure (never drop held object mid-air!).
+                    g_cmd_eff = prev_g_cmd
         else:
             q_cmd = cur_q_act.copy()
-            g_cmd_eff = float(self._last_gripper_cmd.get(active, 1.0))
+            g_cmd_eff = prev_g_cmd
 
         arm_targets: Dict[str, Tuple[np.ndarray, float]] = {active: (q_cmd, g_cmd_eff)}
         pending_idle_updates: Dict[str, Tuple[np.ndarray, float, Optional[bool]]] = {}
@@ -2465,22 +4624,54 @@ class RoboTwinHarnessEnv:
         for key in self._arm_order:
             if key == active:
                 continue
-            cur_q_idle = self._backend.get_arm_state(key)["qpos"]
-            if ik_ok and self._arm_parking.get(key, False) and not self._is_arm_holding(key):
+            cur_q_idle = np.asarray(self._backend.get_arm_state(key)["qpos"], dtype=np.float64)
+            if cur_q_idle.size < 6 or not np.all(np.isfinite(cur_q_idle[:6])):
+                self._step_faulted = True
+                raise RuntimeError(f"non_finite_joint_encoder_state: {key}_arm qpos={cur_q_idle!r}.")
+            if ik_ok and self._arm_parking.get(key, False) and not self._is_arm_carrying_payload(key):
                 home_q = self._arms[key]["init_qpos"]
                 diff = home_q - cur_q_idle
                 q_idle = cur_q_idle + np.clip(diff, -self.max_joint_step_rad, self.max_joint_step_rad)
-                park_done = bool(float(np.max(np.abs(home_q - q_idle))) < 0.02)
-                arm_targets[key] = (q_idle, 1.0)
-                pending_idle_updates[key] = (q_idle.copy(), 1.0, False if park_done else None)
+                p_idle_f = self._fk_tcp_pos_frame(key, q_idle)
+                if self.check_local_clearance(
+                    float(p_idle_f[0]), float(p_idle_f[1]), float(p_idle_f[2]), min_z_override=z_override
+                ) is None:
+                    park_done = bool(float(np.max(np.abs(home_q - q_idle))) < 0.02)
+                    arm_targets[key] = (q_idle, 1.0)
+                    pending_idle_updates[key] = (q_idle.copy(), 1.0, False if park_done else None)
+                else:
+                    q_hold = self._last_target_qpos.get(key, cur_q_idle)
+                    g_hold = float(self._last_gripper_cmd.get(key, 1.0))
+                    arm_targets[key] = (q_hold, g_hold)
             else:
+                if self._is_arm_carrying_payload(key):
+                    self._arm_parking[key] = False
                 q_hold = self._last_target_qpos.get(key, cur_q_idle)
                 g_hold = float(self._last_gripper_cmd.get(key, 1.0))
                 arm_targets[key] = (q_hold, g_hold)
 
-        advanced = self._backend.apply_joint_targets(arm_targets)
-        if advanced is not False:
-            self._sim_steps_total += 1
+        # Pre-step reservation BEFORE physics invocation so mid-step faults never leave uncounted
+        # physics steps or desync `_sim_steps_total` from `take_action_cnt` (Audit R16 #615).
+        gw_pre_by_arm: Dict[str, float] = {
+            k: float(self._backend.get_arm_state(k)["gripper_width_m"]) for k in self._arm_order
+        }
+        self._sim_steps_total += 1
+        try:
+            advanced_raw = self._backend.apply_joint_targets(arm_targets)
+        except BaseException:
+            self._step_faulted = True
+            raise
+        advanced = bool(advanced_raw is not False)
+        if not advanced:
+            self._sim_steps_total -= 1
+            self._active_arm = pre_step_active_arm
+            self._active_plan_id = pre_step_active_plan_id
+            self._arm_parking = pre_step_parking
+            self._pinned_phase_queue = pre_step_queue
+            active_pin_entry = None
+            active = self._active_arm
+
+        if advanced:
             # Commit controller bookkeeping strictly after actuator acknowledgement
             self._last_target_qpos[active] = q_cmd.copy()
             self._last_gripper_cmd[active] = g_cmd_eff
@@ -2489,33 +4680,278 @@ class RoboTwinHarnessEnv:
                 self._last_gripper_cmd[key] = g_i
                 if park_flag is not None:
                     self._arm_parking[key] = park_flag
+            # Clear `_last_resolved_loaded_pose` once this OTG step actually executes that resolved pose.
+            if self._last_resolved_loaded_pose is not None:
+                lr_a, lr_p, _, lr_g, _, _, _, _, _ = self._last_resolved_loaded_pose
+                if (
+                    lr_a == active
+                    and float(np.linalg.norm(tgt_pos - lr_p)) <= 0.005
+                    and abs(g_norm - float(lr_g)) <= 0.15
+                ):
+                    self._last_resolved_loaded_pose = None
 
         new_pos, new_R = self._get_arm_tcp_pos_and_mat(active)
         R_des = R.from_euler("xyz", eff_rpy).as_matrix()
         pos_error = float(np.linalg.norm(tgt_pos - new_pos))
-        rot_error = float(np.linalg.norm(R.from_matrix(R_des @ new_R.T).as_rotvec()))
+        rot_error = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_des @ new_R.T)))
         st_post = self._backend.get_arm_state(active)
         gw = float(st_post["gripper_width_m"])
         gw_valid = bool(st_post.get("gripper_width_valid", True))
         max_w = self._max_gripper_width_for_arm(active)
+        if advanced:
+            self._last_gripper_delta_m[active] = abs(gw - gw_pre_by_arm.get(active, gw))
+            for key in self._arm_order:
+                if key == active:
+                    continue
+                gw_k = float(self._backend.get_arm_state(key)["gripper_width_m"])
+                self._last_gripper_delta_m[key] = abs(gw_k - gw_pre_by_arm.get(key, gw_k))
+        exp_w_act = self._expected_unloaded_gripper_width(active, g_cmd_eff)
+        min_hold_w_act = (
+            float(self.empty_grasp_width)
+            if exp_w_act <= 1e-6
+            else max(float(self.empty_grasp_width), exp_w_act + 0.004)
+        )
+        holding_hint = bool(
+            g_cmd_eff <= 0.15 and gw_valid and (min_hold_w_act <= gw < (max_w - 0.004))
+        )
 
-        # Pure robot-only proprioceptive joint-stall & tracking-lag detector (zero simulator contact oracle)
-        post_q_act = st_post["qpos"]
+        # Latch exact SO(3) grasp offset strictly from the EXPLICIT CHOSEN IK BRANCH TRANSFORM
+        # (exact I when unflipped/untilted, diag(-1,-1,1) when 180-deg flipped, or resolver's explicit
+        # tilt transform — NEVER from transient servo/interpolation tracking error `new_R`!).
+        if advanced:
+            if g_cmd_eff <= 0.15:
+                jaw_settled_now = bool(
+                    gw_valid
+                    and (
+                        float(self._last_gripper_delta_m.get(active, float("inf"))) < 0.0015
+                        or gw < min_hold_w_act
+                    )
+                )
+                if active == self._pending_closed_chain_arm and jaw_settled_now:
+                    # Physical grip settled (either verified holding or empty): hand over ownership cleanly.
+                    self._pending_closed_chain_arm = None
+                    self._pending_closed_chain_off = None
+                if gw_valid and gw < min_hold_w_act:
+                    # Verified empty closed jaws (push/click pose, no held payload): clear payload locks.
+                    self._holding_or_releasing[active] = False
+                    self._grasp_rot_offset[active] = None
+                    self._grasp_step_rot_offset[active] = None
+                elif (not hold_or_rel_pre) and (
+                    holding_hint or (prev_g_cmd >= 0.5 and (not gw_valid or gw >= min_hold_w_act))
+                ):
+                    step_branch_off = np.diag([-1.0, -1.0, 1.0]) if (ik_ok and chosen_flipped) else None
+                    # Latch strictly from the active closing phase's own queued entry when pinned
+                    # so speculative tail resolutions can never overwrite this grasp's offset (Audit R26 #897 B4).
+                    if active_pin_entry is not None and str(active_pin_entry["arm"]) == active:
+                        base_res_off = active_pin_entry.get("rot_offset")
+                    else:
+                        base_res_off = self._last_unloaded_resolved_off.get(active)
+                    if base_res_off is not None and step_branch_off is not None:
+                        R_comp = base_res_off @ step_branch_off
+                        comp_ang = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_comp)))
+                        self._grasp_rot_offset[active] = R_comp if comp_ang > 1e-4 else None
+                    elif base_res_off is not None:
+                        self._grasp_rot_offset[active] = base_res_off.copy()
+                    else:
+                        self._grasp_rot_offset[active] = step_branch_off.copy() if step_branch_off is not None else None
+                    self._grasp_step_rot_offset[active] = (
+                        step_branch_off.copy() if step_branch_off is not None else None
+                    )
+                    self._holding_or_releasing[active] = True
+            elif g_cmd_eff >= 0.5:
+                # Release transition: keep orientation & payload lock until physical finger encoders confirm
+                # the jaws reached calibrated open aperture (or empty-closed), preventing twist-on-release
+                # or premature open-gripper parking!
+                exp_open_w = self._expected_unloaded_gripper_width(active, g_cmd_eff)
+                fingers_released = bool(
+                    (
+                        gw_valid
+                        and (
+                            gw >= (max_w - 0.010)
+                            or abs(gw - exp_open_w) <= 0.010
+                            or gw < self.empty_grasp_width
+                        )
+                    )
+                    or ((not gw_valid) and prev_g_cmd >= 0.5)
+                )
+                if fingers_released:
+                    self._holding_or_releasing[active] = False
+                    self._grasp_rot_offset[active] = None
+                    self._grasp_step_rot_offset[active] = None
+                    self._last_unloaded_resolved_off[active] = None
+                    if active == self._pending_closed_chain_arm:
+                        # Do NOT clear `_pending_closed_chain_*` on a preceding open `approach` tick while a
+                        # queued closing phase (`gripper <= 0.15`) is still pending in `_pinned_phase_queue` (Audit R27 #908 B4)!
+                        has_pending_close = any(
+                            str(qe["arm"]) == active
+                            and qe.get("gripper") is not None
+                            and float(qe["gripper"]) <= 0.15
+                            for qe in self._pinned_phase_queue
+                        )
+                        if not has_pending_close:
+                            self._pending_closed_chain_arm = None
+                            self._pending_closed_chain_off = None
+
+        # Mark pinned head phase `reached=True` STRICTLY POST-ACTUATION, requiring BOTH `advanced`
+        # AND `ik_ok` AND commanded setpoint arrival (`<=1mm / 0.02 rad / 0.02 grip`) AND measured
+        # encoder FK convergence (`<=15mm / 0.25 rad`) AND calibrated jaw settlement (Audit R30 #943 B2).
+        if (
+            advanced
+            and ik_ok
+            and active_pin_entry is not None
+            and self._pinned_phase_queue
+            and self._pinned_phase_queue[0] is active_pin_entry
+            and str(active_pin_entry["arm"]) == active
+        ):
+            # If this planned-loaded phase started with a live held payload, require live holding until completion!
+            if (
+                bool(active_pin_entry.get("planned_loaded", False))
+                and g_cmd_eff <= 0.15
+                and was_holding
+            ):
+                active_pin_entry["live_holding_required"] = True
+            cmd_pos_err = float(np.linalg.norm(tgt_pos - active_pin_entry["p1"]))
+            seg_len_h = float(np.linalg.norm(active_pin_entry["p1"] - active_pin_entry["p0"]))
+            pos_tol_h = min(0.001, 0.25 * seg_len_h) if seg_len_h > 1e-6 else 0.001
+            pin_rpy = active_pin_entry.get("rpy")
+            pin_start_rpy = active_pin_entry.get("start_rpy")
+            if pin_rpy is not None:
+                R_tgt_pin = R.from_euler("xyz", tgt_rpy).as_matrix()
+                R_pin_goal = R.from_euler("xyz", pin_rpy).as_matrix()
+                cmd_rot_err = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_tgt_pin @ R_pin_goal.T)))
+                fk_rot_err = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_pin_goal @ new_R.T)))
+                if pin_start_rpy is not None:
+                    R_pin_start = R.from_euler("xyz", pin_start_rpy).as_matrix()
+                    rot_span_h = float(np.linalg.norm(_rotmat_to_rotvec_fast(R_pin_start @ R_pin_goal.T)))
+                else:
+                    rot_span_h = 0.0
+            else:
+                cmd_rot_err = 0.0
+                fk_rot_err = rot_error
+                rot_span_h = 0.0
+            rot_tol_h = min(0.02, 0.25 * rot_span_h) if rot_span_h > 1e-6 else 0.02
+            pin_g = active_pin_entry.get("gripper")
+            pin_sg = active_pin_entry.get("start_gripper")
+            cmd_grip_err = 0.0 if pin_g is None else abs(float(g_cmd_eff) - float(pin_g))
+            g_span_h = abs(float(pin_g) - float(pin_sg)) if (pin_g is not None and pin_sg is not None) else 0.0
+            grip_tol_h = min(0.02, 0.25 * g_span_h) if g_span_h > 1e-6 else 0.02
+            fk_pos_err = float(np.linalg.norm(active_pin_entry["p1"] - new_pos))
+            exp_pin_w = self._expected_unloaded_gripper_width(active, g_cmd_eff)
+            jaw_dw = float(self._last_gripper_delta_m.get(active, float("inf")))
+            need_live_hold = bool(
+                str(active_pin_entry.get("op_type", "")) == "loaded_carry"
+                or active_pin_entry.get("requires_holding", False)
+                or active_pin_entry.get("was_holding", False)
+                or active_pin_entry.get("live_holding_required", False)
+            )
+            # Fail-closed finger-encoder settlement (Audit R31 B4): invalid width NEVER satisfies
+            # jaw settlement or carry completion!
+            if not gw_valid:
+                jaw_settled = False
+            elif g_cmd_eff <= 0.15:
+                if need_live_hold:
+                    jaw_settled = bool(self._is_arm_holding_strict(active))
+                else:
+                    jaw_settled = bool(
+                        jaw_dw < 0.0015 or (exp_pin_w <= 1e-6 and gw <= self.empty_grasp_width)
+                    )
+            elif g_cmd_eff >= 0.85:
+                jaw_settled = bool(gw >= max(self.empty_grasp_width, exp_pin_w - 0.010))
+            else:
+                jaw_settled = bool(
+                    abs(gw - exp_pin_w) <= 0.008 or (jaw_dw < 0.0015 and g_cmd_eff < prev_g_cmd)
+                )
+            if (
+                cmd_pos_err <= pos_tol_h
+                and cmd_rot_err <= rot_tol_h
+                and cmd_grip_err <= grip_tol_h
+                and fk_pos_err <= 0.015
+                and fk_rot_err <= 0.25
+                and jaw_settled
+            ):
+                active_pin_entry["reached"] = True
+            # Explicit free-space non-contact corner-blend readiness (Audit R31 B2 / #976):
+            # allowed STRICTLY when `allow_blend=True`, valid settled jaws, constant start-to-target-to-next
+            # aperture, identical `requires_holding` (with live strict holding verified when carrying),
+            # same plan & arm, and measured FK within `<=25mm / 0.25 rad` of head goal!
+            if (
+                bool(active_pin_entry.get("allow_blend", False))
+                and len(self._pinned_phase_queue) >= 2
+                and gw_valid
+                and jaw_settled
+            ):
+                nxt_p = self._pinned_phase_queue[1]
+                same_plan = active_pin_entry.get("plan_id") == nxt_p.get("plan_id")
+                same_arm = str(nxt_p.get("arm", "")) == active
+                ng = nxt_p.get("gripper")
+                const_jaw = (
+                    pin_sg is not None
+                    and pin_g is not None
+                    and ng is not None
+                    and abs(float(pin_sg) - float(pin_g)) <= 1e-3
+                    and abs(float(pin_g) - float(ng)) <= 1e-3
+                    and bool(active_pin_entry.get("requires_holding", False))
+                    == bool(nxt_p.get("requires_holding", False))
+                )
+                hold_ok = (
+                    not bool(active_pin_entry.get("requires_holding", False))
+                    or self._is_arm_holding_strict(active)
+                )
+                if same_plan and same_arm and const_jaw and hold_ok:
+                    n_seg = float(np.linalg.norm(nxt_p["p1"] - nxt_p["p0"]))
+                    n_sr, n_er = nxt_p.get("start_rpy"), nxt_p.get("rpy")
+                    if n_sr is not None and n_er is not None:
+                        n_rot = float(
+                            np.linalg.norm(
+                                _rotmat_to_rotvec_fast(
+                                    R.from_euler("xyz", n_sr).as_matrix()
+                                    @ R.from_euler("xyz", n_er).as_matrix().T
+                                )
+                            )
+                        )
+                    else:
+                        n_rot = 0.0
+                    blend_pos_tol = min(0.018, 0.25 * n_seg) if n_seg > 1e-6 else pos_tol_h
+                    blend_rot_tol = min(0.14, 0.25 * n_rot) if n_rot > 1e-6 else rot_tol_h
+                    if (
+                        cmd_pos_err <= blend_pos_tol
+                        and cmd_rot_err <= blend_rot_tol
+                        and cmd_grip_err <= grip_tol_h
+                        and fk_pos_err <= 0.025
+                        and fk_rot_err <= 0.25
+                    ):
+                        active_pin_entry["blend_ready"] = True
+        if advanced and ik_ok:
+            self._last_step_cmd_pos = tgt_pos.copy()
+
+        # Pure robot-only proprioceptive joint-stall & scaled tracking-lag detector (zero contact oracle)
+        post_q_act = np.asarray(st_post["qpos"], dtype=np.float64)
+        if post_q_act.size < 6 or not np.all(np.isfinite(post_q_act[:6])):
+            self._step_faulted = True
+            raise RuntimeError(f"non_finite_joint_encoder_state: post-step {active}_arm qpos={post_q_act!r}.")
         cmd_delta = float(np.linalg.norm(q_cmd - cur_q_act))
         actual_delta = float(np.linalg.norm(post_q_act - cur_q_act))
         track_err_rad = float(np.linalg.norm(q_cmd - post_q_act))
-        if advanced is not False and ik_ok and cmd_delta > 0.02 and actual_delta < 0.004:
+        if advanced and ik_ok and cmd_delta > 0.02 and actual_delta < 0.004:
             self._stall_ticks[active] = int(self._stall_ticks.get(active, 0)) + 1
         else:
             self._stall_ticks[active] = 0
-        # Normalized proprioceptive effort proxy (tracks both instantaneous lag and sustained encoder stall)
-        est_effort = float(track_err_rad * 400.0 + self._stall_ticks[active] * 100.0)
-        force_exceeded = bool(
-            (track_err_rad > 0.14 and pos_error > 0.025)
-            or self._stall_ticks[active] >= 4
+        lag_thresh_rad = max(0.22, 0.90 * float(self.max_joint_step_rad))
+        if advanced and ik_ok and track_err_rad > lag_thresh_rad and pos_error > 0.030:
+            self._lag_ticks[active] = int(self._lag_ticks.get(active, 0)) + 1
+        else:
+            self._lag_ticks[active] = 0
+        # Physically scaled ALOHA ARX-5 proprioceptive effort proxy (~75 N/rad effective Cartesian
+        # stiffness: free-space PD lag stays <12N, gentle stall ticks 1..3 report sub-limit
+        # contact in [12, 40)N, and hard stall>=4 or sustained lag>=2 exceeds 40N with force_exceeded=True).
+        est_effort = float(
+            track_err_rad * 75.0
+            + self._stall_ticks[active] * 9.0
+            + self._lag_ticks[active] * 15.0
         )
-        holding_hint = bool(
-            g_cmd_eff < 0.5 and (not gw_valid or (self.empty_grasp_width <= gw < (max_w - 0.004)))
+        force_exceeded = bool(
+            self._lag_ticks[active] >= 2
+            or self._stall_ticks[active] >= 4
         )
 
         euler_new = rot_to_euler_xyz_canonical(new_R)
@@ -2536,6 +4972,8 @@ class RoboTwinHarnessEnv:
             tcp_pose=tcp_list,
             holding_object_hint=holding_hint,
             max_contact_force_n=est_effort,
+            advanced=bool(advanced),
+            ik_ok=bool(ik_ok),
         )
 
     # ------------------------------------------------------------------
@@ -2543,14 +4981,15 @@ class RoboTwinHarnessEnv:
     # ------------------------------------------------------------------
     def evaluate_task_outcome(self) -> Dict[str, Any]:
         """Strictly external official RoboTwin evaluator hook (NEVER called inside policy/control)."""
+        if self._step_faulted:
+            raise RuntimeError(
+                "env_step_faulted: refusing external outcome evaluation after mid-step physics/encoder fault."
+            )
         return dict(self._backend.evaluate_external_outcome())
 
     def check_success(self) -> bool:
         """Strictly external official RoboTwin binary success predicate (NEVER called by policy)."""
-        try:
-            return bool(self.evaluate_task_outcome().get("success", False))
-        except Exception:
-            return False
+        return bool(self.evaluate_task_outcome()["success"])
 
     def get_scene_entities(self) -> List[Dict[str, Any]]:
         """Always forbidden: RoboTwinHarnessEnv runs strictly with `allow_sim_oracle=False`."""

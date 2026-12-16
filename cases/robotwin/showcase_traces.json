@@ -1,0 +1,126 @@
+{
+  "benchmark": "RoboTwin 2.0 (Dual-Arm ALOHA-AgileX, SAPIEN, Strict External Post-Return Grading)",
+  "allow_sim_oracle": false,
+  "grading_note": "Strictly grades check_success() once after policy returns with actuation revoked; conservatively stricter on 3 transient press-and-lift tasks than official BaseTask.take_action() mid-step latching.",
+  "verified_runs": {
+    "astra_32ep_peak": {
+      "episodes": 32,
+      "solved": 17,
+      "cr_pct": 53.12,
+      "avg_wall_s": 37.44,
+      "p50_wall_s": 16.01,
+      "succ_wall_s": 27.93,
+      "distinct_tasks_solved_overall": 17
+    },
+    "astra_48ep_scaled": {
+      "episodes": 48,
+      "solved": 19,
+      "cr_pct": 39.58
+    },
+    "deepseek_32ep_peak": {
+      "episodes": 32,
+      "solved": 16,
+      "cr_pct": 50.0,
+      "p50_wall_s": 27.2,
+      "succ_wall_s": 27.81
+    }
+  },
+  "traces": [
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "place_object_scale",
+      "suite": "RoboTwin 2.0",
+      "instruction": "use one arm to grab the object and put it on the scale",
+      "success": true,
+      "official_score": null,
+      "wall_s": 4.55,
+      "total_turns": 1,
+      "sim_steps": 138,
+      "note": "4.55s sub-5s dual-arm placement onto scale",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "move_can_pot",
+      "suite": "RoboTwin 2.0",
+      "instruction": "there is a can and a pot on the table, use one arm to pick up the can and move it to beside the pot",
+      "success": true,
+      "official_score": null,
+      "wall_s": 5.28,
+      "total_turns": 1,
+      "sim_steps": 131,
+      "note": "5.28s dual-arm can-to-pot transfer",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "place_container_plate",
+      "suite": "RoboTwin 2.0",
+      "instruction": "place the container onto the plate",
+      "success": true,
+      "official_score": null,
+      "wall_s": 5.39,
+      "total_turns": 1,
+      "sim_steps": 142,
+      "note": "5.39s container-to-plate placement",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "press_stapler",
+      "suite": "RoboTwin 2.0",
+      "instruction": "Use one arm to press the stapler.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 7.42,
+      "total_turns": 2,
+      "sim_steps": 77,
+      "note": "7.42s compliant contact stapler press",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "place_object_scale",
+      "suite": "RoboTwin 2.0",
+      "instruction": "use one arm to grab the object and put it on the scale",
+      "success": true,
+      "official_score": null,
+      "wall_s": 7.64,
+      "total_turns": 2,
+      "sim_steps": 135,
+      "note": "7.64s DeepSeek dual-arm placement",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboTwin 2.0",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "stack_bowls_two",
+      "suite": "RoboTwin 2.0",
+      "instruction": "stack the two bowls on top of each other",
+      "success": true,
+      "official_score": null,
+      "wall_s": 11.4,
+      "total_turns": 2,
+      "sim_steps": 160,
+      "note": "11.40s DeepSeek dual-bowl stacking",
+      "turns": []
+    }
+  ]
+}

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import datetime
 import inspect
 import json
@@ -51,6 +52,42 @@ from hud_renderer import HUDRecorder
 # Ablation Presets (controlled identical init states)
 # ---------------------------------------------------------------------------
 
+OFFICIAL_LIBERO_SUITE_MAX_STEPS: Dict[str, int] = {
+    "libero_spatial": 220,
+    "libero_object": 280,
+    "libero_goal": 300,
+    "libero_10": 520,
+    "libero_90": 400,
+}
+OFFICIAL_LIBERO_SUITE_NUM_TASKS: Dict[str, int] = {
+    "libero_spatial": 10,
+    "libero_object": 10,
+    "libero_goal": 10,
+    "libero_10": 10,
+    "libero_90": 90,
+}
+
+
+def official_num_tasks_for_suite(suite_name: str) -> int:
+    """Return official LIBERO per-suite task count; raises ValueError on unknown suite."""
+    key = str(suite_name).strip().lower()
+    if key not in OFFICIAL_LIBERO_SUITE_NUM_TASKS:
+        raise ValueError(
+            f"Unknown LIBERO suite {suite_name!r}; expected one of {sorted(OFFICIAL_LIBERO_SUITE_NUM_TASKS)}"
+        )
+    return int(OFFICIAL_LIBERO_SUITE_NUM_TASKS[key])
+
+
+def official_max_steps_for_suite(suite_name: str) -> int:
+    """Return official LIBERO per-suite action-step horizon (20 Hz sim steps); raises on unknown suite."""
+    key = str(suite_name).strip().lower()
+    if key not in OFFICIAL_LIBERO_SUITE_MAX_STEPS:
+        raise ValueError(
+            f"Unknown LIBERO suite {suite_name!r}; expected one of {sorted(OFFICIAL_LIBERO_SUITE_MAX_STEPS)}"
+        )
+    return int(OFFICIAL_LIBERO_SUITE_MAX_STEPS[key])
+
+
 def _make_harness_config(**kwargs: Any) -> HarnessConfig:
     """Filter kwargs against current HarnessConfig signature for clean forward/backward compat."""
     sig = inspect.signature(HarnessConfig)
@@ -59,12 +96,44 @@ def _make_harness_config(**kwargs: Any) -> HarnessConfig:
 
 
 def build_ablation_config(
+    condition: str,
+    *,
+    max_turns: int = 25,
+    max_tokens: int = 1000,
+    enable_midflight_hotswap: bool = False,
+    enable_rtc_handover: bool = False,
+    enable_proprio_stream_feed: bool = False,
+    loop_mode: str = "streaming_v4",
+    max_sim_steps: Optional[int] = None,
+    verbose: bool = False,
+) -> HarnessConfig:
+    cfg = _build_ablation_config_inner(
+        condition,
+        max_turns=max_turns,
+        max_tokens=max_tokens,
+        enable_midflight_hotswap=enable_midflight_hotswap,
+        enable_rtc_handover=enable_rtc_handover,
+        enable_proprio_stream_feed=enable_proprio_stream_feed,
+        loop_mode=loop_mode,
+        max_sim_steps=max_sim_steps,
+        verbose=verbose,
+    )
+    if max_sim_steps is not None and int(max_sim_steps) > 0:
+        if hasattr(cfg, "max_sim_steps"):
+            cfg.max_sim_steps = int(max_sim_steps)
+    return cfg
+
+
+def _build_ablation_config_inner(
     name: str,
     *,
     max_turns: int = 25,
     max_tokens: int = 1000,
     enable_midflight_hotswap: bool = False,
+    enable_rtc_handover: bool = False,
+    enable_proprio_stream_feed: bool = False,
     loop_mode: str = "streaming_v4",
+    max_sim_steps: Optional[int] = None,
     verbose: bool = False,
 ) -> HarnessConfig:
     """Return a HarnessConfig for a named benchmark/ablation preset."""
@@ -149,6 +218,8 @@ def build_ablation_config(
             enable_otg_servo=True,
             enable_midflight_hotswap=enable_midflight_hotswap,
             enable_async_3clock=use_async_3clock,
+            enable_rtc_handover=enable_rtc_handover,
+            enable_proprio_stream_feed=enable_proprio_stream_feed,
             max_phases_per_turn=16,
             max_tokens=max_tokens,
             force_effort=None,
@@ -277,6 +348,126 @@ def check_resource_guard_or_abort(snapshot: Dict[str, Any]) -> None:
         )
 
 
+_VISION_IDENTITY_KEYS = (
+    "model", "model_id", "checkpoint", "weights_sha256", "config_sha256", "server_code_sha256",
+    "version", "backend", "dtype", "roi_input_size", "roi_cuda_graph", "vision_model",
+)
+_VISION_MODEL_KEYS = ("model", "model_id", "checkpoint", "weights_sha256", "vision_model")
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
+
+
+def compute_local_vision_server_sha256() -> str:
+    import hashlib
+
+    return hashlib.sha256((SRC_DIR / "vision_server.py").read_bytes()).hexdigest()
+
+
+def query_vision_server_identity(vision_url: str, timeout_s: float = 3.0) -> Dict[str, Any]:
+    """Fetch strict 64-hex attested model/weights/config/code identity + raw identity_sha256 from /health."""
+    import hashlib
+
+    url = str(vision_url).rstrip("/") + "/health"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout_s) as resp:
+            if not (200 <= resp.status < 300):
+                return {"status": "unreachable"}
+            raw = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(raw, dict):
+            return {"status": "invalid_health_payload"}
+        if raw.get("ok") is not True or raw.get("ready") is not True:
+            return {"status": "not_ready"}
+        if not isinstance(raw.get("model"), str) or not raw["model"].strip():
+            return {"status": "invalid_health_payload"}
+        if not isinstance(raw.get("dtype"), str) or not raw["dtype"].strip():
+            return {"status": "invalid_health_payload"}
+        roi_sz = raw.get("roi_input_size")
+        if isinstance(roi_sz, bool) or not isinstance(roi_sz, int) or roi_sz <= 0:
+            return {"status": "invalid_health_payload"}
+        if not isinstance(raw.get("roi_cuda_graph"), bool):
+            return {"status": "invalid_health_payload"}
+        for digest_key in ("weights_sha256", "config_sha256", "server_code_sha256"):
+            if not _is_hex64(raw.get(digest_key)):
+                return {"status": "invalid_health_payload"}
+        local_vs_sha = compute_local_vision_server_sha256()
+        if str(raw.get("server_code_sha256")).lower() != local_vs_sha.lower():
+            return {"status": "invalid_health_payload"}
+        raw_ident = {k: raw[k] for k in _VISION_IDENTITY_KEYS if k in raw and raw[k] is not None}
+        ident_sha = hashlib.sha256(json.dumps(raw_ident, sort_keys=True).encode("utf-8")).hexdigest()
+        sanitized: Dict[str, Any] = {}
+        for k, v in raw_ident.items():
+            if isinstance(v, str) and ("/" in v and os.path.isabs(v)):
+                sanitized[k] = os.path.basename(v)
+            else:
+                sanitized[k] = v
+        sanitized["identity_sha256"] = ident_sha
+        sanitized["vision_verification_mode"] = "server_code_verified_self_reported_weights"
+        return sanitized
+    except Exception:
+        return {"status": "unreachable"}
+
+
+def conditions_require_active_3d(conditions: Sequence[str]) -> bool:
+    """Return True if any scheduled condition requires active 3D vision (i.e. anything other than A0_no_3d)."""
+    return any(str(c).strip() != "A0_no_3d" for c in conditions)
+
+
+def resolve_vision_identity_for_gpus(
+    perception_mode: str,
+    gpu_ids: Sequence[int],
+    base_port: int,
+    explicit_url: Optional[str] = None,
+    require_active_3d: bool = True,
+    expected_weights_sha256: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve and strictly attest homogeneous vision server identity across EVERY target GPU (#597 B1).
+
+    Fails closed (RuntimeError) if ANY scheduled GPU's /health endpoint is unreachable, not ready,
+    invalid, or heterogeneous when perception_mode == 'visual_rgbd' and require_active_3d is True.
+    Never relabels an unreachable HTTP endpoint as 'local_inprocess'.
+    """
+    if str(perception_mode) == "oracle_sim":
+        return {"mode": "oracle_sim"}
+    if not require_active_3d:
+        return {"mode": "raw_rgb_no_3d"}
+    urls = (
+        [explicit_url]
+        if explicit_url
+        else [f"http://127.0.0.1:{int(base_port) + int(g)}" for g in gpu_ids]
+    )
+    if not urls:
+        raise RuntimeError("[eval_libero] REFUSING to run: no target GPU vision server URLs to attest.")
+    identities: List[Dict[str, Any]] = []
+    for u in urls:
+        ident = query_vision_server_identity(u)
+        status = ident.get("status")
+        if status in ("unreachable", "invalid_health_payload", "not_ready") or not ident.get("identity_sha256"):
+            raise RuntimeError(
+                f"[eval_libero] REFUSING to run: strict vision server /health attestation failed for {u}: {ident}"
+            )
+        identities.append(ident)
+    first = identities[0]
+    if any(x != first for x in identities[1:]):
+        raise RuntimeError(
+            "[eval_libero] REFUSING to run: heterogeneous vision server /health identities across GPUs: %s"
+            % identities[:4]
+        )
+    if expected_weights_sha256:
+        exp_w = str(expected_weights_sha256).strip().lower()
+        got_w = str(first.get("weights_sha256") or "").strip().lower()
+        if not _is_hex64(exp_w) or got_w != exp_w:
+            raise RuntimeError(
+                f"[eval_libero] REFUSING to run: vision weights_sha256 mismatch: got={got_w!r} expected={exp_w!r}"
+            )
+        first = dict(first)
+        first["vision_verification_mode"] = "server_code_and_weights_pinned"
+    return first
+
+
 def check_vision_servers(gpu_ids: Sequence[int], base_port: int, timeout_s: float = 3.0) -> Dict[int, bool]:
     """Ping http://127.0.0.1:<base_port + gpu_id>/health for each target GPU."""
     status: Dict[int, bool] = {}
@@ -342,8 +533,11 @@ def parse_suite_specs(
             if not item:
                 continue
             parts = item.split(":")
-            sname = parts[0].strip()
-            tids = parse_id_list(parts[1] if len(parts) > 1 else "all")
+            sname = parts[0].strip().lower()
+            n_suite_tasks = official_num_tasks_for_suite(sname)
+            tids = parse_id_list(parts[1] if len(parts) > 1 else "all", n_tasks=n_suite_tasks)
+            if any(t < 0 or t >= n_suite_tasks for t in tids):
+                raise ValueError(f"Task ID out of range for {sname} (0..{n_suite_tasks - 1}): {tids}")
             ntrials = int(parts[2]) if len(parts) > 2 else trials
             for tid in tids:
                 for init_id in range(ntrials):
@@ -351,27 +545,34 @@ def parse_suite_specs(
         return episodes
 
     if suite.strip().lower() == "all4":
-        tids = parse_id_list(tasks if tasks != "auto" else "all")
         ntrials = trials if trials > 0 else 1
         for sname in SUITE_ORDER:
+            n_suite_tasks = official_num_tasks_for_suite(sname)
+            tids = parse_id_list(tasks if tasks != "auto" else "all", n_tasks=n_suite_tasks)
+            if any(t < 0 or t >= n_suite_tasks for t in tids):
+                raise ValueError(f"Task ID out of range for {sname} (0..{n_suite_tasks - 1}): {tids}")
             for tid in tids:
                 for init_id in range(ntrials):
                     episodes.append((sname, tid, init_id))
         return episodes
 
+    sname = suite.strip().lower()
+    n_suite_tasks = official_num_tasks_for_suite(sname)
     if mode == "smoke":
-        tids = parse_id_list(tasks if tasks != "auto" else "0,1,2")
+        tids = parse_id_list(tasks if tasks != "auto" else "0,1,2", n_tasks=n_suite_tasks)
         ntrials = trials if trials > 0 else 1
     elif mode == "ablation":
-        tids = parse_id_list(tasks if tasks != "auto" else "0-4")
+        tids = parse_id_list(tasks if tasks != "auto" else "0-4", n_tasks=n_suite_tasks)
         ntrials = trials if trials > 0 else 1
     else:
-        tids = parse_id_list(tasks if tasks != "auto" else "all")
+        tids = parse_id_list(tasks if tasks != "auto" else "all", n_tasks=n_suite_tasks)
         ntrials = trials if trials > 0 else 2
+    if any(t < 0 or t >= n_suite_tasks for t in tids):
+        raise ValueError(f"Task ID out of range for {sname} (0..{n_suite_tasks - 1}): {tids}")
 
     for tid in tids:
         for init_id in range(ntrials):
-            episodes.append((suite, tid, init_id))
+            episodes.append((sname, tid, init_id))
     return episodes
 
 
@@ -383,33 +584,65 @@ def _construct_env(
     seed: int,
     allow_sim_oracle: bool,
 ) -> Any:
+    """Strictly construct, attest, and reset LiberoHarnessEnv (#597 B2 鈥?fail closed on missing kwargs/metadata)."""
     sig = inspect.signature(LiberoHarnessEnv.__init__)
     params = sig.parameters
     kwargs: Dict[str, Any] = {}
     if "suite_name" in params:
-        kwargs["suite_name"] = suite_name
+        kwargs["suite_name"] = str(suite_name)
     elif "task_suite" in params:
-        kwargs["task_suite"] = suite_name
+        kwargs["task_suite"] = str(suite_name)
     elif "task_suite_name" in params:
-        kwargs["task_suite_name"] = suite_name
-    if "task_id" in params:
-        kwargs["task_id"] = task_id
+        kwargs["task_suite_name"] = str(suite_name)
+    else:
+        raise TypeError("Env constructor missing required suite parameter (suite_name/task_suite/task_suite_name)")
+    for req_name, req_val in (
+        ("task_id", int(task_id)),
+        ("seed", int(seed)),
+        ("allow_sim_oracle", bool(allow_sim_oracle)),
+    ):
+        if req_name not in params:
+            raise TypeError(f"Env constructor missing required parameter: {req_name!r}")
+        kwargs[req_name] = req_val
     if "init_state_id" in params:
-        kwargs["init_state_id"] = init_state_id
+        kwargs["init_state_id"] = int(init_state_id)
     elif "init_state_idx" in params:
-        kwargs["init_state_idx"] = init_state_id
-    if "seed" in params:
-        kwargs["seed"] = seed
-    if "allow_sim_oracle" in params:
-        kwargs["allow_sim_oracle"] = allow_sim_oracle
+        kwargs["init_state_idx"] = int(init_state_id)
+    else:
+        raise TypeError("Env constructor missing required init_state_id / init_state_idx parameter")
 
     env = LiberoHarnessEnv(**kwargs)
-    if hasattr(env, "reset"):
-        rsig = inspect.signature(env.reset)
-        if "init_state_id" in rsig.parameters:
-            env.reset(init_state_id=init_state_id)
-        else:
-            env.reset()
+
+    # Verify constructed env metadata matches scheduled trial BEFORE resetting
+    env_suite = getattr(env, "suite_name", getattr(env, "task_suite", getattr(env, "task_suite_name", None)))
+    if str(env_suite) != str(suite_name):
+        raise ValueError(f"Constructed env suite mismatch: {env_suite!r} != {suite_name!r}")
+    env_tid = getattr(env, "task_id", None)
+    if isinstance(env_tid, bool) or not isinstance(env_tid, int) or env_tid != int(task_id):
+        raise ValueError(f"Constructed env task_id mismatch: {env_tid!r} != {task_id!r}")
+    env_init = getattr(env, "init_state_idx", getattr(env, "init_state_id", None))
+    if isinstance(env_init, bool) or not isinstance(env_init, int) or env_init != int(init_state_id):
+        raise ValueError(f"Constructed env init_state mismatch: {env_init!r} != {init_state_id!r}")
+    env_seed = getattr(env, "seed_val", getattr(env, "seed", None))
+    if isinstance(env_seed, bool) or not isinstance(env_seed, int) or env_seed != int(seed):
+        raise ValueError(f"Constructed env seed mismatch: {env_seed!r} != {seed!r}")
+    env_oracle = getattr(env, "allow_sim_oracle", None)
+    if not isinstance(env_oracle, bool) or env_oracle is not bool(allow_sim_oracle):
+        raise ValueError(f"Constructed env allow_sim_oracle mismatch: {env_oracle!r} != {allow_sim_oracle!r}")
+
+    if not hasattr(env, "reset") or not callable(env.reset):
+        raise TypeError("Constructed env missing callable reset()")
+    rsig = inspect.signature(env.reset)
+    if "init_state_id" in rsig.parameters:
+        env.reset(init_state_id=int(init_state_id))
+    elif "init_state_idx" in rsig.parameters:
+        env.reset(init_state_idx=int(init_state_id))
+    else:
+        raise TypeError("Env.reset() missing required init_state_id / init_state_idx parameter")
+
+    env_init_after = getattr(env, "init_state_idx", getattr(env, "init_state_id", None))
+    if isinstance(env_init_after, bool) or not isinstance(env_init_after, int) or env_init_after != int(init_state_id):
+        raise ValueError(f"Post-reset env init_state mismatch: {env_init_after!r} != {init_state_id!r}")
     return env
 
 
@@ -469,7 +702,7 @@ def _extract_task_instruction(env: Any, suite_name: str, task_id: int) -> str:
             return val.strip()
     if hasattr(env, "task") and getattr(env.task, "language", None):
         return str(env.task.language).strip()
-    return f"{suite_name}_task_{task_id}"
+    raise ValueError(f"Missing official task instruction for {suite_name} task {task_id}")
 
 
 # ---------------------------------------------------------------------------
@@ -567,7 +800,894 @@ def _pct(vals: Sequence[float], q: float) -> float:
     return float(s[lo] + (s[hi] - s[lo]) * (idx - lo))
 
 
+# ---------------------------------------------------------------------------
+# Evaluation-integrity helpers (#449 B1/B2)
+#   B1: headline CR uses the SCHEDULED manifest as denominator; missing / crashed /
+#       unreadable episodes count as failures and make the run exit nonzero.
+#   B2: every episode record is stamped with an effective-config fingerprint and a
+#       run-scoped code revision; resume + aggregation reject mismatching records.
+# ---------------------------------------------------------------------------
+
+_EXTRA_RUNTIME_FILES = (
+    "eval_libero.py",
+    "harness_loop.py",
+    "streaming_otg.py",
+    "async_clocks.py",
+    "visual_perception.py",
+    "vlm_client.py",
+    "prompts.py",
+    "libero_env.py",
+    "vision_server.py",
+    "vlm_tools.json",
+)
+
+
+def _src_import_closure() -> List[str]:
+    """Deterministic static import closure of eval_libero.py inside src/ plus runtime schemas/servers."""
+    import ast
+
+    py_names = {p.stem for p in SRC_DIR.glob("*.py")}
+    seen: List[str] = []
+    stack = ["eval_libero"]
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.append(n)
+        try:
+            tree = ast.parse((SRC_DIR / (n + ".py")).read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        for node in ast.walk(tree):
+            mods: List[str] = []
+            if isinstance(node, ast.Import):
+                mods = [a.name.split(".")[0] for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                mods = [node.module.split(".")[0]]
+            for m in mods:
+                if m in py_names and m not in seen:
+                    stack.append(m)
+    files = {n + ".py" for n in seen}
+    for extra in _EXTRA_RUNTIME_FILES:
+        files.add(extra)
+    return sorted(files)
+
+
+def compute_code_revision() -> str:
+    """sha256 of the src/ runtime files (import closure + vision_server.py + vlm_tools.json); always measured locally."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for fname in _src_import_closure():
+        h.update(fname.encode("utf-8"))
+        h.update(b"\0")
+        try:
+            h.update((SRC_DIR / fname).read_bytes())
+        except OSError:
+            h.update(b"<missing>")
+    return h.hexdigest()[:16]
+
+
+def assert_pinned_code_revision(local_rev: str) -> None:
+    """A worker must be running exactly the code revision the coordinator pinned for this run."""
+    pinned = os.environ.get("SKYDIVE_RUN_CODE_REV", "").strip()
+    if pinned and pinned != local_rev:
+        raise SystemExit(
+            "[eval_libero] REFUSING to run: local code revision %s != run-pinned revision %s "
+            "(source files changed after the run was launched)." % (local_rev, pinned)
+        )
+
+
+def _filter_tools_for_config(tools: Any, cfg: Any) -> Any:
+    """B5 (#474): omit query_3d_point when 3D perception is disabled (e.g. A0_no_3d strictly RGB-only)."""
+    if tools is None:
+        return None
+    if getattr(cfg, "enable_active_3d", True) and getattr(cfg, "enable_3d_perception", True):
+        return tools
+    filtered = []
+    for t in tools:
+        fn = t.get("function") if isinstance(t, dict) else None
+        name = (fn.get("name") if isinstance(fn, dict) else None) or (t.get("name") if isinstance(t, dict) else None)
+        if name == "query_3d_point":
+            continue
+        filtered.append(t)
+    return filtered
+
+
+def effective_config_fields(
+    args: argparse.Namespace,
+    vision_identity: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    return {
+        "model": str(args.model),
+        "seed": int(args.seed),
+        "perception_mode": str(args.perception_mode),
+        "loop_mode": str(args.loop_mode),
+        "max_turns": int(args.max_turns),
+        "max_tokens": int(args.max_tokens),
+        "enable_midflight_hotswap": bool(getattr(args, "enable_midflight_hotswap", False)),
+        "enable_rtc_handover": bool(getattr(args, "enable_rtc_handover", False)),
+        "enable_proprio_stream_feed": bool(getattr(args, "enable_proprio_stream_feed", False)),
+        "no_stop_on_env_success": bool(getattr(args, "no_stop_on_env_success", False)),
+        "save_videos": bool(getattr(args, "save_videos", False)),
+        "video_limit": int(getattr(args, "video_limit", 3)),
+        "official_suite_max_steps": OFFICIAL_LIBERO_SUITE_MAX_STEPS,
+        "vision_identity": vision_identity if vision_identity is not None else {"mode": "unspecified"},
+    }
+
+
+def effective_config_fingerprint(
+    args: argparse.Namespace,
+    vision_identity: Optional[Dict[str, Any]] = None,
+) -> str:
+    import hashlib
+
+    blob = json.dumps(effective_config_fields(args, vision_identity=vision_identity), sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _record_key(r: Dict[str, Any]) -> Tuple[str, str, int, int]:
+    return (
+        str(r.get("condition", "A2_skydive_rua_full")),
+        str(r.get("suite", "")),
+        int(r.get("task_id", -1)),
+        int(r.get("init_state_id", 0)),
+    )
+
+
+def expected_episode_perception_mode(condition: str, requested_perception_mode: str) -> str:
+    """Authoritative per-condition observed perception_mode (#553 B1): A0_no_3d uses raw_rgb under visual_rgbd."""
+    req = str(requested_perception_mode).strip().lower()
+    if req == "oracle_sim":
+        return "oracle_sim"
+    if str(condition).strip() == "A0_no_3d":
+        return "raw_rgb"
+    return "visual_rgbd"
+
+
+def _validate_oracle_provenance(
+    rec: Dict[str, Any],
+    *,
+    expected_requested_perception_mode: Optional[str] = None,
+) -> Optional[str]:
+    """B1 (#523/#553): require explicit, mutually consistent, manifest-matching provenance on every record."""
+    pm = rec.get("perception_mode")
+    a = rec.get("allow_sim_oracle")
+    s_flag = rec.get("sim_oracle_allowed")
+    if not isinstance(pm, str) or not pm.strip():
+        return f"missing perception_mode: {pm!r}"
+    if not isinstance(a, bool):
+        return f"missing or non-bool allow_sim_oracle: {a!r}"
+    if not isinstance(s_flag, bool):
+        return f"missing or non-bool sim_oracle_allowed: {s_flag!r}"
+    if a is not s_flag:
+        return f"contradictory allow_sim_oracle={a!r} vs sim_oracle_allowed={s_flag!r}"
+    pm_s = pm.strip().lower()
+    if pm_s == "oracle_sim":
+        if a is not True:
+            return f"perception_mode=oracle_sim contradicts allow_sim_oracle={a!r}"
+    elif pm_s in ("visual_rgbd", "raw_rgb"):
+        if a is not False:
+            return f"perception_mode={pm_s} contradicts allow_sim_oracle={a!r}"
+    else:
+        return f"unknown perception_mode={pm!r}"
+    if expected_requested_perception_mode is not None:
+        cond = str(rec.get("condition", "A2_skydive_rua_full"))
+        exp_pm = expected_episode_perception_mode(cond, expected_requested_perception_mode)
+        exp_oracle = str(expected_requested_perception_mode).strip().lower() == "oracle_sim"
+        if pm_s != exp_pm:
+            return f"perception_mode={pm_s!r} != manifest expected {exp_pm!r} for condition={cond!r}"
+        if a is not exp_oracle:
+            return f"allow_sim_oracle={a!r} != manifest expected {exp_oracle!r}"
+    return None
+
+
+def canonical_episode_path(ep_root: Path, key: Tuple[str, str, int, int]) -> Path:
+    """Single canonical pathname for a scheduled (condition, suite, task_id, init_state_id) key."""
+    cond, sname, tid, init_id = key
+    return ep_root / str(cond) / f"{sname}__task{int(tid):02d}__init{int(init_id):02d}.json"
+
+
+def find_unexpected_episode_files(
+    ep_root: Path, expected_keys: Sequence[Tuple[str, str, int, int]]
+) -> List[str]:
+    """Return relative POSIX paths of any non-hidden .json files under ep_root outside canonical scheduled paths."""
+    if not ep_root.exists():
+        return []
+    expected_paths = {canonical_episode_path(ep_root, k).resolve() for k in expected_keys}
+    unexpected: List[str] = []
+    for p in sorted(ep_root.rglob("*.json")):
+        if p.name.startswith("."):
+            continue
+        if p.resolve() not in expected_paths:
+            try:
+                rel = p.relative_to(ep_root).as_posix()
+            except ValueError:
+                rel = p.name
+            unexpected.append(rel)
+    return unexpected
+
+
+def load_canonical_records_checked(
+    ep_root: Path, expected_keys: Sequence[Tuple[str, str, int, int]]
+) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+    """Load each scheduled key ONLY from its single canonical pathname (#573 B2).
+
+    Non-canonical / subdir JSON files under ep_root are never loaded as scheduled records;
+    they are returned in `unexpected` so reconciliation & finalization fail closed.
+    """
+    _validate_unique_schedule(expected_keys)
+    records: List[Dict[str, Any]] = []
+    unreadable: List[str] = []
+    unexpected = find_unexpected_episode_files(ep_root, expected_keys)
+    if not ep_root.exists():
+        return records, unreadable, unexpected
+    for key in expected_keys:
+        ep_file = canonical_episode_path(ep_root, key)
+        if not ep_file.exists():
+            continue
+        try:
+            d = json.loads(ep_file.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("record is not a JSON object")
+            rec_k = _record_key(d)
+            if rec_k != tuple(key):
+                raise ValueError(f"canonical path key mismatch: record={rec_k} != expected={tuple(key)}")
+            records.append(d)
+        except Exception as exc:
+            try:
+                rel = ep_file.relative_to(ep_root).as_posix()
+            except ValueError:
+                rel = ep_file.name
+            unreadable.append(f"{rel}: {type(exc).__name__}")
+    return records, unreadable, unexpected
+
+
+@contextlib.contextmanager
+def _coordinator_lock(out_dir: Path):
+    """Exclusive non-blocking lock on out_dir/.coordinator.lock across coordinator/recompute lifecycle."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = out_dir / ".coordinator.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            pass
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another eval_libero coordinator already holds lock: {lock_path}") from exc
+        os.ftruncate(fd, 0)
+        os.write(fd, (str(os.getpid()) + chr(10)).encode("utf-8"))
+        yield lock_path
+    finally:
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except ImportError:
+                pass
+        finally:
+            os.close(fd)
+
+
+def reconcile_with_manifest(
+    all_recs: List[Dict[str, Any]],
+    unreadable: Sequence[str],
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    worker_rcs: Optional[Dict[int, int]] = None,
+    expected_perception_mode: Optional[str] = None,
+    unexpected_files: Sequence[str] = (),
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    """Return (valid_records, failure_placeholders, integrity) against the scheduled manifest.
+
+    Failure placeholders (counted as failures in the CR denominator, excluded from timing stats) cover:
+    missing episodes, infrastructure-exception episodes, config/code-mismatched, duplicate and malformed records.
+    """
+    _validate_unique_schedule(expected_keys)
+    expected = set(expected_keys)
+    by_key: Dict[Tuple[str, str, int, int], List[Dict[str, Any]]] = {}
+    mismatched: List[str] = []
+    foreign: List[str] = [f"unexpected_file:{u}" for u in (unexpected_files or ())]
+    malformed: List[str] = []
+    for r in all_recs:
+        try:
+            key = _record_key(r)
+        except Exception:
+            foreign.append("<unparseable key>")
+            continue
+        label = "%s/%s/t%d/i%d" % key
+        if key not in expected:
+            foreign.append(label)
+            continue
+        by_key.setdefault(key, []).append(r)
+
+    valid: Dict[Tuple[str, str, int, int], Dict[str, Any]] = {}
+    errored: Dict[Tuple[str, str, int, int], Dict[str, Any]] = {}
+    duplicates: List[str] = []
+    for key, items in by_key.items():
+        label = "%s/%s/t%d/i%d" % key
+        if len(items) > 1:
+            duplicates.append(label)
+            continue
+        r = items[0]
+        if r.get("config_hash") != cfg_fp or r.get("code_revision") != code_rev:
+            mismatched.append(label)
+            continue
+        if not (isinstance(r.get("env_success"), bool) and isinstance(r.get("strict_finish_success"), bool)):
+            malformed.append(label)
+            continue
+        if _validate_oracle_provenance(r, expected_requested_perception_mode=expected_perception_mode) is not None:
+            malformed.append(label)
+            continue
+        if str(r.get("finish_status", "")) == "exception":
+            errored[key] = r
+            continue
+        valid[key] = r
+
+    bad_keys = set(expected) - set(valid.keys())
+    placeholders: List[Dict[str, Any]] = []
+    for k in sorted(bad_keys):
+        ph = {
+            "_missing_placeholder": True,
+            "condition": k[0],
+            "suite": k[1],
+            "task_id": k[2],
+            "init_state_id": k[3],
+            "env_success": False,
+            "strict_finish_success": False,
+            "finish_status": "missing_or_crashed",
+        }
+        if k in errored:
+            ph["_errored"] = True
+            ph["finish_status"] = "exception"
+            ph["finish_reason"] = str(errored[k].get("finish_reason", ""))[:200]
+        placeholders.append(ph)
+    n_errored = sum(1 for p in placeholders if p.get("_errored"))
+    n_missing = len([k for k in bad_keys if k not in by_key])
+    bad_rc = {int(w): int(rc) for w, rc in (worker_rcs or {}).items() if int(rc) != 0}
+    integrity = {
+        "ok": not (len(bad_keys) or list(unreadable) or mismatched or foreign or duplicates or malformed or bad_rc),
+        "scheduled_episodes": len(expected),
+        "completed_episodes": len(valid),
+        "n_failure_placeholders": len(placeholders),
+        "n_errored_episodes": n_errored,
+        "n_missing": n_missing,
+        "failure_placeholders_first": ["%s/%s/t%d/i%d" % (p["condition"], p["suite"], p["task_id"], p["init_state_id"])
+                                       for p in placeholders[:25]],
+        "unreadable_records": list(unreadable)[:25],
+        "config_or_code_mismatched_records": mismatched[:25],
+        "duplicate_records": duplicates[:25],
+        "malformed_outcome_records": malformed[:25],
+        "foreign_records_not_in_manifest": foreign[:25],
+        "worker_nonzero_exit": bad_rc,
+        "config_hash": cfg_fp,
+        "code_revision": code_rev,
+    }
+    return list(valid.values()), placeholders, integrity
+
+
+def _validate_unique_schedule(expected_keys: Sequence[Tuple[str, str, int, int]]) -> None:
+    """B3 (#474): reject duplicate scheduled (condition, suite, task_id, init_state_id) keys."""
+    seen = set()
+    dups = []
+    for k in expected_keys:
+        if k in seen:
+            dups.append("%s/%s/t%d/i%d" % k)
+        else:
+            seen.add(k)
+    if dups:
+        raise ValueError(
+            "Duplicate scheduled episode key(s) in manifest (%d): %s" % (len(dups), dups[:10])
+        )
+
+
+def _prepare_or_validate_manifest(
+    out_dir: Path,
+    ep_root: Path,
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    cfg_fields: Dict[str, Any],
+    resume: bool,
+) -> None:
+    """B3 (#474): on --resume validate existing run_manifest.json BEFORE writing anything;
+    on fresh run clear stale scheduled episode JSONs and write a fresh run_manifest.json."""
+    _validate_unique_schedule(expected_keys)
+    expected_list = [tuple(k) for k in expected_keys]
+    if resume:
+        existing = load_run_manifest(out_dir)
+        if existing is None:
+            raise SystemExit(
+                "[eval_libero] REFUSING --resume: no valid run_manifest.json in %s; "
+                "cannot verify schedule/config/code compatibility." % out_dir
+            )
+        if (
+            existing.get("scheduled") != expected_list
+            or existing.get("config_hash") != cfg_fp
+            or existing.get("code_revision") != code_rev
+        ):
+            raise SystemExit(
+                "[eval_libero] REFUSING --resume: existing run_manifest.json in %s does not match "
+                "current schedule, effective config, or code revision. Use a clean --output-dir." % out_dir
+            )
+        return
+    # Fresh run (not --resume): remove stale scheduled episode files so crashed episodes cannot inherit old files
+    for cond, sname, tid, init_id in expected_list:
+        stale = ep_root / cond / f"{sname}__task{tid:02d}__init{init_id:02d}.json"
+        if stale.exists():
+            stale.unlink()
+    stale_fin = out_dir / "run_finalization.json"
+    if stale_fin.exists():
+        stale_fin.unlink()
+    write_run_manifest(out_dir, expected_list, cfg_fp, code_rev, cfg_fields)
+
+
+def write_run_manifest(
+    out_dir: Path, expected_keys: Sequence[Tuple[str, str, int, int]], cfg_fp: str, code_rev: str, cfg_fields: Dict[str, Any]
+) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / ".run_manifest.json.tmp"
+    tmp.write_text(
+        json.dumps(
+            {"scheduled": [list(k) for k in expected_keys], "config_hash": cfg_fp, "code_revision": code_rev,
+             "config_fields": cfg_fields},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    tmp.replace(out_dir / "run_manifest.json")
+
+
+def load_run_manifest(out_dir: Path) -> Optional[Dict[str, Any]]:
+    p = out_dir / "run_manifest.json"
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["scheduled"] = [(str(c), str(s), int(t), int(i)) for c, s, t, i in d["scheduled"]]
+        return d
+    except Exception:
+        return None
+
+
+def compute_manifest_sha256(
+    scheduled: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    cfg_fields: Dict[str, Any],
+) -> str:
+    import hashlib
+
+    payload = {
+        "scheduled": [list(k) for k in scheduled],
+        "config_hash": str(cfg_fp),
+        "code_revision": str(code_rev),
+        "config_fields": cfg_fields,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def compute_episode_file_digests(
+    ep_root: Path, expected_keys: Sequence[Tuple[str, str, int, int]]
+) -> Dict[str, Optional[str]]:
+    import hashlib
+
+    digests: Dict[str, Optional[str]] = {}
+    for cond, sname, tid, init_id in expected_keys:
+        k_str = f"{cond}/{sname}/t{tid}/i{init_id}"
+        ep_file = canonical_episode_path(ep_root, (cond, sname, tid, init_id))
+        if ep_file.exists():
+            digests[k_str] = hashlib.sha256(ep_file.read_bytes()).hexdigest()
+        else:
+            digests[k_str] = None
+    return digests
+
+
+def write_run_finalization(
+    out_dir: Path,
+    ep_root: Path,
+    *,
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    manifest_sha256: str,
+    worker_rcs: Dict[int, int],
+    integrity: Dict[str, Any],
+    prior_attempts: Optional[List[Dict[str, Any]]] = None,
+    in_progress: bool = False,
+) -> Dict[str, Any]:
+    import hashlib
+
+    ep_digests = compute_episode_file_digests(ep_root, expected_keys)
+    attempts = list(prior_attempts or [])
+    attempts.append({"worker_rcs": {str(k): int(v) for k, v in sorted(worker_rcs.items())}})
+    body = {
+        "config_hash": str(cfg_fp),
+        "code_revision": str(code_rev),
+        "manifest_sha256": str(manifest_sha256),
+        "worker_rcs": {str(k): int(v) for k, v in sorted(worker_rcs.items())},
+        "attempts": attempts,
+        "in_progress": bool(in_progress),
+        "integrity_ok": bool(integrity.get("ok")) and (not bool(in_progress)),
+        "scheduled_episodes": int(integrity.get("scheduled_episodes", len(expected_keys))),
+        "completed_episodes": int(integrity.get("completed_episodes", 0)),
+        "n_failure_placeholders": int(integrity.get("n_failure_placeholders", 0)),
+        "n_errored_episodes": int(integrity.get("n_errored_episodes", 0)),
+        "n_missing": int(integrity.get("n_missing", 0)),
+        "n_unreadable": len(integrity.get("unreadable_records") or []),
+        "n_mismatched": len(integrity.get("config_or_code_mismatched_records") or []),
+        "n_duplicates": len(integrity.get("duplicate_records") or []),
+        "n_malformed": len(integrity.get("malformed_outcome_records") or []),
+        "n_foreign": len(integrity.get("foreign_records_not_in_manifest") or []),
+        "episode_digests": ep_digests,
+    }
+    fin_sha = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+    rec = dict(body)
+    rec["finalization_sha256"] = fin_sha
+    tmp = out_dir / ".run_finalization.json.tmp"
+    tmp.write_text(json.dumps(rec, indent=2, sort_keys=True), encoding="utf-8")
+    tmp.replace(out_dir / "run_finalization.json")
+    return rec
+
+
+def load_verified_run_finalization(
+    out_dir: Path,
+    ep_root: Path,
+    *,
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    manifest_sha256: str,
+    require_exists: bool = False,
+) -> Optional[Dict[str, Any]]:
+    import hashlib
+
+    p = out_dir / "run_finalization.json"
+    if not p.exists():
+        if require_exists:
+            raise FileNotFoundError(f"Missing required run_finalization.json in {out_dir}")
+        return None
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("run_finalization.json is not a JSON object")
+    claimed = raw.get("finalization_sha256")
+    body = {k: v for k, v in raw.items() if k != "finalization_sha256"}
+    recomputed = hashlib.sha256(json.dumps(body, sort_keys=True).encode("utf-8")).hexdigest()
+    if claimed != recomputed:
+        raise ValueError("run_finalization.json tamper detected: finalization_sha256 mismatch")
+    if (
+        raw.get("config_hash") != str(cfg_fp)
+        or raw.get("code_revision") != str(code_rev)
+        or raw.get("manifest_sha256") != str(manifest_sha256)
+    ):
+        raise ValueError("run_finalization.json manifest hash mismatch")
+    cur_digests = compute_episode_file_digests(ep_root, expected_keys)
+    saved_digests = raw.get("episode_digests")
+    if not isinstance(saved_digests, dict) or set(saved_digests.keys()) != set(cur_digests.keys()):
+        raise ValueError("run_finalization.json episode_digests key set mismatch")
+    for k_str, cur_d in cur_digests.items():
+        saved_d = saved_digests.get(k_str)
+        if saved_d is not None and cur_d != saved_d:
+            raise ValueError(f"Previously finalized episode tampered or missing: {k_str}")
+        if saved_d is None and cur_d is not None:
+            raise ValueError(f"Unexplained episode file on disk for previously unfinalized (None) key: {k_str}")
+    unexpected = find_unexpected_episode_files(ep_root, expected_keys)
+    if unexpected:
+        raise ValueError(f"Unexpected non-canonical episode file(s) under {ep_root}: {unexpected[:5]}")
+    return raw
+
+
+def _assert_integrity_matches_finalization(
+    integrity: Dict[str, Any], fin: Dict[str, Any], *, require_not_in_progress: bool = False
+) -> None:
+    """Assert recomputed integrity & eligibility match run_finalization.json verbatim BEFORE writing summary/report."""
+    if require_not_in_progress and bool(fin.get("in_progress", False)):
+        raise ValueError("run_finalization.json is marked in_progress (unfinalized/crashed run)")
+    checks = [
+        ("integrity_ok", bool(integrity.get("ok")), bool(fin.get("integrity_ok"))),
+        ("scheduled_episodes", int(integrity.get("scheduled_episodes", 0)), int(fin.get("scheduled_episodes", -1))),
+        ("completed_episodes", int(integrity.get("completed_episodes", 0)), int(fin.get("completed_episodes", -1))),
+    ]
+    optional_int_fields = [
+        ("n_failure_placeholders", int(integrity.get("n_failure_placeholders", 0))),
+        ("n_errored_episodes", int(integrity.get("n_errored_episodes", 0))),
+        ("n_missing", int(integrity.get("n_missing", 0))),
+        ("n_unreadable", len(integrity.get("unreadable_records") or [])),
+        ("n_mismatched", len(integrity.get("config_or_code_mismatched_records") or [])),
+        ("n_duplicates", len(integrity.get("duplicate_records") or [])),
+        ("n_malformed", len(integrity.get("malformed_outcome_records") or [])),
+        ("n_foreign", len(integrity.get("foreign_records_not_in_manifest") or [])),
+    ]
+    for fld, cur_val in optional_int_fields:
+        if fld in fin:
+            checks.append((fld, cur_val, int(fin[fld])))
+    mismatches = [f"{name}: recomputed={cur!r} != finalized={exp!r}" for name, cur, exp in checks if cur != exp]
+    if mismatches:
+        raise ValueError("Recomputed integrity mismatch against run_finalization.json: " + "; ".join(mismatches))
+
+
+def _verify_worker_against_manifest(
+    out_dir: Path,
+    explicit_jobs: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+) -> Dict[str, Any]:
+    """Workers launched via --worker-job-file MUST bind to coordinator run_manifest.json (#613 B1)."""
+    manifest = load_run_manifest(out_dir)
+    if manifest is None:
+        raise FileNotFoundError(
+            f"[eval_libero:worker] REFUSING to run: missing valid run_manifest.json in {out_dir}"
+        )
+    if manifest.get("config_hash") != str(cfg_fp) or manifest.get("code_revision") != str(code_rev):
+        raise ValueError(
+            f"[eval_libero:worker] REFUSING to run: manifest hash mismatch "
+            f"(manifest cfg={manifest.get('config_hash')} rev={manifest.get('code_revision')} "
+            f"vs worker cfg={cfg_fp} rev={code_rev})"
+        )
+    scheduled_set = set(manifest.get("scheduled") or [])
+    invalid_jobs = [k for k in explicit_jobs if tuple(k) not in scheduled_set]
+    if invalid_jobs:
+        raise ValueError(
+            f"[eval_libero:worker] REFUSING to run: {len(invalid_jobs)} job(s) not in coordinator manifest: {invalid_jobs[:5]}"
+        )
+    return manifest
+
+
+def _claim_trial_slot(out_dir: Path, key: Tuple[str, str, int, int]) -> Path:
+    """Atomically claim exclusive ownership of a trial key via O_CREAT|O_EXCL (#613 B1)."""
+    cond, sname, tid, init_id = key
+    claims_dir = out_dir / ".claims"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    claim_path = claims_dir / f"{cond}__{sname}__task{int(tid):02d}__init{int(init_id):02d}.claim"
+    fd = os.open(str(claim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        os.write(fd, (str(os.getpid()) + chr(10)).encode("utf-8"))
+    finally:
+        os.close(fd)
+    return claim_path
+
+
+def _write_episode_once(ep_file: Path, payload_text: str) -> None:
+    """Atomic write-once commit for canonical episode JSON; refuses to overwrite existing files (#613 B1)."""
+    ep_file.parent.mkdir(parents=True, exist_ok=True)
+    if ep_file.exists():
+        raise FileExistsError(f"Refusing to overwrite existing canonical episode record: {ep_file}")
+    tmp_ep = ep_file.with_name(f".{ep_file.name}.{os.getpid()}.tmp")
+    tmp_ep.write_text(payload_text, encoding="utf-8")
+    try:
+        os.link(str(tmp_ep), str(ep_file))
+    except OSError:
+        if ep_file.exists():
+            tmp_ep.unlink(missing_ok=True)
+            raise FileExistsError(f"Refusing to overwrite existing canonical episode record: {ep_file}")
+        fd = os.open(str(ep_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            os.write(fd, payload_text.encode("utf-8"))
+        finally:
+            os.close(fd)
+    finally:
+        if tmp_ep.exists():
+            tmp_ep.unlink()
+
+
+def _verify_resume_state(
+    out_dir: Path,
+    ep_root: Path,
+    *,
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    manifest_sha256: str,
+) -> Optional[Dict[str, Any]]:
+    """Shared --resume verification for BOTH single-process and multi-process paths (#573 B1)."""
+    prior_fin = load_verified_run_finalization(
+        out_dir,
+        ep_root,
+        expected_keys=expected_keys,
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        manifest_sha256=manifest_sha256,
+        require_exists=False,
+    )
+    if prior_fin is None:
+        existing_jsons = [p for p in ep_root.rglob("*.json") if not p.name.startswith(".")] if ep_root.exists() else []
+        if existing_jsons:
+            raise FileNotFoundError(
+                f"REFUSING --resume: {len(existing_jsons)} episode file(s) exist in {ep_root} "
+                f"without a verified run_finalization.json"
+            )
+    return prior_fin
+
+
+def _reconcile_only(
+    ep_root: Path,
+    *,
+    run_meta: Dict[str, Any],
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    worker_rcs: Optional[Dict[int, int]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any], Dict[str, Any]]:
+    all_recs, unreadable, unexpected = load_canonical_records_checked(ep_root, expected_keys)
+    exp_pm = (run_meta or {}).get("perception_mode")
+    valid, placeholders, integrity = reconcile_with_manifest(
+        all_recs,
+        unreadable,
+        expected_keys,
+        cfg_fp,
+        code_rev,
+        worker_rcs,
+        expected_perception_mode=str(exp_pm) if exp_pm else None,
+        unexpected_files=unexpected,
+    )
+    meta = dict(run_meta or {})
+    meta["integrity"] = integrity
+    meta["config_hash"] = cfg_fp
+    meta["code_revision"] = code_rev
+    meta["scheduled_episodes"] = len(expected_keys)
+    return valid, placeholders, integrity, meta
+
+
+def _reconciled_write(
+    out_dir: Path,
+    ep_root: Path,
+    *,
+    run_meta: Dict[str, Any],
+    sys_start: Optional[Dict[str, Any]],
+    sys_end: Optional[Dict[str, Any]],
+    expected_keys: Sequence[Tuple[str, str, int, int]],
+    cfg_fp: str,
+    code_rev: str,
+    worker_rcs: Optional[Dict[int, int]],
+    final: bool,
+    verify_against_finalization: Optional[Dict[str, Any]] = None,
+    require_not_in_progress: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
+    valid, placeholders, integrity, meta = _reconcile_only(
+        ep_root,
+        run_meta=run_meta,
+        expected_keys=expected_keys,
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        worker_rcs=worker_rcs,
+    )
+    if verify_against_finalization is not None:
+        _assert_integrity_matches_finalization(
+            integrity, verify_against_finalization, require_not_in_progress=require_not_in_progress
+        )
+    recs_out = valid + (placeholders if final else [])
+    summary = None
+    if recs_out:
+        summary = write_summary_and_report(
+            out_dir, recs_out, run_meta=meta, sys_start=sys_start, sys_end=sys_end, partial=not final
+        )
+    return summary, valid, integrity
+
+
 def aggregate_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregate episode records; failure placeholders (missing / errored / invalid) count as failures
+    in the CR denominator (overall, per-suite, AND per-task) while excluded from latency / token statistics."""
+    placeholders = [r for r in records if r.get("_missing_placeholder")]
+    real = [r for r in records if not r.get("_missing_placeholder")]
+    n_real, n_missing = len(real), len(placeholders)
+    n_errored = sum(1 for p in placeholders if p.get("_errored"))
+    n_sched = n_real + n_missing
+    miss_by_suite: Dict[str, int] = defaultdict(int)
+    miss_by_task: Dict[Tuple[str, int], int] = defaultdict(int)
+    for p in placeholders:
+        sn = str(p.get("suite", ""))
+        tid = int(p.get("task_id", -1))
+        miss_by_suite[sn] += 1
+        miss_by_task[(sn, tid)] += 1
+
+    def _task_sort_key(item: Dict[str, Any]) -> Tuple[int, str, int]:
+        sn = str(item.get("suite", ""))
+        return (SUITE_ORDER.index(sn) if sn in SUITE_ORDER else 99, sn, int(item.get("task_id", -1)))
+
+    if n_real == 0:
+        if not n_missing:
+            return {"n_episodes": 0}
+        dummy = {
+            "condition": str(placeholders[0].get("condition", "")), "suite": str(placeholders[0].get("suite", "")),
+            "task_id": 0, "init_state_id": 0, "env_success": False, "strict_finish_success": False,
+            "total_turns": 0, "total_wall_s": 0.0, "turns": [],
+        }
+        base = _aggregate_real_records([dummy])
+        base["n_episodes"] = n_missing
+        base["env_success_count"] = 0
+        base["env_success_rate"] = 0.0
+        if "strict_finish_success_count" in base:
+            base["strict_finish_success_count"] = 0
+        if "strict_finish_success_rate" in base:
+            base["strict_finish_success_rate"] = 0.0
+        base["per_task"] = sorted(
+            [
+                {
+                    "suite": sn, "task_id": tid, "task_instruction": "", "n_trials": m,
+                    "env_success_count": 0, "env_success_rate": 0.0,
+                    "strict_finish_success_count": 0, "strict_finish_success_rate": 0.0,
+                    "avg_turns": 0.0, "avg_wall_s": 0.0, "avg_visible_pause_ms": 0.0, "avg_vlm_wall_ms": 0.0,
+                    "high_tier_turns": 0, "watchdog_events": 0, "preview_rejections": 0,
+                    "failure_summaries": ["missing_or_crashed"] * m,
+                    "missing_or_crashed_episodes": m,
+                }
+                for (sn, tid), m in miss_by_task.items()
+            ],
+            key=_task_sort_key,
+        )
+        base["per_suite"] = [
+            {"suite": suite, "n_episodes": m, "env_success_count": 0, "env_success_rate": 0.0,
+             "avg_turns": 0.0, "avg_wall_s": 0.0, "avg_success_wall_s": 0.0,
+             "avg_visible_pause_ms": 0.0, "avg_vlm_wall_ms": 0.0, "missing_or_crashed_episodes": m}
+            for suite, m in sorted(miss_by_suite.items())
+        ]
+        base["scheduled_episodes"] = n_sched
+        base["completed_episodes"] = 0
+        base["missing_or_crashed_episodes"] = n_missing
+        base["errored_episodes"] = n_errored
+        return base
+    base = _aggregate_real_records(real)
+    base["scheduled_episodes"] = n_sched
+    base["completed_episodes"] = n_real
+    base["missing_or_crashed_episodes"] = n_missing
+    base["errored_episodes"] = n_errored
+    if n_missing:
+        succ = int(base.get("env_success_count", 0))
+        strict = int(base.get("strict_finish_success_count", 0))
+        base["n_episodes"] = n_sched
+        base["env_success_rate"] = round(succ / n_sched, 4)
+        if "strict_finish_success_rate" in base:
+            base["strict_finish_success_rate"] = round(strict / n_sched, 4)
+        seen = set()
+        for ps in base.get("per_suite", []):
+            seen.add(ps["suite"])
+            m = miss_by_suite.get(ps["suite"], 0)
+            if m:
+                n = int(ps["n_episodes"]) + m
+                ps["n_episodes"] = n
+                ps["env_success_rate"] = round(int(ps["env_success_count"]) / n, 4)
+                ps["missing_or_crashed_episodes"] = m
+        for suite, m in miss_by_suite.items():
+            if suite not in seen:
+                base.setdefault("per_suite", []).append({
+                    "suite": suite, "n_episodes": m, "env_success_count": 0, "env_success_rate": 0.0,
+                    "avg_turns": 0.0, "avg_wall_s": 0.0, "avg_success_wall_s": 0.0,
+                    "avg_visible_pause_ms": 0.0, "avg_vlm_wall_ms": 0.0,
+                    "missing_or_crashed_episodes": m,
+                })
+        seen_tasks = set()
+        for pt in base.get("per_task", []):
+            tk = (str(pt["suite"]), int(pt["task_id"]))
+            seen_tasks.add(tk)
+            m = miss_by_task.get(tk, 0)
+            if m:
+                nt = int(pt["n_trials"]) + m
+                pt["n_trials"] = nt
+                pt["env_success_rate"] = round(int(pt["env_success_count"]) / nt, 4)
+                pt["strict_finish_success_rate"] = round(int(pt.get("strict_finish_success_count", 0)) / nt, 4)
+                pt["missing_or_crashed_episodes"] = m
+                pt.setdefault("failure_summaries", []).extend(["missing_or_crashed"] * m)
+        for (sn, tid), m in miss_by_task.items():
+            if (sn, tid) not in seen_tasks:
+                base.setdefault("per_task", []).append({
+                    "suite": sn, "task_id": tid, "task_instruction": "", "n_trials": m,
+                    "env_success_count": 0, "env_success_rate": 0.0,
+                    "strict_finish_success_count": 0, "strict_finish_success_rate": 0.0,
+                    "avg_turns": 0.0, "avg_wall_s": 0.0, "avg_visible_pause_ms": 0.0, "avg_vlm_wall_ms": 0.0,
+                    "high_tier_turns": 0, "watchdog_events": 0, "preview_rejections": 0,
+                    "failure_summaries": ["missing_or_crashed"] * m,
+                    "missing_or_crashed_episodes": m,
+                })
+        base["per_task"] = sorted(base.get("per_task", []), key=_task_sort_key)
+    return base
+
+
+def _aggregate_real_records(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute aggregate metrics across a list of episode record dicts."""
     n = len(records)
     if n == 0:
@@ -825,31 +1945,57 @@ def build_summary_and_report(
 
     matched_ablation: Dict[str, Any] = {}
     if len(ordered_conds) >= 2:
-        key_sets = [
+        # B4 (#474): scheduled common keys for CR vs strictly completed (non-placeholder) common keys for timing speedup
+        sched_key_sets = [
             {(r["suite"], r["task_id"], r["init_state_id"]) for r in by_cond[c]}
             for c in ordered_conds
         ]
-        common_keys = set.intersection(*key_sets) if key_sets else set()
+        completed_key_sets = [
+            {
+                (r["suite"], r["task_id"], r["init_state_id"])
+                for r in by_cond[c]
+                if not r.get("_missing_placeholder")
+            }
+            for c in ordered_conds
+        ]
+        common_keys = set.intersection(*sched_key_sets) if sched_key_sets else set()
+        common_completed_keys = set.intersection(*completed_key_sets) if completed_key_sets else set()
         if common_keys:
             matched_ablation["common_episode_count"] = len(common_keys)
+            matched_ablation["common_completed_episode_count"] = len(common_completed_keys)
             mc_dict = {
                 c: aggregate_records(
                     [r for r in by_cond[c] if (r["suite"], r["task_id"], r["init_state_id"]) in common_keys]
                 )
                 for c in ordered_conds
             }
+            mc_timing = {
+                c: aggregate_records(
+                    [
+                        r for r in by_cond[c]
+                        if (not r.get("_missing_placeholder"))
+                        and (r["suite"], r["task_id"], r["init_state_id"]) in common_completed_keys
+                    ]
+                )
+                for c in ordered_conds
+            } if common_completed_keys else {}
             base_c = ordered_conds[0]
-            base_wall = mc_dict[base_c]["avg_wall_s"]
-            base_turns = mc_dict[base_c]["avg_turns"]
+            base_wall = float((mc_timing.get(base_c) or {}).get("avg_wall_s", 0.0))
+            base_turns = float((mc_timing.get(base_c) or {}).get("avg_turns", 0.0))
             for c in ordered_conds:
-                cw = mc_dict[c]["avg_wall_s"]
-                ct = mc_dict[c]["avg_turns"]
-                mc_dict[c]["wall_speedup_vs_base"] = round(base_wall / cw, 2) if cw > 0 else 0.0
-                mc_dict[c]["turn_reduction_vs_base"] = round(base_turns / ct, 2) if ct > 0 else 0.0
+                cw = float((mc_timing.get(c) or {}).get("avg_wall_s", 0.0))
+                ct = float((mc_timing.get(c) or {}).get("avg_turns", 0.0))
+                mc_dict[c]["matched_completed_avg_wall_s"] = cw
+                mc_dict[c]["matched_completed_avg_turns"] = ct
+                mc_dict[c]["wall_speedup_vs_base"] = round(base_wall / cw, 2) if (cw > 0 and base_wall > 0) else 0.0
+                mc_dict[c]["turn_reduction_vs_base"] = round(base_turns / ct, 2) if (ct > 0 and base_turns > 0) else 0.0
             matched_ablation["baseline_condition"] = base_c
             matched_ablation["conditions"] = mc_dict
 
-    perc_modes = sorted({str(r.get("perception_mode", "visual_rgbd")) for r in all_records})
+    perc_modes = sorted({
+        str(r.get("perception_mode") or "missing")
+        for r in all_records if not r.get("_missing_placeholder")
+    }) or ["missing"]
 
     summary = {
         "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -864,7 +2010,7 @@ def build_summary_and_report(
         "episodes_index": [
             {
                 "condition": r.get("condition"),
-                "perception_mode": r.get("perception_mode", "visual_rgbd"),
+                "perception_mode": r.get("perception_mode") or "missing",
                 "allow_sim_oracle": r.get("allow_sim_oracle", False),
                 "suite": r.get("suite"),
                 "task_id": r.get("task_id"),
@@ -888,11 +2034,21 @@ def build_summary_and_report(
     }
 
     md: List[str] = []
-    mode_tag = "PURE VISUAL RGB-D + SAM3 (0% SIM ORACLE)" if perc_modes == ["visual_rgbd"] else ", ".join(perc_modes)
+    if perc_modes == ["visual_rgbd"]:
+        vi = (run_meta or {}).get("vision_identity") or {}
+        vmodel = str(vi.get("model") or "unverified_vision_model").strip()
+        vmode = str(vi.get("vision_verification_mode") or vi.get("mode") or "unverified").strip()
+        mode_tag = f"PURE VISUAL RGB-D + {vmodel} (0% SIM ORACLE; {vmode})"
+    else:
+        mode_tag = ", ".join(perc_modes)
     loop_tag = str((run_meta or {}).get("loop_mode", "streaming_v4"))
     ver_tag = "v5.0 (3-Clock Async)" if loop_tag == "async_3clock" else "v4 (Streaming)"
     md.append(f"# Skydive-RUA {ver_tag} — LIBERO Benchmark & Ablation Report ({mode_tag})")
     md.append("")
+    if (run_meta or {}).get("UNVERIFIED_no_manifest"):
+        md.append("> [!WARNING]")
+        md.append("> **UNVERIFIED - NO MANIFEST**: Recomputed with `--allow-unverified-recompute` without `run_manifest.json`; missing, deleted, or mismatched trials cannot be verified.")
+        md.append("")
     md.append(f"- **Generated (UTC)**: `{summary['generated_utc']}`")
     if run_meta:
         md.append(
@@ -905,11 +2061,11 @@ def build_summary_and_report(
     md.append("## 1. Headline Metrics: Completion Rate & Completion Time")
     md.append("")
     md.append(
-        "| Condition | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Exec / Pause (s) | Avg VLM Turns | "
+        "| Condition | Episodes | **Completion Rate** | **Avg Wall Time (All) (s)** | **Avg Completion Time (Successes Only) (s)** | Exec / Pause (s) | Avg VLM Turns | "
         "Perception (ms) | Preview (ms) | VLM Wall (ms) | TTFT / **TTFA (ms)** | **Decode Overlap (ms)** | "
         "**Visible Pause (ms)** | Cache Hit | Low/High | Watchdog (Empty/Coll) | Preview Rej |"
     )
-    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for c in ordered_conds:
         s = conditions_summary[c]
         lat = s["latency_ms"]
@@ -927,6 +2083,7 @@ def build_summary_and_report(
             f"| `{c}` | {s['n_episodes']} | "
             f"**{s['env_success_rate']*100:.1f}%** ({s['env_success_count']}/{s['n_episodes']}) | "
             f"**{s['avg_wall_s']:.2f}s** (p50 {s['p50_wall_s']:.1f}s) | "
+            f"{s.get('avg_success_wall_s', 0.0):.2f}s | "
             f"{s['avg_exec_s']:.2f}s / {s['avg_visible_pause_total_s']:.2f}s | "
             f"{s['avg_turns']:.2f} | "
             f"{lat['perception_mean']:.1f} | {lat['preview_mean']:.1f} | "
@@ -962,7 +2119,7 @@ def build_summary_and_report(
         md.append(f"### Condition: `{c}`")
         md.append("")
         md.append(
-            "| Suite | Episodes | **Completion Rate** | **Avg Completion Time (s)** | Success Time (s) | "
+            "| Suite | Episodes | **Completion Rate** | **Avg Wall Time (All) (s)** | **Avg Completion Time (Successes Only) (s)** | "
             "Avg VLM Turns | VLM Wall (ms) | Visible Pause (ms) |"
         )
         md.append("|---|---:|---:|---:|---:|---:|---:|---:|")
@@ -985,13 +2142,16 @@ def build_summary_and_report(
     if matched_ablation.get("common_episode_count", 0) > 0:
         mc = matched_ablation["conditions"]
         base_c = matched_ablation["baseline_condition"]
+        timing_n = matched_ablation.get("common_completed_episode_count", 0)
         md.append(
-            f"## 3. Controlled Matched Ablation (`N = {matched_ablation['common_episode_count']}` Identical Init States, Baseline=`{base_c}`)"
+            f"## 3. Controlled Matched Ablation (`N_sched = {matched_ablation['common_episode_count']}` Scheduled, "
+            f"`timing_n = {timing_n}` Common Completed, Baseline=`{base_c}`)"
         )
         md.append("")
         md.append(
-            "| Condition | **Completion Rate** | **Completion Time (s)** | **Speedup vs Base** | Avg Turns | **Turn Reduction** | "
-            "VLM Wall (ms) | **TTFA (ms)** | **Decode Overlap (ms)** | Visible Pause (ms) | Cache Hit | Watchdog Recoveries |"
+            "| Condition | **Completion Rate** | **Matched Timing Wall (s)** (`timing_n`) | **Speedup vs Base** | "
+            "Matched Timing Turns | **Turn Reduction** | VLM Wall (ms) | **TTFA (ms)** | **Decode Overlap (ms)** | "
+            "Visible Pause (ms) | Cache Hit | Watchdog Recoveries |"
         )
         md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
         for c in ordered_conds:
@@ -999,10 +2159,12 @@ def build_summary_and_report(
             lat = s["latency_ms"]
             sw = s["safety_and_watchdog"]
             rec_str = f"{sw['episodes_recovered_after_watchdog']}/{sw['episodes_with_watchdog']}"
+            mt_wall = float(s.get("matched_completed_avg_wall_s", 0.0))
+            mt_turns = float(s.get("matched_completed_avg_turns", 0.0))
             md.append(
                 f"| `{c}` | **{s['env_success_rate']*100:.1f}%** ({s['env_success_count']}/{s['n_episodes']}) | "
-                f"**{s['avg_wall_s']:.2f}s** | **{s['wall_speedup_vs_base']:.2f}x** | "
-                f"{s['avg_turns']:.2f} | **{s['turn_reduction_vs_base']:.2f}x** | "
+                f"**{mt_wall:.2f}s** (n={timing_n}) | **{s['wall_speedup_vs_base']:.2f}x** | "
+                f"{mt_turns:.2f} | **{s['turn_reduction_vs_base']:.2f}x** | "
                 f"{lat['vlm_wall_mean']:.0f} | **{lat.get('ttfa_mean', 0.0):.0f}** | "
                 f"**{lat.get('streaming_decode_hidden_per_ep_ms', 0.0):.0f}** | "
                 f"**{lat['visible_pause_mean']:.0f}** | {s['prompt_cache']['hit_ratio']*100:.1f}% | {rec_str} |"
@@ -1078,31 +2240,54 @@ def write_summary_and_report(
     run_meta: Optional[Dict[str, Any]] = None,
     sys_start: Optional[Dict[str, Any]] = None,
     sys_end: Optional[Dict[str, Any]] = None,
+    partial: bool = False,
 ) -> Dict[str, Any]:
+    meta = dict(run_meta or {})
+    if partial:
+        meta["partial_in_progress"] = True
     summary, report_md = build_summary_and_report(
-        output_dir, all_records, run_meta=run_meta, sys_start=sys_start, sys_end=sys_end
+        output_dir, all_records, run_meta=meta, sys_start=sys_start, sys_end=sys_end
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_s = output_dir / ".summary.json.tmp"
-    tmp_r = output_dir / ".report.md.tmp"
+    sfx_s, sfx_r = ("summary.partial.json", "report.partial.md") if partial else ("summary.json", "report.md")
+    tmp_s = output_dir / ("." + sfx_s + ".tmp")
+    tmp_r = output_dir / ("." + sfx_r + ".tmp")
     tmp_s.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_r.write_text(report_md, encoding="utf-8")
-    tmp_s.replace(output_dir / "summary.json")
-    tmp_r.replace(output_dir / "report.md")
+    tmp_s.replace(output_dir / sfx_s)
+    tmp_r.replace(output_dir / sfx_r)
+    if not partial:
+        for stale in ("summary.partial.json", "report.partial.md"):
+            try:
+                (output_dir / stale).unlink()
+            except OSError:
+                pass
     return summary
 
 
-def load_all_saved_records(ep_root: Path) -> List[Dict[str, Any]]:
+def load_all_saved_records_checked(ep_root: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Load episode records; unreadable / non-object files are returned, never silently dropped."""
     records: List[Dict[str, Any]] = []
+    unreadable: List[str] = []
     if not ep_root.exists():
-        return records
+        return records, unreadable
     for p in sorted(ep_root.rglob("*.json")):
         if p.name.startswith("."):
             continue
         try:
-            records.append(json.loads(p.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                raise ValueError("record is not a JSON object")
+            records.append(d)
+        except Exception as exc:
+            unreadable.append("%s: %s" % (p.name, type(exc).__name__))
+    return records, unreadable
+
+
+def load_all_saved_records(ep_root: Path) -> List[Dict[str, Any]]:
+    records, unreadable = load_all_saved_records_checked(ep_root)
+    for u in unreadable:
+        print("[eval_libero] WARNING: unreadable episode record excluded: %s" % u, file=sys.stderr, flush=True)
     return records
 
 
@@ -1124,45 +2309,76 @@ def run_parallel_coordinator(
     sys_start = sample_system_resources(gpu_ids)
     check_resource_guard_or_abort(sys_start)
 
+    vision_identity = resolve_vision_identity_for_gpus(
+        args.perception_mode,
+        gpu_ids,
+        args.vision_base_port,
+        explicit_url=args.vision_server_url,
+        require_active_3d=conditions_require_active_3d(conditions),
+        expected_weights_sha256=getattr(args, "expected_vision_weights_sha256", None),
+    )
+    cfg_fields = effective_config_fields(args, vision_identity=vision_identity)
+    cfg_fp = effective_config_fingerprint(args, vision_identity=vision_identity)
+    code_rev = compute_code_revision()
+    os.environ["SKYDIVE_RUN_CODE_REV"] = code_rev  # pin one revision for every worker of this run
+    expected_keys: List[Tuple[str, str, int, int]] = [
+        (cond, sname, tid, init_id) for cond in conditions for (sname, tid, init_id) in episodes
+    ]
+    _prepare_or_validate_manifest(
+        out_dir, ep_root, expected_keys, cfg_fp, code_rev, cfg_fields, resume=bool(args.resume)
+    )
+    manifest_sha = compute_manifest_sha256(expected_keys, cfg_fp, code_rev, cfg_fields)
+    prior_fin = None
+    if args.resume:
+        try:
+            prior_fin = _verify_resume_state(
+                out_dir,
+                ep_root,
+                expected_keys=expected_keys,
+                cfg_fp=cfg_fp,
+                code_rev=code_rev,
+                manifest_sha256=manifest_sha,
+            )
+        except Exception as exc:
+            raise SystemExit(f"[eval_libero:parallel] REFUSING --resume: invalid run_finalization.json: {exc}")
+
     jobs: List[Tuple[str, str, int, int]] = []
-    for cond in conditions:
-        for sname, tid, init_id in episodes:
-            ep_file = ep_root / cond / f"{sname}__task{tid:02d}__init{init_id:02d}.json"
-            if args.resume and ep_file.exists():
-                continue
-            jobs.append((cond, sname, tid, init_id))
+    resume_mismatch: List[str] = []
+    for cond, sname, tid, init_id in expected_keys:
+        ep_file = canonical_episode_path(ep_root, (cond, sname, tid, init_id))
+        if args.resume and ep_file.exists():
+            try:
+                cached = json.loads(ep_file.read_text(encoding="utf-8"))
+            except Exception:
+                cached = None
+            if (
+                not isinstance(cached, dict)
+                or cached.get("config_hash") != cfg_fp
+                or cached.get("code_revision") != code_rev
+                or _record_key(cached) != (cond, sname, tid, init_id)
+            ):
+                resume_mismatch.append(ep_file.name)
+            continue
+        jobs.append((cond, sname, tid, init_id))
+    if resume_mismatch:
+        raise SystemExit(
+            "[eval_libero:parallel] REFUSING --resume: %d cached episode record(s) were produced under a different "
+            "effective config / code revision (model, seed, perception mode, loop mode, flags, or code) or are "
+            "unverifiable: %s ... Use a clean --output-dir." % (len(resume_mismatch), resume_mismatch[:5])
+        )
 
     requested_workers = int(args.workers) if int(args.workers) > 0 else len(gpu_ids)
     n_workers = max(1, min(requested_workers, len(jobs) if jobs else 1))
     lp_threads = int(os.environ.get("LP_NUM_THREADS", "8"))
 
-    # Pre-flight health check for GPU vision servers in visual_rgbd mode
-    active_gpus = sorted({gpu_ids[w % len(gpu_ids)] for w in range(n_workers)})
-    if args.perception_mode == "visual_rgbd" and not args.skip_vision_health_check:
-        vhealth = check_vision_servers(active_gpus, args.vision_base_port)
-        dead = [g for g, ok in vhealth.items() if not ok]
-        if dead:
-            print(
-                f"[eval_libero:parallel] WARNING: vision servers not reachable on GPUs {dead} "
-                f"(base_port={args.vision_base_port}); falling back to healthy GPUs if any.",
-                flush=True,
-            )
-            healthy = [g for g, ok in vhealth.items() if ok]
-            if healthy:
-                gpu_ids = healthy
-                n_workers = max(1, min(n_workers, len(gpu_ids)))
-            else:
-                print(
-                    "[eval_libero:parallel] WARNING: no HTTP vision server responded; "
-                    "proceeding assuming VisualRGBDPerception loads local GPU model directly.",
-                    flush=True,
-                )
+    # All scheduled GPU vision servers were strictly attested by resolve_vision_identity_for_gpus() above (#597 B1).
 
     run_meta = {
         "mode": args.mode,
         "loop_mode": args.loop_mode,
         "perception_mode": args.perception_mode,
         "allow_sim_oracle": args.perception_mode == "oracle_sim",
+        "vision_identity": vision_identity,
         "conditions": conditions,
         "num_planned_episodes_per_condition": len(episodes),
         "gpus": gpu_ids,
@@ -1183,10 +2399,27 @@ def run_parallel_coordinator(
     )
 
     if not jobs:
-        recs = load_all_saved_records(ep_root)
-        return write_summary_and_report(
-            out_dir, recs, run_meta=run_meta, sys_start=sys_start, sys_end=sample_system_resources(gpu_ids)
-        )
+        preserved_rcs = {int(k): int(v) for k, v in (prior_fin.get("worker_rcs") or {}).items()} if prior_fin else {}
+        try:
+            summary, _valid, integrity = _reconciled_write(
+                out_dir,
+                ep_root,
+                run_meta=run_meta,
+                sys_start=sys_start,
+                sys_end=sample_system_resources(gpu_ids),
+                expected_keys=expected_keys,
+                cfg_fp=cfg_fp,
+                code_rev=code_rev,
+                worker_rcs=preserved_rcs,
+                final=True,
+                verify_against_finalization=prior_fin,
+            )
+        except Exception as exc:
+            raise SystemExit(f"[eval_libero:parallel] INTEGRITY FAILURE on no-work --resume: {exc}")
+        if not integrity["ok"]:
+            print("[eval_libero:parallel] INTEGRITY FAILURE: %s" % json.dumps(integrity), flush=True)
+            raise SystemExit(2)
+        return summary or {}
 
     shards: List[List[Tuple[str, str, int, int]]] = [[] for _ in range(n_workers)]
     for i, job in enumerate(jobs):
@@ -1232,39 +2465,104 @@ def run_parallel_coordinator(
             cmd.append("--resume")
         if args.enable_midflight_hotswap:
             cmd.append("--enable-midflight-hotswap")
+        if getattr(args, "enable_rtc_handover", False):
+            cmd.append("--enable-rtc-handover")
+        if getattr(args, "enable_proprio_stream_feed", False):
+            cmd.append("--enable-proprio-stream-feed")
+        if getattr(args, "save_videos", False):
+            cmd.append("--save-videos")
+        cmd.extend(["--video-limit", str(int(getattr(args, "video_limit", 3)))])
+        if getattr(args, "expected_vision_weights_sha256", None):
+            cmd.extend(["--expected-vision-weights-sha256", str(args.expected_vision_weights_sha256)])
         if args.verbose:
             cmd.append("--verbose")
         with open(log_file, "w", encoding="utf-8") as lf:
             proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         return proc.returncode
 
-    with ThreadPoolExecutor(max_workers=n_workers) as ex:
-        futs = {ex.submit(_run_shard, wid, sh): wid for wid, sh in enumerate(shards) if sh}
-        while futs:
-            done_now = [f for f in list(futs.keys()) if f.done()]
-            for f in done_now:
-                wid = futs.pop(f)
-                rc = f.result()
-                print(f"[eval_libero:parallel] worker {wid} (gpu {gpu_ids[wid % len(gpu_ids)]}) exited rc={rc}", flush=True)
-            recs = load_all_saved_records(ep_root)
-            sys_now = sample_system_resources(gpu_ids)
-            if recs:
-                write_summary_and_report(out_dir, recs, run_meta=run_meta, sys_start=sys_start, sys_end=sys_now)
-                succ = sum(1 for r in recs if r.get("env_success"))
-                print(
-                    f"[eval_libero:parallel] progress: {len(recs)}/{len(conditions)*len(episodes)} eps "
-                    f"(succ={succ}/{len(recs)}={succ/len(recs)*100:.1f}%) "
-                    f"RAM={sys_now.get('ram_used_pct')}% SHM={sys_now.get('shm_used_pct_cap')}% "
-                    f"GPU_min_util={sys_now.get('gpu_min_util_pct')}%",
-                    flush=True,
+    prior_attempts = list(prior_fin.get("attempts") or []) if prior_fin else []
+    write_run_finalization(
+        out_dir,
+        ep_root,
+        expected_keys=expected_keys,
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        manifest_sha256=manifest_sha,
+        worker_rcs={-1: -1},
+        integrity={"ok": False, "scheduled_episodes": len(expected_keys), "completed_episodes": 0},
+        prior_attempts=prior_attempts,
+        in_progress=True,
+    )
+    worker_rcs: Dict[int, int] = {}
+    par_finalized = False
+    try:
+        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+            futs = {ex.submit(_run_shard, wid, sh): wid for wid, sh in enumerate(shards) if sh}
+            while futs:
+                done_now = [f for f in list(futs.keys()) if f.done()]
+                for f in done_now:
+                    wid = futs.pop(f)
+                    try:
+                        rc = int(f.result())
+                    except Exception as exc:  # a crashed coordinator thread is a failed worker, never silent
+                        print(f"[eval_libero:parallel] worker {wid} coordinator thread raised {type(exc).__name__}: {exc}", flush=True)
+                        rc = -1
+                    worker_rcs[wid] = rc
+                    print(f"[eval_libero:parallel] worker {wid} (gpu {gpu_ids[wid % len(gpu_ids)]}) exited rc={rc}", flush=True)
+                sys_now = sample_system_resources(gpu_ids)
+                _sm, recs, _ig = _reconciled_write(
+                    out_dir, ep_root, run_meta=run_meta, sys_start=sys_start, sys_end=sys_now,
+                    expected_keys=expected_keys, cfg_fp=cfg_fp, code_rev=code_rev, worker_rcs=worker_rcs, final=False,
                 )
-            if futs:
-                time.sleep(10.0)
+                if recs:
+                    succ = sum(1 for r in recs if r.get("env_success"))
+                    print(
+                        f"[eval_libero:parallel] progress: {len(recs)}/{len(conditions)*len(episodes)} eps "
+                        f"(succ={succ}/{len(recs)}={succ/len(recs)*100:.1f}%) "
+                        f"RAM={sys_now.get('ram_used_pct')}% SHM={sys_now.get('shm_used_pct_cap')}% "
+                        f"GPU_min_util={sys_now.get('gpu_min_util_pct')}%",
+                        flush=True,
+                    )
+                if futs:
+                    time.sleep(10.0)
 
-    all_recs = load_all_saved_records(ep_root)
-    sys_end = sample_system_resources(gpu_ids)
-    summary = write_summary_and_report(out_dir, all_recs, run_meta=run_meta, sys_start=sys_start, sys_end=sys_end)
-    print(f"\n[eval_libero:parallel] DONE! {len(all_recs)} episodes -> {out_dir / 'summary.json'} & report.md", flush=True)
+        sys_end = sample_system_resources(gpu_ids)
+        valid_recs, _ph_recs, integrity, _meta = _reconcile_only(
+            ep_root, run_meta=run_meta, expected_keys=expected_keys,
+            cfg_fp=cfg_fp, code_rev=code_rev, worker_rcs=worker_rcs,
+        )
+        fin_rec = write_run_finalization(
+            out_dir, ep_root, expected_keys=expected_keys, cfg_fp=cfg_fp, code_rev=code_rev,
+            manifest_sha256=manifest_sha, worker_rcs=worker_rcs, integrity=integrity,
+            prior_attempts=prior_attempts, in_progress=False,
+        )
+        par_finalized = True
+        summary, valid_recs, integrity = _reconciled_write(
+            out_dir, ep_root, run_meta=run_meta, sys_start=sys_start, sys_end=sys_end,
+            expected_keys=expected_keys, cfg_fp=cfg_fp, code_rev=code_rev, worker_rcs=worker_rcs,
+            final=True, verify_against_finalization=fin_rec, require_not_in_progress=True,
+        )
+    finally:
+        if not par_finalized:
+            crash_rcs = dict(worker_rcs)
+            crash_rcs[-1] = -1
+            _, _, crash_integ, _ = _reconcile_only(
+                ep_root, run_meta=run_meta, expected_keys=expected_keys,
+                cfg_fp=cfg_fp, code_rev=code_rev, worker_rcs=crash_rcs,
+            )
+            write_run_finalization(
+                out_dir, ep_root, expected_keys=expected_keys, cfg_fp=cfg_fp, code_rev=code_rev,
+                manifest_sha256=manifest_sha, worker_rcs=crash_rcs, integrity=crash_integ,
+                prior_attempts=prior_attempts, in_progress=False,
+            )
+    if summary is None:
+        print("[eval_libero:parallel] INTEGRITY FAILURE: no valid episode records: %s" % json.dumps(integrity), flush=True)
+        raise SystemExit(2)
+    print(
+        f"\n[eval_libero:parallel] DONE! {integrity['completed_episodes']}/{integrity['scheduled_episodes']} scheduled episodes "
+        f"completed (missing/crashed counted as failures) -> {out_dir / 'summary.json'} & report.md",
+        flush=True,
+    )
     for c, s in summary["conditions"].items():
         lat = s["latency_ms"]
         print(
@@ -1273,6 +2571,9 @@ def run_parallel_coordinator(
             f"| vis_pause={lat['visible_pause_mean']:.0f}ms | cache={s['prompt_cache']['hit_ratio']*100:.1f}%",
             flush=True,
         )
+    if not integrity["ok"]:
+        print("[eval_libero:parallel] INTEGRITY FAILURE (exit 2): %s" % json.dumps(integrity), flush=True)
+        raise SystemExit(2)
     return summary
 
 
@@ -1283,22 +2584,97 @@ def run_parallel_coordinator(
 async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    lock_cm = contextlib.nullcontext() if getattr(args, "worker_job_file", None) else _coordinator_lock(out_dir)
+    with lock_cm:
+        return await _run_all_locked(args, out_dir)
+
+
+async def _run_all_locked(args: argparse.Namespace, out_dir: Path) -> Dict[str, Any]:
     ep_root = out_dir / "episodes"
     ep_root.mkdir(parents=True, exist_ok=True)
 
     gpu_ids = parse_gpu_list(args.gpus)
 
     if args.recompute_report:
-        records = load_all_saved_records(ep_root)
+        manifest = load_run_manifest(out_dir)
+        if manifest is None and not getattr(args, "allow_unverified_recompute", False):
+            raise SystemExit(
+                "[recompute] REFUSING: no valid run_manifest.json in %s, so missing/deleted trials cannot be detected. "
+                "Pass --allow-unverified-recompute to publish an explicitly unverified report." % out_dir
+            )
         sys_now = sample_system_resources(gpu_ids)
+        if manifest is not None:
+            mf_cfg = dict(manifest.get("config_fields") or {})
+            recomp_meta = {
+                "mode": "recompute",
+                "gpus": gpu_ids,
+                "model": mf_cfg.get("model", "unknown"),
+                "loop_mode": mf_cfg.get("loop_mode", "unknown"),
+                "perception_mode": mf_cfg.get("perception_mode", "unknown"),
+                "seed": mf_cfg.get("seed"),
+                "max_turns": mf_cfg.get("max_turns"),
+                "max_tokens": mf_cfg.get("max_tokens"),
+                "vision_identity": mf_cfg.get("vision_identity"),
+            }
+            mf_sha = compute_manifest_sha256(
+                manifest["scheduled"], manifest["config_hash"], manifest["code_revision"], mf_cfg
+            )
+            fin = load_verified_run_finalization(
+                out_dir,
+                ep_root,
+                expected_keys=manifest["scheduled"],
+                cfg_fp=manifest["config_hash"],
+                code_rev=manifest["code_revision"],
+                manifest_sha256=mf_sha,
+                require_exists=True,
+            )
+            assert fin is not None
+            fin_rcs = {int(k): int(v) for k, v in (fin.get("worker_rcs") or {}).items()}
+            summary, valid_recs, integrity = _reconciled_write(
+                out_dir,
+                ep_root,
+                run_meta=recomp_meta,
+                sys_start=None,
+                sys_end=sys_now,
+                expected_keys=manifest["scheduled"],
+                cfg_fp=manifest["config_hash"],
+                code_rev=manifest["code_revision"],
+                worker_rcs=fin_rcs,
+                final=True,
+                verify_against_finalization=fin,
+                require_not_in_progress=True,
+            )
+            print(f"[recompute] manifest-verified: {integrity['completed_episodes']}/{integrity['scheduled_episodes']} "
+                  f"completed -> {out_dir / 'summary.json'} & report.md")
+            if not integrity["ok"]:
+                print("[recompute] INTEGRITY FAILURE: %s" % json.dumps(integrity), flush=True)
+                raise SystemExit(2)
+            return summary or {}
+        records, unreadable = load_all_saved_records_checked(ep_root)
         summary = write_summary_and_report(
             out_dir,
             records,
-            run_meta={"mode": "recompute", "gpus": gpu_ids},
+            run_meta={"mode": "recompute", "gpus": gpu_ids, "UNVERIFIED_no_manifest": True,
+                      "unreadable_records": unreadable[:25]},
             sys_end=sys_now,
         )
-        print(f"[recompute] Loaded {len(records)} episode files -> {out_dir / 'summary.json'} & report.md")
+        print(f"[recompute] UNVERIFIED (no manifest): loaded {len(records)} episode files -> {out_dir / 'summary.json'} & report.md")
+        if unreadable:
+            print(f"[recompute] INTEGRITY FAILURE: {len(unreadable)} unreadable record(s): {unreadable[:5]}", flush=True)
+            raise SystemExit(2)
         return summary
+
+    if (not getattr(args, "worker_job_file", None)) and bool(getattr(args, "resume", False)):
+        raise RuntimeError(
+            "Scored --resume is disabled for strict single-pass grading integrity; use a fresh --output-dir."
+        )
+    if not getattr(args, "worker_job_file", None):
+        existing_ep_files = [p for p in ep_root.rglob("*.json") if not p.name.startswith(".")] if ep_root.exists() else []
+        if (out_dir / "run_manifest.json").exists() or (out_dir / "run_finalization.json").exists() or existing_ep_files:
+            raise FileExistsError(
+                f"Output directory {out_dir} already contains manifest/finalization/episode artifacts; "
+                f"use a fresh --output-dir for scored runs."
+            )
 
     explicit_jobs: Optional[List[Tuple[str, str, int, int]]] = None
     if args.worker_job_file:
@@ -1349,11 +2725,47 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
     sys_start = sample_system_resources(gpu_ids)
     check_resource_guard_or_abort(sys_start)
 
+    vision_identity = resolve_vision_identity_for_gpus(
+        args.perception_mode,
+        gpu_ids,
+        args.vision_base_port,
+        explicit_url=vision_url,
+        require_active_3d=conditions_require_active_3d(conditions),
+        expected_weights_sha256=getattr(args, "expected_vision_weights_sha256", None),
+    )
+    cfg_fields = effective_config_fields(args, vision_identity=vision_identity)
+    cfg_fp = effective_config_fingerprint(args, vision_identity=vision_identity)
+    code_rev = compute_code_revision()
+    assert_pinned_code_revision(code_rev)
+    sp_manifest_sha: Optional[str] = None
+    sp_prior_fin: Optional[Dict[str, Any]] = None
+    if args.worker_job_file:
+        _verify_worker_against_manifest(out_dir, list(explicit_jobs), cfg_fp, code_rev)
+    else:
+        _prepare_or_validate_manifest(
+            out_dir, ep_root, list(explicit_jobs), cfg_fp, code_rev, cfg_fields, resume=bool(args.resume)
+        )
+        sp_manifest_sha = compute_manifest_sha256(list(explicit_jobs), cfg_fp, code_rev, cfg_fields)
+        if args.resume:
+            try:
+                sp_prior_fin = _verify_resume_state(
+                    out_dir,
+                    ep_root,
+                    expected_keys=list(explicit_jobs),
+                    cfg_fp=cfg_fp,
+                    code_rev=code_rev,
+                    manifest_sha256=sp_manifest_sha,
+                )
+            except Exception as exc:
+                raise SystemExit(f"[eval_libero] REFUSING --resume: invalid run_finalization.json: {exc}")
     run_meta = {
         "mode": args.mode,
         "loop_mode": args.loop_mode,
         "perception_mode": args.perception_mode,
         "allow_sim_oracle": allow_sim_oracle,
+        "vision_identity": vision_identity,
+        "config_hash": cfg_fp,
+        "code_revision": code_rev,
         "conditions": conditions,
         "num_planned_jobs": len(explicit_jobs),
         "gpus": gpu_ids,
@@ -1378,26 +2790,107 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
     vlm_client = AstraVLMClient(**vc_kwargs)
 
     all_records: List[Dict[str, Any]] = []
-    cfg_cache: Dict[str, HarnessConfig] = {}
+    cfg_cache: Dict[Tuple[str, str], HarnessConfig] = {}
 
+    if not args.worker_job_file:
+        sp_remaining: List[Tuple[str, str, int, int]] = []
+        for cond, sname, tid, init_id in explicit_jobs:
+            ep_file = canonical_episode_path(ep_root, (cond, sname, tid, init_id))
+            if args.resume and ep_file.exists():
+                try:
+                    cached = json.loads(ep_file.read_text(encoding="utf-8"))
+                except Exception:
+                    cached = None
+                if (
+                    not isinstance(cached, dict)
+                    or cached.get("config_hash") != cfg_fp
+                    or cached.get("code_revision") != code_rev
+                    or _record_key(cached) != (cond, sname, tid, init_id)
+                ):
+                    raise SystemExit(
+                        f"[eval_libero] REFUSING resume of {ep_file.name}: cached record was produced under a different "
+                        f"effective config / code revision (or is unverifiable). Use a clean --output-dir."
+                    )
+                continue
+            sp_remaining.append((cond, sname, tid, init_id))
+
+        if args.resume and not sp_remaining:
+            if hasattr(vlm_client, "aclose"):
+                try:
+                    await vlm_client.aclose()
+                except Exception:
+                    pass
+            elif hasattr(vlm_client, "close"):
+                try:
+                    vlm_client.close()
+                except Exception:
+                    pass
+            preserved_rcs = (
+                {int(k): int(v) for k, v in (sp_prior_fin.get("worker_rcs") or {}).items()} if sp_prior_fin else {}
+            )
+            try:
+                summary, _valid_recs, integrity = _reconciled_write(
+                    out_dir,
+                    ep_root,
+                    run_meta=run_meta,
+                    sys_start=sys_start,
+                    sys_end=sample_system_resources(gpu_ids),
+                    expected_keys=list(explicit_jobs),
+                    cfg_fp=cfg_fp,
+                    code_rev=code_rev,
+                    worker_rcs=preserved_rcs,
+                    final=True,
+                    verify_against_finalization=sp_prior_fin,
+                )
+            except Exception as exc:
+                raise SystemExit(f"[eval_libero] INTEGRITY FAILURE on no-work --resume: {exc}")
+            if not integrity["ok"]:
+                print("[eval_libero] INTEGRITY FAILURE (exit 2): %s" % json.dumps(integrity), flush=True)
+                raise SystemExit(2)
+            return summary or {}
+
+        assert sp_manifest_sha is not None
+        write_run_finalization(
+            out_dir,
+            ep_root,
+            expected_keys=list(explicit_jobs),
+            cfg_fp=cfg_fp,
+            code_rev=code_rev,
+            manifest_sha256=sp_manifest_sha,
+            worker_rcs={0: -1},
+            integrity={"ok": False, "scheduled_episodes": len(explicit_jobs), "completed_episodes": 0},
+            prior_attempts=(sp_prior_fin.get("attempts") if sp_prior_fin else None),
+            in_progress=True,
+        )
+
+    sp_loop_completed = False
     try:
         for idx, (cond, sname, tid, init_id) in enumerate(explicit_jobs, 1):
             cond_dir = ep_root / cond
             cond_dir.mkdir(parents=True, exist_ok=True)
-            if cond not in cfg_cache:
-                cfg_cache[cond] = build_ablation_config(
+            cfg_key = (cond, sname)
+            if cfg_key not in cfg_cache:
+                cfg_cache[cfg_key] = build_ablation_config(
                     cond,
                     max_turns=args.max_turns,
                     max_tokens=args.max_tokens,
                     enable_midflight_hotswap=args.enable_midflight_hotswap,
+                    enable_rtc_handover=getattr(args, "enable_rtc_handover", False),
+                    enable_proprio_stream_feed=getattr(args, "enable_proprio_stream_feed", False),
                     loop_mode=args.loop_mode,
+                    max_sim_steps=official_max_steps_for_suite(sname),
                     verbose=args.verbose,
                 )
-            cfg = cfg_cache[cond]
+            cfg = cfg_cache[cfg_key]
 
             ep_file = cond_dir / f"{sname}__task{tid:02d}__init{init_id:02d}.json"
             if args.resume and ep_file.exists():
                 cached = json.loads(ep_file.read_text(encoding="utf-8"))
+                if cached.get("config_hash") != cfg_fp or cached.get("code_revision") != code_rev:
+                    raise SystemExit(
+                        f"[eval_libero] REFUSING resume of {ep_file.name}: cached record was produced under a different "
+                        f"effective config / code revision (or is unverifiable). Use a clean --output-dir."
+                    )
                 all_records.append(cached)
                 print(
                     f"  [RESUME {cond}] ({idx}/{len(explicit_jobs)}) {sname} task={tid} init={init_id} "
@@ -1406,6 +2899,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 )
                 continue
 
+            _claim_trial_slot(out_dir, (cond, sname, tid, init_id))
             sys_snap = sample_system_resources(gpu_ids)
             check_resource_guard_or_abort(sys_snap)
 
@@ -1451,6 +2945,7 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     if hasattr(prompts, "build_tools")
                     else tools
                 )
+                cond_tools = _filter_tools_for_config(cond_tools, cfg)
                 ep_res = await run_episode(
                     task_instruction=instruction,
                     env=env,
@@ -1469,12 +2964,28 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 ep_res.strict_finish_success = strict_ok
                 diag = diagnose_episode(ep_res, env=env, perception=perception)
                 rec = ep_res.to_dict()
+                # B1 (#523/#553): verify EpisodeResult provenance matches expected WITHOUT overwriting it!
+                exp_ep_pm = expected_episode_perception_mode(cond, args.perception_mode)
+                ep_pm = rec.get("perception_mode")
+                ep_oracle = rec.get("sim_oracle_allowed")
+                if not isinstance(ep_pm, str) or ep_pm.strip().lower() != exp_ep_pm:
+                    raise ValueError(
+                        f"Contradictory EpisodeResult.perception_mode={ep_pm!r} vs expected {exp_ep_pm!r} "
+                        f"(condition={cond!r}, requested={args.perception_mode!r})"
+                    )
+                if not isinstance(ep_oracle, bool) or ep_oracle is not allow_sim_oracle:
+                    raise ValueError(
+                        f"Contradictory EpisodeResult.sim_oracle_allowed={ep_oracle!r} vs "
+                        f"expected allow_sim_oracle={allow_sim_oracle!r}"
+                    )
                 rec["env_success"] = env_ok
                 rec["strict_finish_success"] = strict_ok
                 rec.update({
                     "condition": cond,
-                    "perception_mode": args.perception_mode,
+                    "perception_mode": ep_pm.strip().lower(),
+                    "requested_perception_mode": args.perception_mode,
                     "allow_sim_oracle": allow_sim_oracle,
+                    "sim_oracle_allowed": ep_oracle,
                     "gpu_id": gpu_ids[0],
                     "suite": sname,
                     "task_id": tid,
@@ -1485,14 +2996,21 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     "episode_file": str(ep_file.relative_to(out_dir)),
                     "resource_snapshot": sample_system_resources(gpu_ids),
                 })
+                prov_err = _validate_oracle_provenance(
+                    rec, expected_requested_perception_mode=args.perception_mode
+                )
+                if prov_err is not None:
+                    raise ValueError(f"Episode record provenance violation: {prov_err}")
             except Exception as exc:
                 wall_s = time.perf_counter() - t0
                 tb = traceback.format_exc()
                 print(f"  [ERROR {cond}] {sname} task={tid} init={init_id}: {exc}\n{tb}", flush=True)
                 rec = {
                     "condition": cond,
-                    "perception_mode": args.perception_mode,
+                    "perception_mode": expected_episode_perception_mode(cond, args.perception_mode),
+                    "requested_perception_mode": args.perception_mode,
                     "allow_sim_oracle": allow_sim_oracle,
+                    "sim_oracle_allowed": allow_sim_oracle,
                     "gpu_id": gpu_ids[0],
                     "suite": sname,
                     "task_id": tid,
@@ -1535,9 +3053,11 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                     except Exception:
                         pass
 
-            tmp_ep = ep_file.with_suffix(".json.tmp")
-            tmp_ep.write_text(json.dumps(rec, indent=2, ensure_ascii=False), encoding="utf-8")
-            tmp_ep.replace(ep_file)
+            rec["config_hash"] = cfg_fp
+
+            rec["code_revision"] = code_rev
+
+            _write_episode_once(ep_file, json.dumps(rec, indent=2, ensure_ascii=False))
             all_records.append(rec)
 
             print(
@@ -1551,14 +3071,20 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 flush=True,
             )
 
-            if not args.skip_report_write:
-                write_summary_and_report(
+            if (not args.skip_report_write) and (not args.worker_job_file):
+                _reconciled_write(
                     out_dir,
-                    all_records,
+                    ep_root,
                     run_meta=run_meta,
                     sys_start=sys_start,
                     sys_end=sample_system_resources(gpu_ids),
+                    expected_keys=list(explicit_jobs),
+                    cfg_fp=cfg_fp,
+                    code_rev=code_rev,
+                    worker_rcs={},
+                    final=False,
                 )
+        sp_loop_completed = True
     finally:
         if hasattr(vlm_client, "aclose"):
             try:
@@ -1570,28 +3096,92 @@ async def run_all(args: argparse.Namespace) -> Dict[str, Any]:
                 vlm_client.close()
             except Exception:
                 pass
+        if (not args.worker_job_file) and (not sp_loop_completed) and sp_manifest_sha is not None:
+            _, _, crash_integ, _ = _reconcile_only(
+                ep_root, run_meta=run_meta, expected_keys=list(explicit_jobs),
+                cfg_fp=cfg_fp, code_rev=code_rev, worker_rcs={0: -1},
+            )
+            write_run_finalization(
+                out_dir,
+                ep_root,
+                expected_keys=list(explicit_jobs),
+                cfg_fp=cfg_fp,
+                code_rev=code_rev,
+                manifest_sha256=sp_manifest_sha,
+                worker_rcs={0: -1},
+                integrity=crash_integ,
+                prior_attempts=(sp_prior_fin.get("attempts") if sp_prior_fin else None),
+                in_progress=False,
+            )
 
-    if args.skip_report_write:
+    if args.skip_report_write or args.worker_job_file:
         return {"n_completed_in_worker": len(all_records)}
 
     sys_end = sample_system_resources(gpu_ids)
-    summary = write_summary_and_report(
+    _valid_recs, _ph_recs, integrity, _meta = _reconcile_only(
+        ep_root,
+        run_meta=run_meta,
+        expected_keys=list(explicit_jobs),
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        worker_rcs={},
+    )
+    assert sp_manifest_sha is not None
+    sp_rc = {0: 0 if integrity["ok"] else 2}
+    _valid_recs, _ph_recs, integrity, _meta = _reconcile_only(
+        ep_root,
+        run_meta=run_meta,
+        expected_keys=list(explicit_jobs),
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        worker_rcs=sp_rc,
+    )
+    fin_rec = write_run_finalization(
         out_dir,
-        all_records,
+        ep_root,
+        expected_keys=list(explicit_jobs),
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        manifest_sha256=sp_manifest_sha,
+        worker_rcs=sp_rc,
+        integrity=integrity,
+        prior_attempts=(sp_prior_fin.get("attempts") if sp_prior_fin else None),
+        in_progress=False,
+    )
+    summary, _valid_recs, integrity = _reconciled_write(
+        out_dir,
+        ep_root,
         run_meta=run_meta,
         sys_start=sys_start,
         sys_end=sys_end,
+        expected_keys=list(explicit_jobs),
+        cfg_fp=cfg_fp,
+        code_rev=code_rev,
+        worker_rcs=sp_rc,
+        final=True,
+        verify_against_finalization=fin_rec,
+        require_not_in_progress=True,
     )
-    print(f"\n[eval_libero] DONE! Wrote {out_dir / 'summary.json'} and {out_dir / 'report.md'}", flush=True)
+    if summary is None:
+        print("[eval_libero] INTEGRITY FAILURE: no valid episode records: %s" % json.dumps(integrity), flush=True)
+        raise SystemExit(2)
+    print(
+        f"\n[eval_libero] DONE! {integrity['completed_episodes']}/{integrity['scheduled_episodes']} scheduled episodes "
+        f"completed -> {out_dir / 'summary.json'} & report.md",
+        flush=True,
+    )
     for c, s in summary["conditions"].items():
         lat = s["latency_ms"]
         print(
             f"  SUMMARY {c}: completion={s['env_success_count']}/{s['n_episodes']} ({s['env_success_rate']*100:.1f}%) "
-            f"| time={s['avg_wall_s']:.2f}s | turns={s['avg_turns']:.2f} "
+            f"| wall_all={s['avg_wall_s']:.2f}s | turns={s['avg_turns']:.2f} "
             f"| vis_pause={lat['visible_pause_mean']:.0f}ms (vlm={lat['vlm_wall_mean']:.0f}ms, hidden={lat['lookahead_hidden_mean_all_turns']:.0f}ms) "
             f"| cache={s['prompt_cache']['hit_ratio']*100:.1f}%",
             flush=True,
         )
+    if not integrity["ok"]:
+        print("[eval_libero] INTEGRITY FAILURE (exit 2): %s" % json.dumps(integrity), flush=True)
+        raise SystemExit(2)
     return summary
 
 
@@ -1645,13 +3235,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--vision-base-port", type=int, default=18900, help="Base port for GPU vision servers (port = base + gpu_id)")
     p.add_argument("--vision-server-url", default=None, help="Explicit single-worker vision server URL override")
+    p.add_argument("--expected-vision-weights-sha256", default=None, help="Optional 64-hex vision model weights SHA-256 pin")
     p.add_argument("--skip-vision-health-check", action="store_true")
     p.add_argument("--worker-job-file", default=None, help=argparse.SUPPRESS)
     p.add_argument("--skip-report-write", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--save-videos", action="store_true", help="Export HUD MP4 videos")
     p.add_argument("--video-limit", type=int, default=3, help="Max videos per condition (0=unlimited)")
     p.add_argument("--resume", action="store_true", help="Skip already-completed episode JSONs in output-dir")
-    p.add_argument("--recompute-report", action="store_true", help="Recompute summary.json + report.md from saved episodes")
+    p.add_argument("--recompute-report", action="store_true", help="Recompute summary.json + report.md from saved episodes (requires run_manifest.json)")
+    p.add_argument("--allow-unverified-recompute", action="store_true", help="Allow --recompute-report without run_manifest.json (report is marked UNVERIFIED)")
+    p.add_argument("--enable-rtc-handover", action="store_true", help="Opt-in RTC inference-delay-aware handover & C2 cross-fade splicing (default: False)")
+    p.add_argument("--enable-proprio-stream-feed", action="store_true", help="Opt-in continuous decimated proprioception & contact stream feed in user turn (default: False)")
     p.add_argument(
         "--enable-midflight-hotswap",
         action="store_true",

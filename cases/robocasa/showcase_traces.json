@@ -1,0 +1,129 @@
+{
+  "benchmark": "RoboCasa (PandaOmron Mobile-Manipulator Kitchen, Pure RGB-D + Camera-Ray Free-Space + De Luca GMO)",
+  "allow_sim_oracle": false,
+  "verified_runs": {
+    "astra_atomic16_fastest": {
+      "episodes": 16,
+      "solved": 3,
+      "cr_pct": 18.75,
+      "succ_wall_s": 35.39,
+      "distinct_tasks_solved_overall": 15
+    },
+    "astra_fullsplit_atomic_target18": {
+      "episodes": 18,
+      "solved": 2,
+      "cr_pct": 11.11,
+      "succ_wall_s": 69.88,
+      "highlight": "Includes recessed sink basin PickPlaceSinkToCounter"
+    },
+    "astra_fullsplit_atomic65": {
+      "episodes": 65,
+      "solved": 8,
+      "cr_pct": 12.31,
+      "succ_wall_s": 74.59
+    },
+    "deepseek_atomic16_clean": {
+      "episodes": 16,
+      "solved": 2,
+      "cr_pct": 12.5
+    }
+  },
+  "traces": [
+    {
+      "benchmark": "RoboCasa",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "PickPlaceStoveToCounter",
+      "suite": "RoboCasa",
+      "instruction": "Pick the lemon wedge from the pan and place it in the bowl.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 20.61,
+      "total_turns": 1,
+      "sim_steps": null,
+      "note": "20.61s 1-turn stove-to-counter transfer",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboCasa",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "OpenElectricKettleLid",
+      "suite": "RoboCasa",
+      "instruction": "Press the button to open the lid of the electric kettle.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 23.96,
+      "total_turns": 3,
+      "sim_steps": null,
+      "note": "23.96s 3-turn articulated electric kettle lid open",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboCasa",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "CloseElectricKettleLid",
+      "suite": "RoboCasa",
+      "instruction": "Close the lid of the electric kettle.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 31.02,
+      "total_turns": 5,
+      "sim_steps": null,
+      "note": "31.02s 5-turn articulated electric kettle lid close",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboCasa",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "PickPlaceSinkToCounter",
+      "suite": "RoboCasa",
+      "instruction": "Pick the peach from the sink and place it on the plate located on the counter.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 50.65,
+      "total_turns": 4,
+      "sim_steps": null,
+      "note": "50.65s 4-turn recessed sink basin extraction",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboCasa",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "CheesyBread",
+      "suite": "RoboCasa",
+      "instruction": "Pick up the wedge of cheese and place it on the slice of bread to prepare a simple cheese on bread dish.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 65.83,
+      "total_turns": 5,
+      "sim_steps": null,
+      "note": "65.83s 5-turn composite kitchen task",
+      "turns": []
+    },
+    {
+      "benchmark": "RoboCasa",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "OpenElectricKettleLid",
+      "suite": "RoboCasa",
+      "instruction": "Press the button to open the lid of the electric kettle.",
+      "success": true,
+      "official_score": null,
+      "wall_s": 164.29,
+      "total_turns": 12,
+      "sim_steps": null,
+      "note": "DeepSeek articulated electric kettle lid open",
+      "turns": []
+    }
+  ]
+}

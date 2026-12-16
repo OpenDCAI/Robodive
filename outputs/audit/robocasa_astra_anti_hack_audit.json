@@ -1,0 +1,148 @@
+{
+  "verdict": "PASS",
+  "blocking_issue_count": 0,
+  "summary": "The three supplied files pass the scoped oracle and benchmark-rule audit. The adapter reads robot-indexed encoders, computes link and camera poses in scratch FK, and refuses work-surface motion when depth calibration is invalid; no task-ID policy recipe or scene-state fallback is evident. The evaluator revokes actuation before external grading, guards physics steps against the installed environment horizon, and retains failed and missing trials in the scheduled denominator. This is not a hardware-safety pass: the optional base can enter largely unobserved space, and an excessive measured force need not stop the robot. The shared streaming implementation and execution traces were not supplied, so neither first-phase liftoff nor CÂ² hot-swap performance is verified.",
+  "model": "openai/gpt-6.2-astra",
+  "reasoning_effort": "high",
+  "usage": {
+    "input_tokens": 90522,
+    "cached_tokens": 0,
+    "output_tokens": 7860,
+    "reasoning_tokens": 4928,
+    "total_tokens": 98382,
+    "latency_ms": 135915.89,
+    "ttft_ms": 4997.76,
+    "response_status": "completed"
+  },
+  "sim_oracle_issues": [],
+  "overfitting_rule_hacks": [],
+  "real_robot_transferability": {
+    "score_1_to_10": 5,
+    "skydive_streaming_status": "partial",
+    "strengths": [
+      "src/robocasa_env.py:L619-L656, L722-L731, L785-L815 and L829-L881 restrict geometry and camera outputs to robot-owned components and compute their transforms from robot encoders in scratch data. These are not reads of live scene-object poses.",
+      "src/robocasa_env.py:L772-L783 requires the supplied language instruction rather than deriving it from the task ID. L1702-L1722 and L1950-L1959 distinguish an invalid support estimate from a measured table at zero height; the 8 mm clearance is not a fabricated tabletop.",
+      "src/eval_robocasa.py:L1660-L1694 orders policy return, revocation and grading without an intervening actuator call. L1283-L1320 and L1386-L1395 count only verified successes against the original schedule, not just returned records.",
+      "src/robocasa_env.py:L1108-L1132 guards the actual backend step, including reset settling, rather than relying solely on the harness to obey its budget. The return from the underlying simulator step at L1168 is not forwarded as policy reward or success.",
+      "scripts/launch_robocasa.sh:L17-L30 and L56-L70 keep machine configuration external, create a private cache, and avoid printing the resolved repository path, username or hostname in the default banner. No literal credential or private service address was found in the supplied files."
+    ],
+    "gaps": [
+      {
+        "severity": "high",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L1836-L1850 (_apply_fitted_plane); L2217-L2235 (_check_base_path_clear_rgbd)",
+        "issue": "The base corridor passes with 35% observed coverage and no marked obstacle, leaving up to 65% of the tested cells unknown. Even an observed cell needs only two depth returns at any height, not evidence that the chassis volume is free.",
+        "recommendation": "Keep mobility disabled until every newly swept part of the footprint and braking corridor has positive, height-resolved clearance evidence. Test a corridor with one blind obstacle-sized region and require rejection."
+      },
+      {
+        "severity": "high",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L536-L557 (_discover_robot_urdf_indices); L1168-L1180 (step_action); L3166-L3194 (step_controller)",
+        "issue": "Base odometry integrates requested velocity, not measured wheel travel. A stalled or slipping chassis therefore moves the estimated camera and arm frames, while simulated planar slide axes are treated as evidence of a physical lateral-drive capability.",
+        "recommendation": "Use the deployed base's drive model and timestamped wheel encoders, cross-check displacement with IMU or visual odometry, and stop on disagreement. Use measured motion and its uncertainty to trigger recalibration."
+      },
+      {
+        "severity": "high",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L3195-L3212 and L3303-L3329 (step_controller)",
+        "issue": "Even force above the hard threshold cannot trip the stationary stop unless position error also exceeds 35 mm for three ticks. The latch is not checked before the next action, and the mobile branch reports calibration failure as force_exceeded while not using max_f to stop.",
+        "recommendation": "Implement an actuator-level latched stop for arm, torso and base, independent of tracking error at the hard limit. Separate overload, calibration loss and budget exhaustion; require explicit safe re-arm after a stop."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L1032-L1060 and L1065-L1080 (compute_arm_external_force)",
+        "issue": "Differencing M_arm(q)Â·dq includes a mass-matrix derivative term; adding zero-acceleration RNE bias does not by itself yield the stated external torque residual. Torso coupling, wrench regularization and low-pass delay further limit the meaning of the reported newtons.",
+        "recommendation": "Use a consistent momentum observer or inverse-dynamics residual, including moving-base and torso terms where relevant. Validate free-motion bias, load sensitivity and worst-case stop delay against an independent calibrated force sensor."
+      },
+      {
+        "severity": "high",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L2034-L2071 (_is_point_optically_free_space); L2135-L2153 (_effective_z_floor); L2907-L2928 (gateway_preview)",
+        "issue": "A query ray can be invalid or robot-occluded while 12 neighboring pixels see a deeper surface; the function still accepts the patch and can lower the floor. Sampling TCP points on a line also does not check the swept fingers, carried object or elbow against a shelf.",
+        "recommendation": "Require visibility on the query ray itself, treat masked and unknown space as unknown, and check an uncertainty-inflated swept robot and payload volume. Include a regression case with an occluded center pixel surrounded by valid background."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L1642-L1666 (_fit_support_plane_from_rgbd); L1759-L1783 (_apply_fitted_plane)",
+        "issue": "Validation thresholds the standard deviation of absolute residuals, not their magnitude, so a consistent offset can look precise. Refresh can also select a disjoint surface solely because it lies within 20 mm of the tracked height and has enough points.",
+        "recommendation": "Bound held-out absolute error or a high residual quantile, propagate sensor and extrinsic uncertainty, and require spatial association for the same support surface. Treat a disjoint plane as a new calibration rather than silently continuing the old one."
+      },
+      {
+        "severity": "high",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L663-L668 (_discover_robot_urdf_indices); L3222-L3248 and L3285-L3294 (step_controller)",
+        "issue": "The servo discards the IK feasibility result and can command the torso height from the best failed iterate while still issuing an arm command. It also discovers the OSC input reference frame but always constructs the delta in chassis-base axes.",
+        "recommendation": "Reject an infeasible live waypoint before actuation and use the verified controller-frame transform, or refuse unsupported controller configurations. Test preview-to-servo agreement at a joint limit and with a rotated arm mount."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L1391-L1408 (_odom_to_frame, _odom_cam_to_frame_cam); L1756 (_apply_fitted_plane); L2528-L2539 (get_observation)",
+        "issue": "The published robot_base manipulation coordinates are fixed in episode odometry XY and shifted in Z by the fitted tabletop. They are neither the moving base frame nor the unshifted odometry frame, despite the generic frame name and zero frame_origin.",
+        "recommendation": "Publish separate odom, base_link and support-aligned frame IDs with timestamped transforms. Round-trip a depth point through all three frames before and after a measured base movement."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robocasa_env.py",
+        "line_or_symbol": "L2340-L2346 (_gripper_width_from_enc); L3127-L3138, L3203 and L3330 (step_controller)",
+        "issue": "The holding hint changes its upper width threshold from 65 mm to 78 mm at horizon exhaustion, so an unchanged grasp can change classification on a tick with no motion. Width conversion also assumes a particular finger encoder sign convention.",
+        "recommendation": "Use one calibrated jaw-separation function based on pad FK and one grasp estimator in every return branch. Verify that the terminal no-step response preserves the last measured grasp state."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robocasa.py",
+        "line_or_symbol": "L155-L184 (_PolicyEnvFacade); L684-L705 (build_robocasa_harness_config); L1658-L1679 and L1708-L1722 (run_single_episode)",
+        "issue": "Streaming, OTG and async operation are requested by flags, but the recorded TTFT and phase counts do not establish that the first actuator command precedes stream completion. The facade serializes sensor and actuator calls, and src/robocasa_env.py:L2444-L2488 performs rendering and depth fitting under the step lock.",
+        "recommendation": "Trace first complete SSE phase, admission, first actuator write, stream end, tracker update and hot-swap on one monotonic clock. Measure servo deadline misses during depth fitting and position, velocity and acceleration continuity across actual swaps."
+      },
+      {
+        "severity": "high",
+        "file": "src/eval_robocasa.py",
+        "line_or_symbol": "L280-L295 (sanitize_artifact_text); L2477-L2496 (_run_all_locked); L2625-L2633 (main)",
+        "issue": "Multi-worker execution writes unfiltered stdout and stderr to a raw file before redaction; interruption can leave it in the output directory. A single-worker top-level exception can print an ordinary path-bearing traceback, and the token regex does not cover a generic space-separated Bearer credential.",
+        "recommendation": "Redact before writing any bytes to shared storage, route top-level failures through a structured error handler, and allowlist persisted diagnostic fields. Test both normal failure and coordinator interruption with synthetic secret and hostname markers."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robocasa.py",
+        "line_or_symbol": "L307-L308, L336-L359 (_hash_external_repo_checkout); L496-L563 (compute_run_fingerprint); L485-L489 (probe_vision_health_identity)",
+        "issue": "The runtime hash is useful for comparison but cannot reconstruct the supplied untracked adapter and evaluator from HEAD b3e3a49. The external hash omits binary meshes and textures, and the vision service identity is self-reported even when compared with an expected digest.",
+        "recommendation": "Archive the exact working tree and launcher, pin simulator assets and model revisions by content, and publish a reproducible environment manifest. If adversarial provenance is required, anchor its signed digest outside the writable results directory."
+      },
+      {
+        "severity": "low",
+        "file": "src/eval_robocasa.py",
+        "line_or_symbol": "L1254-L1255 (_mean); L1367-L1377, L1386-L1398 (aggregate_records); L1501-L1508 (write_summary_and_report)",
+        "issue": "When no trial succeeds, average success time is rendered as 0.00 seconds rather than undefined. This does not inflate completion rate, but it is a misleading latency value for an ablation.",
+        "recommendation": "Emit null in JSON and N/A in Markdown for empty timing populations, with the corresponding sample count."
+      }
+    ],
+    "module_assessments": {
+      "src/visual_perception.py": "Implementation not supplied. The RoboCasa evaluator passes a restricted facade, instruction-derived concepts and a vision endpoint; downstream segmentation behavior and empty-detection handling are unverified.",
+      "src/prompts.py": "Implementation not supplied. The visible calls use the natural-language instruction and phase budget, not the task ID; the actual prompt text and concept extraction rules cannot be cleared from these call sites.",
+      "src/harness_loop.py": "Implementation not supplied. The caller establishes the post-return grading boundary, but async dispatch, phase pruning, completion receipts and cancellation inside run_episode remain unverified.",
+      "src/libero_env.py": "Not supplied or used as the audited adapter. This verdict provides no evidence about LIBERO or the other benchmark backends.",
+      "src/fast_controller.py": "Implementation not supplied. The visible RoboCasa use is an optional offscreen-render optimization during reset, not evidence about the shared controller's state access or timing.",
+      "src/vlm_client.py": "Implementation not supplied. Client construction and model selection are visible; SSE parsing, endpoint handling and client-side secret hygiene are not.",
+      "src/streaming_otg.py": "Implementation not supplied. The adapter exposes a calibrated SafetyEnvelope and the evaluator supplies OTG limits; neither proves CÂ² continuity, and the adapter's separate linear waypoint interpolator is not such proof."
+    }
+  },
+  "audit_metadata": {
+    "timestamp_utc": "2026-12-16T01:15:34Z",
+    "benchmark_name": "Skydive-RUA RoboCasa Adapter (Round 26 Delta)",
+    "git_head": "b3e3a49",
+    "base_ref": "none",
+    "audited_files": [
+      "src/robocasa_env.py",
+      "src/eval_robocasa.py",
+      "scripts/launch_robocasa.sh"
+    ],
+    "missing_files": [],
+    "diff_chars": 0,
+    "diff_truncated": false,
+    "source_chars": 275353,
+    "prompt_chars": 313588
+  }
+}

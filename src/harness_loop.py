@@ -21,10 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import weakref
 import math
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -53,8 +54,232 @@ _GENERIC_DISCOVERY_LABELS = frozenset({
 })
 
 DEFAULT_MAX_TURNS = 25
-DEFAULT_Z_TABLE_SAFE = 0.015
 DEFAULT_EMPTY_GRASP_WIDTH = 0.003
+
+
+def _resolve_episode_provenance(env: Any, perception: Any, enable_active_3d: bool) -> Tuple[str, bool]:
+    """Derive authoritative (perception_mode, sim_oracle_allowed) consistently across batch/streaming/async."""
+    sim_oracle_allowed = bool(_safe_getattr(env, "allow_sim_oracle", False))
+    perc_mode = getattr(perception, "perception_mode", None) if perception is not None else None
+    env_mode = _safe_getattr(env, "perception_mode", None)
+    if sim_oracle_allowed:
+        mode = str(perc_mode or env_mode or "oracle_sim")
+    elif not enable_active_3d:
+        mode = "raw_rgb"
+    else:
+        mode = str(perc_mode or env_mode or "visual_rgbd")
+    return mode, sim_oracle_allowed
+
+
+def _attach_ready_pose_tcp(receipt: Dict[str, Any], obs: Any) -> None:
+    """Attach calibrated ready_pose_tcp identically across batch, streaming_v4, and async_3clock turns."""
+    if isinstance(obs, Mapping) and obs.get("ready_pose_tcp") is not None:
+        receipt["ready_pose_tcp"] = obs["ready_pose_tcp"]
+
+
+def _phases_equivalent(p_a: Mapping[str, Any], p_b: Mapping[str, Any]) -> bool:
+    """Compare two normalized trajectory phases on action, 6D tcp_pose, gripper, speed, expect_holding, and anchor."""
+    if str(p_a.get("name", "")).strip().lower() != str(p_b.get("name", "")).strip().lower():
+        return False
+    if str(p_a.get("speed", "normal")).strip().lower() != str(p_b.get("speed", "normal")).strip().lower():
+        return False
+    if p_a.get("expect_holding") != p_b.get("expect_holding"):
+        return False
+    if str(p_a.get("anchor_id") or "").strip() != str(p_b.get("anchor_id") or "").strip():
+        return False
+    try:
+        if abs(float(p_a.get("gripper", 1.0)) - float(p_b.get("gripper", 1.0))) > 1e-4:
+            return False
+        ta = [float(x) for x in (p_a.get("tcp_pose") or [])]
+        tb = [float(x) for x in (p_b.get("tcp_pose") or [])]
+        if len(ta) != len(tb) or len(ta) < 3:
+            return False
+        return all(abs(a - b) <= 1e-4 for a, b in zip(ta, tb))
+    except Exception:
+        return False
+
+
+def _snapshot_raw_phase(phase: Mapping[str, Any]) -> Dict[str, Any]:
+    """Return an immutable shallow copy of a decoded VLM phase (with copied tcp_pose) before mutation."""
+    snap = dict(phase)
+    if isinstance(snap.get("tcp_pose"), (list, tuple)):
+        snap["tcp_pose"] = [float(x) for x in snap["tcp_pose"]]
+    return snap
+
+
+def _execute_query_3d_point(
+    perception: Any,
+    plan_args: Mapping[str, Any],
+    env: Any,
+    cfg: "HarnessConfig",
+    queried_points_buf: List[Dict[str, Any]],
+    consec_query_turns: int,
+    obs: Any = None,
+) -> Tuple[Dict[str, Any], Optional[float]]:
+    """Shared camera-aware query_3d_point execution across batch, streaming_v4, and async_3clock."""
+    cam_id = str(plan_args.get("camera_id", "third_person") or "third_person")
+    u_raw = plan_args.get("u")
+    v_raw = plan_args.get("v")
+    try:
+        pt_3d = None
+        unproj = getattr(perception, "unproject_pixel", None)
+        if callable(unproj):
+            sig_q = inspect.signature(unproj)
+            if len(sig_q.parameters) == 1:
+                pt_3d = unproj(plan_args)
+            else:
+                pt_3d = unproj(cam_id, int(round(float(u_raw))), int(round(float(v_raw))))
+        else:
+            q_fn = getattr(perception, "query_3d_point", None)
+            if callable(q_fn):
+                q_raw = q_fn(obs, float(u_raw), float(v_raw))
+                if isinstance(q_raw, Mapping):
+                    if q_raw.get("error"):
+                        raise RuntimeError(str(q_raw["error"]))
+                    pt_3d = q_raw.get("point_3d")
+                else:
+                    pt_3d = q_raw
+            else:
+                raise RuntimeError("Perception backend exposes neither unproject_pixel nor query_3d_point.")
+        if pt_3d is None:
+            raise ValueError("Unprojected 3D point is unavailable (missing or invalid depth at pixel).")
+        pt_vals = [float(x) for x in pt_3d]
+        if len(pt_vals) < 3 or not all(math.isfinite(x) for x in pt_vals[:3]):
+            raise ValueError(f"Non-finite or incomplete 3D point returned: {pt_3d!r}")
+        pt_list = [round(x, 4) for x in pt_vals[:3]]
+        q_entry = {
+            "camera_id": cam_id,
+            "u": u_raw,
+            "v": v_raw,
+            "point_3d": pt_list,
+        }
+        queried_points_buf.append(q_entry)
+        if len(queried_points_buf) > 6:
+            del queried_points_buf[:-6]
+        live_z_min = _resolve_calibrated_z_floor(env, cfg)
+        rec_out: Dict[str, Any] = {
+            "status": "QUERY_OK",
+            **q_entry,
+            "safe_z_min": (round(float(live_z_min), 4) if live_z_min is not None else None),
+            "support_floor_available": bool(live_z_min is not None),
+            "consecutive_queries": consec_query_turns,
+            "queried_points": list(queried_points_buf),
+        }
+        if consec_query_turns >= 2:
+            rec_out["note"] = (
+                "Multiple point queries completed; all recent queried_points are attached above. "
+                "Proceed directly to execute_trajectory."
+            )
+        return rec_out, live_z_min
+    except Exception as exc:
+        return (
+            {
+                "status": "QUERY_ERROR",
+                "camera_id": cam_id,
+                "u": u_raw,
+                "v": v_raw,
+                "reason": str(exc),
+                "consecutive_queries": consec_query_turns,
+                "queried_points": list(queried_points_buf),
+            },
+            None,
+        )
+
+
+def _safe_getattr(obj: Any, attr: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, attr, default)
+    except (AttributeError, PermissionError, RuntimeError):
+        return default
+
+
+def _resolve_calibrated_z_floor(env: Any, cfg: Optional["HarnessConfig"] = None) -> Optional[float]:
+    """Return calibrated support-plane floor z_min, or None if unavailable (never invents a default floor)."""
+    if cfg is not None and _safe_getattr(cfg, "z_table_safe", None) is not None:
+        try:
+            v = float(cfg.z_table_safe)
+            if math.isfinite(v):
+                return v
+        except Exception:
+            return None
+    if _safe_getattr(env, "support_plane_valid", False) is not True:
+        return None
+    raw = _safe_getattr(env, "z_table_safe", None)
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+        if not math.isfinite(v):
+            return None
+        wz = _safe_getattr(env, "workspace_z_min", None)
+        if wz is not None:
+            wzf = float(wz)
+            if math.isfinite(wzf):
+                v = min(v, wzf)
+        return v
+    except Exception:
+        return None
+
+
+def _get_episode_step_horizon(env: Any, cfg: Optional["HarnessConfig"] = None) -> Optional[int]:
+    """Resolve official episode action-step horizon from config/adapter (None if unbounded)."""
+    candidates: List[int] = []
+    if cfg is not None and _safe_getattr(cfg, "max_sim_steps", None) is not None:
+        try:
+            h = int(cfg.max_sim_steps)
+            if h > 0:
+                candidates.append(h)
+        except Exception:
+            pass
+    for obj in (env, _safe_getattr(env, "_env", None), _safe_getattr(env, "_backend", None)):
+        if obj is None:
+            continue
+        for attr in ("horizon", "max_steps", "max_episode_steps", "step_lim"):
+            val = _safe_getattr(obj, attr, None)
+            if val is not None and not callable(val):
+                try:
+                    h = int(val)
+                    if h > 0:
+                        candidates.append(h)
+                except Exception:
+                    pass
+    return min(candidates) if candidates else None
+
+
+def _require_horizon_if_enforced(env: Any, cfg: Optional["HarnessConfig"] = None) -> Optional[int]:
+    """Return positive finite official step horizon; raise ValueError if enforce_horizon=True and none is set."""
+    horizon = _get_episode_step_horizon(env, cfg)
+    if horizon is None and (cfg is None or bool(getattr(cfg, "enforce_horizon", True))):
+        raise ValueError(
+            "Missing positive official step horizon (set HarnessConfig.max_sim_steps or env.horizon/step_lim)."
+        )
+    return horizon
+
+
+def _is_horizon_exhausted(env: Any, current_steps: int, cfg: Optional["HarnessConfig"] = None) -> bool:
+    """Return True strictly once the official action-step horizon is reached so no post-horizon step runs."""
+    if bool(_safe_getattr(env, "horizon_reached", False)):
+        return True
+    backend = _safe_getattr(env, "_backend", None)
+    if backend is not None and bool(_safe_getattr(backend, "horizon_reached", False)):
+        return True
+    horizon = _require_horizon_if_enforced(env, cfg)
+    if horizon is None:
+        return False
+    steps_now = int(current_steps)
+    for obj in (env, _safe_getattr(env, "_env", None), backend):
+        if obj is None:
+            continue
+        for attr in ("step_count", "timestep"):
+            val = _safe_getattr(obj, attr, None)
+            if val is not None and not callable(val):
+                try:
+                    steps_now = max(steps_now, int(val))
+                except Exception:
+                    pass
+    return steps_now >= horizon
 DEFAULT_TRACKING_ERR_MAX = 0.060
 SHORT_STOP_THRESHOLD_M = 0.025
 
@@ -64,6 +289,8 @@ class HarnessConfig:
     """Configuration & ablation switches for run_episode() (zero sim-oracle flags)."""
 
     max_turns: int = DEFAULT_MAX_TURNS
+    max_sim_steps: Optional[int] = None
+    enforce_horizon: bool = True
     enable_preview: bool = True
     enable_watchdog: bool = True
     enable_escalation: bool = True
@@ -77,14 +304,14 @@ class HarnessConfig:
     # Safety & watchdog thresholds (synced with env calibration when available)
     z_table_safe: Optional[float] = None
     empty_grasp_width: Optional[float] = None
-    tracking_err_max: float = DEFAULT_TRACKING_ERR_MAX
+    tracking_err_max: float = 0.060
 
     # OTG & Mid-Flight Hot-Swap SI-unit physical limits & timeouts (zero hardcoded tick counts)
     otg_dt: float = 0.05
-    otg_v_max: float = 0.40
-    otg_a_max: float = 2.40
-    otg_j_max: float = 35.0
-    otg_max_plant_lead_m: float = 0.040
+    otg_v_max: float = 0.60
+    otg_a_max: float = 4.00
+    otg_j_max: float = 50.0
+    otg_max_plant_lead_m: float = 0.055
     otg_phase_timeout_s: float = 4.5
     gripper_timeout_s: float = 1.50
     gripper_min_settle_s: float = 0.25
@@ -92,7 +319,7 @@ class HarnessConfig:
     gripper_stall_confirm_s: float = 0.15
     gripper_open_width_m: float = 0.078
     gripper_open_tol_m: float = 0.010
-    stall_confirm_s: float = 1.00
+    stall_confirm_s: float = 0.95
     touchdown_confirm_s: float = 0.25
     touchdown_max_rem_m: float = 0.065
     hotswap_shift_threshold_m: float = 0.025
@@ -116,13 +343,18 @@ class HarnessConfig:
 
     enable_async_3clock: bool = False
     enable_before_after_diff: bool = False
+    enable_rtc_handover: bool = False
+    rtc_blend_s: float = 0.20
+    enable_proprio_stream_feed: bool = False
+    proprio_stream_samples: int = 7
+    proprio_stream_window_s: float = 1.8
     async_medium_hz: float = 15.0
     async_sam_refresh_s: float = 0.20
     async_slow_min_horizon_s: float = 1.5
     async_commit_guard_s: float = 0.25
-    async_max_episode_s: float = 45.0
+    async_max_episode_s: float = 240.0
     async_max_vlm_calls: int = 12
-    async_enable_medium_roi: bool = True
+    async_enable_medium_roi: bool = False
     async_enable_cruise_prefetch: bool = True
     async_cruise_max_tokens: int = 640
 
@@ -169,6 +401,11 @@ class TurnTelemetry:
     lookahead_motion_tail_ms: float = 0.0
     lookahead_hidden_ms: float = 0.0
     visible_pause_ms: float = 0.0
+    rtc_handover_used: bool = False
+    rtc_prefix_pruned: int = 0
+    rtc_blend_used: bool = False
+    rtc_pred_delay_ms: float = 0.0
+    proprio_samples_sent: int = 0
 
     prompt_tokens: int = 0
     cached_tokens: int = 0
@@ -294,6 +531,27 @@ class _HotSwapContext:
     shifted: bool = False
     passed_grasp_stage: bool = False
     passed_lift_stage: bool = False
+    released: bool = False
+    orig_center: Optional[np.ndarray] = None
+    orig_grasp_point: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        if self.orig_center is None and self.center is not None:
+            self.orig_center = np.asarray(self.center, dtype=np.float64).copy()
+        if self.orig_grasp_point is None and self.orig_center is not None:
+            _r0 = (
+                np.asarray(self.rim_offset_xy, dtype=np.float64)[:2]
+                if self.rim_offset_xy is not None
+                else np.zeros(2, dtype=np.float64)
+            )
+            self.orig_grasp_point = np.array(
+                [
+                    float(self.orig_center[0] + _r0[0]),
+                    float(self.orig_center[1] + _r0[1]),
+                    float(self.orig_center[2]),
+                ],
+                dtype=np.float64,
+            )
 
 
 def default_select_reasoning_effort(
@@ -520,13 +778,197 @@ def _run_perception(
     return list(scene_3d), imgs, elapsed_ms
 
 
-def _clamp_phase_z(phase: Dict[str, Any], floor: float) -> None:
-    """Correct small floor undershoots and leave deeper requests for preview to reject."""
+def _clamp_phase_z(phase: Dict[str, Any], floor: Optional[float]) -> None:
+    """Correct small floor undershoots when a calibrated floor is available; leave deeper requests to preview."""
+    if floor is None or not math.isfinite(float(floor)):
+        return
+    fval = float(floor)
     pose = phase["tcp_pose"]
-    if floor - 0.008 <= float(pose[2]) < floor:
+    if fval - 0.008 <= float(pose[2]) < fval:
         if isinstance(pose, tuple):
             phase["tcp_pose"] = pose = list(pose)
-        pose[2] = floor
+        pose[2] = fval
+
+
+def _wrap_angle_pi(angle: float) -> float:
+    return float((angle + math.pi) % (2.0 * math.pi) - math.pi)
+
+
+def _call_resolve_reachable_pose(
+    resolve_fn: Any,
+    pose: Any,
+    gripper: float,
+    *,
+    allow_jaw_symmetry: bool = True,
+) -> Optional[List[float]]:
+    """Invoke adapter resolve_reachable_pose() with explicit allow_jaw_symmetry when supported."""
+    if not callable(resolve_fn) or not isinstance(pose, (list, tuple, np.ndarray)) or len(pose) < 6:
+        return None
+    try:
+        sig = inspect.signature(resolve_fn)
+        params = sig.parameters
+        accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs: Dict[str, Any] = {}
+        if accepts_kw or "gripper" in params:
+            kwargs["gripper"] = float(gripper)
+        if accepts_kw or "allow_jaw_symmetry" in params:
+            kwargs["allow_jaw_symmetry"] = bool(allow_jaw_symmetry)
+        if "gripper" in kwargs:
+            resolved = resolve_fn(pose, **kwargs)
+        else:
+            resolved = resolve_fn(pose, float(gripper), **kwargs)
+    except TypeError:
+        try:
+            resolved = resolve_fn(pose, float(gripper))
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if resolved is not None and len(resolved) >= 6:
+        r_arr = np.asarray(resolved[:6], dtype=np.float64)
+        if np.all(np.isfinite(r_arr)):
+            return [float(x) for x in r_arr]
+    return None
+
+
+def _resolve_pose_preserving_grasp_yaw(
+    resolve_fn: Any,
+    pose: Any,
+    gripper: float,
+    *,
+    allow_jaw_symmetry: bool,
+    holding_now: bool,
+    grasp_yaw_delta: float = 0.0,
+) -> Optional[List[float]]:
+    """Invoke resolve_reachable_pose while preserving a persisted +/-pi grasp branch on stateless per-pose resolvers
+    without double-flipping stateful latching resolvers (RoboDojo/RoboTwin)."""
+    res = _call_resolve_reachable_pose(resolve_fn, pose, gripper, allow_jaw_symmetry=allow_jaw_symmetry)
+    if res is None:
+        return None
+    if holding_now and abs(float(grasp_yaw_delta)) > 1.5 and isinstance(pose, (list, tuple, np.ndarray)) and len(pose) >= 6:
+        planned_yaw = float(pose[5])
+        expected_yaw = _wrap_angle_pi(planned_yaw + float(grasp_yaw_delta))
+        d_shifted = abs(_wrap_angle_pi(float(res[5]) - expected_yaw))
+        d_raw = abs(_wrap_angle_pi(float(res[5]) - planned_yaw))
+        if d_raw + 0.35 < d_shifted:
+            shifted_pose = [float(x) for x in pose[:6]]
+            shifted_pose[5] = expected_yaw
+            res_alt = _call_resolve_reachable_pose(resolve_fn, shifted_pose, gripper, allow_jaw_symmetry=False)
+            if res_alt is not None:
+                return res_alt
+    return res
+
+
+def _unwrap_parallel_jaw_phase_yaw(
+    phase: Dict[str, Any],
+    ref_tcp: Sequence[float],
+    *,
+    holding_now: bool,
+    carry_yaw_shift_pi: float = 0.0,
+) -> float:
+    """Pure SO(3) top-down parallel-jaw pi-symmetry branch unwrap (for envs without resolve_reachable_pose).
+
+    - Unloaded open transit & pre-hold grasp: selects yaw vs yaw +/- pi closest to ref_tcp[5].
+    - Held carry/release: applies only the rigid carry_yaw_shift_pi chosen at grasp (never flips a held object).
+    - Non-vertical poses (R[2, 2] > -0.92) and rotate phases are never modified.
+    """
+    pose = phase.get("tcp_pose")
+    if not isinstance(pose, (list, tuple)) or len(pose) < 6 or len(ref_tcp) < 6:
+        return carry_yaw_shift_pi
+    pname = str(phase.get("name", "")).lower()
+    if pname == "rotate":
+        return carry_yaw_shift_pi
+    try:
+        arr = [float(x) for x in pose[:6]]
+        ref_yaw = float(ref_tcp[5])
+        if not (all(math.isfinite(x) for x in arr) and math.isfinite(ref_yaw)):
+            return carry_yaw_shift_pi
+        from streaming_otg import euler_xyz_to_mat
+        r_mat = euler_xyz_to_mat(arr[3:6])
+        if float(r_mat[2, 2]) > -0.92:
+            return carry_yaw_shift_pi
+    except Exception:
+        return carry_yaw_shift_pi
+
+    g_cmd = float(phase.get("gripper", 1.0))
+    is_open = g_cmd > 0.5
+    if holding_now:
+        if abs(carry_yaw_shift_pi) > 1e-6:
+            arr[5] = round(_wrap_angle_pi(arr[5] + carry_yaw_shift_pi), 5)
+            phase["tcp_pose"] = arr
+        return 0.0 if (is_open or pname == "release") else carry_yaw_shift_pi
+
+    yaw_orig = _wrap_angle_pi(arr[5])
+    yaw_alt = _wrap_angle_pi(arr[5] + math.pi)
+    d_orig = abs(_wrap_angle_pi(yaw_orig - ref_yaw))
+    d_alt = abs(_wrap_angle_pi(yaw_alt - ref_yaw))
+    delta_pi = math.pi if (d_alt + 1e-3 < d_orig) else 0.0
+    if delta_pi > 0.0:
+        arr[5] = round(yaw_alt, 5)
+        phase["tcp_pose"] = arr
+    if not is_open:
+        return delta_pi
+    return 0.0
+
+
+_ENV_PLAN_CAPS_CACHE: "weakref.WeakKeyDictionary[Any, Tuple[bool, bool, bool]]" = weakref.WeakKeyDictionary()
+
+
+def _inspect_env_plan_caps(env: Any) -> Tuple[bool, bool, bool]:
+    """Inspect (has_plan_id_kw, has_phase_id_kw, has_cancel_active_plan) once per env (#976/#977)."""
+    try:
+        cached = _ENV_PLAN_CAPS_CACHE.get(env)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+    has_plan = False
+    has_phase = False
+    try:
+        sig = inspect.signature(env.step_controller)
+        params = sig.parameters
+        has_plan = "plan_id" in params
+        has_phase = "phase_id" in params
+    except Exception:
+        pass
+    has_cancel = callable(_safe_getattr(env, "cancel_active_plan", None))
+    caps = (has_plan, has_phase, has_cancel)
+    try:
+        _ENV_PLAN_CAPS_CACHE[env] = caps
+    except TypeError:
+        pass
+    return caps
+
+
+def _call_step_controller(
+    env: Any,
+    tcp: Any,
+    grip: float,
+    *,
+    plan_id: Any = None,
+    phase_id: Any = None,
+    caps: Optional[Tuple[bool, bool, bool]] = None,
+) -> Any:
+    """Invoke env.step_controller, forwarding explicit (plan_id, phase_id) when adapter supports them (#976/#977)."""
+    has_plan, has_phase, _ = caps if caps is not None else _inspect_env_plan_caps(env)
+    kw: Dict[str, Any] = {}
+    if has_plan and plan_id is not None:
+        kw["plan_id"] = plan_id
+    if has_phase and phase_id is not None:
+        kw["phase_id"] = phase_id
+    if kw:
+        return env.step_controller(tcp, grip, **kw)
+    return env.step_controller(tcp, grip)
+
+
+def _cancel_env_active_plan(env: Any, *, caps: Optional[Tuple[bool, bool, bool]] = None) -> None:
+    """Notify adapter to clear any queued active plan on abort/invalidation/replan (#976/#977)."""
+    has_cancel = caps[2] if caps is not None else _inspect_env_plan_caps(env)[2]
+    if has_cancel:
+        try:
+            env.cancel_active_plan()
+        except Exception:
+            pass
 
 
 def _run_gateway_preview(
@@ -535,12 +977,19 @@ def _run_gateway_preview(
     z_min: Optional[float] = None,
     max_phases: int = 16,
 ) -> Tuple[Optional[str], float]:
-    """Invoke env.gateway_preview and normalize return convention to (err_str_or_none, elapsed_ms)."""
+    """Invoke env.gateway_preview, preserving adapter-stamped (_plan_id, _phase_id) (#976/#977)."""
     t0 = time.perf_counter()
+    eff_z_min: Optional[float] = None
+    if z_min is not None and math.isfinite(float(z_min)):
+        eff_z_min = float(z_min)
+    else:
+        eff_z_min = _resolve_calibrated_z_floor(env, None)
+    if eff_z_min is None:
+        return "Support plane floor unavailable (uncalibrated_support_plane); motion rejected.", (time.perf_counter() - t0) * 1000.0
     sig = inspect.signature(env.gateway_preview)
     kwargs: Dict[str, Any] = {}
-    if z_min is not None and "z_min" in sig.parameters:
-        kwargs["z_min"] = z_min
+    if "z_min" in sig.parameters:
+        kwargs["z_min"] = eff_z_min
     if "max_phases" in sig.parameters:
         kwargs["max_phases"] = max_phases
     res = env.gateway_preview(phases, **kwargs)
@@ -553,9 +1002,35 @@ def _run_gateway_preview(
         return (None if ok else (str(msg) or "PREVIEW_REJECTED")), elapsed_ms
     if isinstance(res, dict):
         if res.get("ok", False):
+            # Support both in-place adapter stamping and dict-receipt plan_id / phase_ids (#976)
+            _pid_top = res.get("plan_id")
+            if _pid_top is not None:
+                for ph in phases:
+                    if isinstance(ph, dict):
+                        ph.setdefault("_plan_id", _pid_top)
+            _pids = res.get("phase_ids")
+            if isinstance(_pids, (list, tuple)) and len(_pids) == len(phases):
+                for ph, _ph_id in zip(phases, _pids):
+                    if isinstance(ph, dict) and _ph_id is not None:
+                        ph.setdefault("_phase_id", _ph_id)
             return None, elapsed_ms
         return str(res.get("reason") or res.get("error") or res), elapsed_ms
     return str(res), elapsed_ms
+
+
+def _filter_tools_for_config(tools: Optional[List[Dict[str, Any]]], cfg: "HarnessConfig") -> Optional[List[Dict[str, Any]]]:
+    """Strip 3D depth-unprojection tools (query_3d_point) when enable_active_3d is False."""
+    if tools is None or getattr(cfg, "enable_active_3d", True):
+        return tools
+    filtered: List[Dict[str, Any]] = []
+    for t in tools:
+        tname = ""
+        if isinstance(t, Mapping):
+            tname = str(t.get("name") or (t.get("function") or {}).get("name") or "")
+        if tname == "query_3d_point":
+            continue
+        filtered.append(t)
+    return filtered
 
 
 def _filter_vlm_kwargs(fn: Any, candidate_kwargs: Dict[str, Any]) -> Dict[str, Any]:
@@ -691,43 +1166,53 @@ def _ctrl_snapshot(ctrl_state: Any) -> Tuple[List[float], float, float, int]:
     )
 
 
-def _build_safety_envelope(obs: Any, env: Any, z_min: float) -> Any:
-    """Build a calibrated SafetyEnvelope synced with env/observation frame_id, shoulder_pos, and z_min."""
+def _build_safety_envelope(obs: Any, env: Any, z_min: Optional[float]) -> Any:
+    """Build a calibrated SafetyEnvelope; fails closed (support_plane_valid=False) on error or invalid calibration."""
     if hasattr(env, "get_safety_envelope"):
         try:
             env_saf = env.get_safety_envelope()
             if env_saf is not None:
                 return env_saf
         except Exception:
-            pass
+            if SafetyEnvelope is not None:
+                return SafetyEnvelope(support_plane_valid=False)
+            return None
     if SafetyEnvelope is None:
         return None
     obs_dict: Dict[str, Any] = dict(obs) if isinstance(obs, dict) else {}
-    obs_dict.setdefault("z_table_safe", float(z_min))
+    if "support_plane_valid" not in obs_dict and hasattr(env, "support_plane_valid"):
+        obs_dict["support_plane_valid"] = bool(_safe_getattr(env, "support_plane_valid", False))
+    if obs_dict.get("support_plane_valid") is not True:
+        return SafetyEnvelope(support_plane_valid=False)
+    wb = obs_dict.get("workspace_bounds") if isinstance(obs_dict.get("workspace_bounds"), Mapping) else {}
+    raw_z = obs_dict.get("z_table_safe") if obs_dict.get("z_table_safe") is not None else wb.get("z_min")
+    if raw_z is None or not math.isfinite(float(raw_z)):
+        return SafetyEnvelope(support_plane_valid=False)
+    _wz_env = wb.get("workspace_z_min")
+    if _wz_env is None:
+        _wz_env = obs_dict.get("workspace_z_min")
+    if _wz_env is None:
+        _wz_env = _safe_getattr(env, "workspace_z_min", None)
+    if _wz_env is not None:
+        try:
+            _wzf_e = float(_wz_env)
+            if math.isfinite(_wzf_e) and _wzf_e < float(raw_z):
+                obs_dict["z_table_safe"] = _wzf_e
+        except (TypeError, ValueError):
+            pass
     if "shoulder_pos_frame" not in obs_dict and hasattr(env, "shoulder_pos_frame"):
-        sp = getattr(env, "shoulder_pos_frame", None)
+        sp = _safe_getattr(env, "shoulder_pos_frame", None)
         if sp is not None:
             obs_dict["shoulder_pos_frame"] = [float(x) for x in np.asarray(sp, dtype=np.float64).reshape(-1)[:3]]
     if "frame_id" not in obs_dict and hasattr(env, "frame_id"):
-        obs_dict["frame_id"] = str(getattr(env, "frame_id", "robot_base"))
+        obs_dict["frame_id"] = str(_safe_getattr(env, "frame_id", "robot_base"))
 
     if hasattr(SafetyEnvelope, "from_observation"):
         try:
-            return SafetyEnvelope.from_observation(obs_dict)
+            return SafetyEnvelope.from_observation(obs_dict, env=env)
         except Exception:
-            pass
-
-    kwargs: Dict[str, Any] = {"z_min": float(z_min)}
-    try:
-        sig = inspect.signature(SafetyEnvelope)
-        if "shoulder_pos" in sig.parameters and "shoulder_pos_frame" in obs_dict:
-            sp = obs_dict["shoulder_pos_frame"]
-            kwargs["shoulder_pos"] = (float(sp[0]), float(sp[1]), float(sp[2]))
-        if "frame_id" in sig.parameters and "frame_id" in obs_dict:
-            kwargs["frame_id"] = str(obs_dict["frame_id"])
-    except Exception:
-        pass
-    return SafetyEnvelope(**kwargs)
+            return SafetyEnvelope(support_plane_valid=False)
+    return SafetyEnvelope(support_plane_valid=False)
 
 
 def _sync_otg_safety_envelope(otg: Any, obs: Any, env: Any, z_min: float) -> None:
@@ -867,45 +1352,310 @@ def _nearest_visual_object(scene_3d: Sequence[Dict[str, Any]], target_xy: Sequen
     return best_obj
 
 
-def _match_visual_target(scene_3d: Sequence[Dict[str, Any]], target_xy: Sequence[float]) -> Optional[_HotSwapContext]:
-    best_obj = _nearest_visual_object(scene_3d, target_xy)
+def _can_honor_end_after_macro(is_holding: bool, completed_phases: Sequence[Any]) -> bool:
+    """#756/#768 B6: Unified end_after_macro safety predicate across all loops & decode orderings."""
+    if is_holding or not completed_phases:
+        return False
+    last = completed_phases[-1]
+    last_name = str(last.get("name", "") if isinstance(last, Mapping) else last).strip().lower()
+    return last_name != "release"
+
+
+def _match_visual_target(
+    scene_3d: Sequence[Dict[str, Any]],
+    target_xy: Sequence[float],
+    already_holding: bool = False,
+    anchor_id: Any = None,
+) -> Optional[_HotSwapContext]:
+    if anchor_id is not None:
+        best_obj = None
+        for obj in scene_3d:
+            oid = obj.get("id")
+            if oid is None:
+                continue
+            try:
+                if int(oid) == int(anchor_id):
+                    best_obj = obj
+                    break
+            except (TypeError, ValueError):
+                if str(oid) == str(anchor_id):
+                    best_obj = obj
+                    break
+        if best_obj is None or best_obj.get("center") is None:
+            return None
+    else:
+        best_obj = _nearest_visual_object(scene_3d, target_xy)
     if best_obj is None:
         return None
     label = str(best_obj.get("label") or "").strip()
     if not label:
         return None
     rim_off = best_obj.get("rim_offset_xy") or [0.0, 0.0]
+    _ctr_m = np.asarray(best_obj["center"], dtype=np.float64)[:3]
+    _rim_m = np.asarray(rim_off, dtype=np.float64)[:2]
+    _raw_gp = best_obj.get("grasp_point")
+    _orig_gp_m = (
+        np.asarray(_raw_gp, dtype=np.float64)[:3].copy()
+        if _raw_gp is not None and len(_raw_gp) >= 3
+        else np.array([float(_ctr_m[0] + _rim_m[0]), float(_ctr_m[1] + _rim_m[1]), float(_ctr_m[2])], dtype=np.float64)
+    )
     return _HotSwapContext(
         concept=label,
         obj_id=int(best_obj.get("id", -1)),
-        center=np.asarray(best_obj["center"], dtype=np.float64)[:3],
-        rim_offset_xy=np.asarray(rim_off, dtype=np.float64)[:2],
+        center=_ctr_m,
+        rim_offset_xy=_rim_m,
+        grasp_point=_orig_gp_m.copy(),
+        orig_grasp_point=_orig_gp_m.copy(),
+        passed_grasp_stage=bool(already_holding),
+        passed_lift_stage=bool(already_holding),
     )
 
 
+def _check_gripper_tcp_arrived(
+    otg: Any,
+    target_pose: Sequence[float],
+    cur_tcp: Sequence[float],
+    grip_cmd: float,
+    touchdown_max_rem_m: float,
+    symmetric_jaw: bool,
+    vertical_slack_allowed: bool = False,
+) -> Tuple[bool, float, float, float]:
+    """Check gripper-phase TCP arrival (#702 B3 + #768 B1).
+
+    Closing (grasp): isotropic 15mm pos / 0.22 rad rot / 0.12 m/s vel.
+    Opening (release): STRICT lateral XY <= 15mm, rot <= 0.25 rad, vel <= 0.25 m/s;
+    vertical |dz| <= 15mm in free air, permitting touchdown_max_rem_m ONLY with
+    positive support-contact/settle evidence (vertical_slack_allowed=True).
+    Returns (arrived, rem_dist, xy_err, g_rot_tol).
+    """
+    is_opening = float(grip_cmd) >= 0.5
+    g_rot_tol = 0.25 if is_opening else 0.22
+    g_vel_tol = 0.25 if is_opening else 0.12
+    dx = float(cur_tcp[0]) - float(target_pose[0])
+    dy = float(cur_tcp[1]) - float(target_pose[1])
+    dz = float(cur_tcp[2]) - float(target_pose[2])
+    xy_err = math.hypot(dx, dy)
+    rem_dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if is_opening:
+        z_tol = float(touchdown_max_rem_m) if vertical_slack_allowed else 0.015
+        xy_z_ok = (xy_err <= 0.015) and (abs(dz) <= z_tol)
+        pos_envelope = math.hypot(0.015, z_tol) + 1e-6
+        arrived = bool(
+            xy_z_ok
+            and otg.is_at_target(
+                target_pose,
+                pos_tol_m=pos_envelope,
+                rot_tol_rad=g_rot_tol,
+                vel_tol_mps=g_vel_tol,
+                measured_tcp=cur_tcp,
+                symmetric_jaw=symmetric_jaw,
+            )
+        )
+    else:
+        arrived = bool(
+            otg.is_at_target(
+                target_pose,
+                pos_tol_m=0.015,
+                rot_tol_rad=g_rot_tol,
+                vel_tol_mps=g_vel_tol,
+                measured_tcp=cur_tcp,
+                symmetric_jaw=symmetric_jaw,
+            )
+        )
+    return arrived, rem_dist, xy_err, g_rot_tol
+
+
+def _env_open_width_m(cfg: HarnessConfig, env: Any = None) -> float:
+    """Return effective calibrated open-jaw width (m) without exceeding env physical max_gripper_width."""
+    open_w = float(cfg.gripper_open_width_m)
+    if env is not None:
+        for attr in ("max_gripper_width_m", "max_gripper_width"):
+            val = _safe_getattr(env, attr, None)
+            if val is not None:
+                try:
+                    fv = float(val)
+                    if math.isfinite(fv) and fv > 0.01:
+                        open_w = min(open_w, fv)
+                        break
+                except Exception:
+                    pass
+    return open_w
+
+
+def _env_expected_aperture_m(grip_cmd: float, cfg: HarnessConfig, env: Any = None) -> float:
+    """Return calibrated unloaded gripper aperture (m) for normalized command `grip_cmd`."""
+    g = float(grip_cmd)
+    if env is not None:
+        exp_fn = _safe_getattr(env, "_expected_unloaded_gripper_width", None)
+        if callable(exp_fn):
+            try:
+                _tw = exp_fn(g)
+                if _tw is not None and math.isfinite(float(_tw)):
+                    return float(_tw)
+            except TypeError:
+                _arm = _safe_getattr(env, "_active_arm", None)
+                if _arm is not None:
+                    try:
+                        _tw = exp_fn(_arm, g)
+                        if _tw is not None and math.isfinite(float(_tw)):
+                            return float(_tw)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    return g * _env_open_width_m(cfg, env)
+
+
+def _check_jaw_settled(
+    grip_cmd: float,
+    cur_width: float,
+    start_width: float,
+    stable_s: float,
+    cfg: HarnessConfig,
+    *,
+    prior_hold_ok: bool = False,
+    env: Any = None,
+) -> Tuple[bool, bool]:
+    """Unified jaw-settling verification shared by streaming_v4 (OTG & non-OTG) and async_3clock (#945 B3).
+
+    Returns (settled, reached_full_open):
+    - Full close (g <= 0.15): stall-confirmed closure >= 4mm (or prior verified hold).
+    - Full open  (g >= 0.85): measured width >= open_thresh.
+    - Proportional intermediate (0.15 < g < 0.85): within 8mm of calibrated target aperture OR
+      contact-limited stall when closing toward a narrower target aperture.
+    """
+    g = float(grip_cmd)
+    open_thresh = max(0.010, _env_open_width_m(cfg, env) - float(cfg.gripper_open_tol_m))
+    if g >= 0.85:
+        opened = float(cur_width) >= open_thresh
+        return opened, opened
+    if g <= 0.15:
+        closed_enough = ((float(start_width) - float(cur_width)) >= 0.004) or bool(prior_hold_ok)
+        return (float(stable_s) >= float(cfg.gripper_stall_confirm_s)) and closed_enough, False
+    # Intermediate proportional target aperture (0.15 < g < 0.85)
+    target_w = _env_expected_aperture_m(g, cfg, env)
+    pos_ok = abs(float(cur_width) - target_w) <= 0.008
+    contact_close_ok = (
+        target_w < float(start_width)
+        and float(stable_s) >= float(cfg.gripper_stall_confirm_s)
+        and ((float(start_width) - float(cur_width)) >= 0.004)
+    )
+    return bool(pos_ok or contact_close_ok), False
+
+
+def _nonjaw_aperture_settled(
+    grip_cmd: float,
+    prev_grip_cmd: Optional[float],
+    cur_width: float,
+    start_width: float,
+    stable_s: float,
+    cfg: HarnessConfig,
+    *,
+    prior_hold_ok: bool = False,
+    env: Any = None,
+) -> bool:
+    """Verify live measured encoder jaw width against grip_cmd on non-jaw motion phases (#962 B1 + #971 B1).
+
+    Never short-circuits on `prev_grip_cmd == grip_cmd`: an interrupted prior command that left
+    `prev_grip_cmd` updated while jaws are physically off-target MUST still wait for live encoder agreement.
+    """
+    del prev_grip_cmd  # Intentionally unused: always verify live measured encoder width (#971 B1).
+    g = float(grip_cmd)
+    w_cur = float(cur_width)
+    if not math.isfinite(w_cur):
+        return False
+    open_thresh = max(0.010, _env_open_width_m(cfg, env) - float(cfg.gripper_open_tol_m))
+    if g >= 0.85:
+        return w_cur >= open_thresh
+    if 0.15 < g < 0.85:
+        settled, _ = _check_jaw_settled(
+            g, w_cur, start_width, stable_s, cfg, prior_hold_ok=prior_hold_ok, env=env
+        )
+        return bool(settled)
+    # Closed non-jaw move (g <= 0.15): require verified active hold OR measured closed floor OR stall-confirmed close.
+    empty_w = (
+        float(cfg.empty_grasp_width)
+        if cfg.empty_grasp_width is not None
+        else float(_safe_getattr(env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH) or DEFAULT_EMPTY_GRASP_WIDTH)
+    )
+    if bool(prior_hold_ok) and (empty_w <= w_cur < open_thresh):
+        return True
+    exp_closed_w = _env_expected_aperture_m(g, cfg, env)
+    closed_floor = max(empty_w, exp_closed_w) + 0.004
+    if w_cur <= closed_floor and (float(start_width) <= closed_floor or float(stable_s) >= float(cfg.gripper_stall_confirm_s)):
+        return True
+    settled, _ = _check_jaw_settled(
+        g, w_cur, start_width, stable_s, cfg, prior_hold_ok=False, env=env
+    )
+    return bool(settled)
+
+
+def _anchor_matches_hotswap(phase: Mapping[str, Any], hs_ctx: Optional[_HotSwapContext]) -> bool:
+    """Return True iff phase is compatible with hs_ctx.obj_id (no explicit mismatched anchor_id)."""
+    if hs_ctx is None:
+        return False
+    ph_aid = phase.get("anchor_id")
+    if ph_aid is None or hs_ctx.obj_id is None or int(hs_ctx.obj_id) < 0:
+        return True
+    try:
+        return int(ph_aid) == int(hs_ctx.obj_id)
+    except (TypeError, ValueError):
+        return str(ph_aid) == str(hs_ctx.obj_id)
+
+
 def _apply_hotswap_to_downstream_phase(phase: Dict[str, Any], hs_ctx: Optional[_HotSwapContext]) -> Dict[str, Any]:
-    """Propagate an active mid-flight visual target shift into downstream phases of the same turn."""
-    if hs_ctx is None or not hs_ctx.shifted or hs_ctx.grasp_point is None:
+    """Propagate an active mid-flight visual target shift into downstream phases of the bound pick-place only."""
+    if hs_ctx is None or not hs_ctx.shifted or hs_ctx.grasp_point is None or hs_ctx.released:
+        return phase
+    if not _anchor_matches_hotswap(phase, hs_ctx):
         return phase
     out = dict(phase)
     pose = [float(x) for x in out["tcp_pose"]]
     pname = str(out.get("name", "move")).lower()
-    if not hs_ctx.passed_lift_stage and pname in ("approach", "descend", "grasp", "lift"):
-        pose[0] = float(hs_ctx.grasp_point[0])
-        pose[1] = float(hs_ctx.grasp_point[1])
+    # #758 B1 + #919 B1: Shift pre-grasp phases by measured anchor displacement delta_xyz
+    # (preserving planned staging heights & lateral standoffs; never overwrite post-grasp 'descend'!).
+    _d_xyz = hs_ctx.delta_xyz
+    if _d_xyz is None:
+        _ogp = (
+            hs_ctx.orig_grasp_point
+            if hs_ctx.orig_grasp_point is not None
+            else np.array([
+                float(hs_ctx.center[0] + (hs_ctx.rim_offset_xy[0] if hs_ctx.rim_offset_xy is not None else 0.0)),
+                float(hs_ctx.center[1] + (hs_ctx.rim_offset_xy[1] if hs_ctx.rim_offset_xy is not None else 0.0)),
+                float(hs_ctx.center[2]),
+            ], dtype=np.float64)
+        )
+        _d_xyz = np.asarray(hs_ctx.grasp_point, dtype=np.float64)[:3] - np.asarray(_ogp, dtype=np.float64)[:3]
+    if (not hs_ctx.passed_grasp_stage) and (not hs_ctx.passed_lift_stage) and pname in ("approach", "descend", "grasp"):
+        pose[0] = round(pose[0] + float(_d_xyz[0]), 4)
+        pose[1] = round(pose[1] + float(_d_xyz[1]), 4)
         if pname in ("descend", "grasp"):
-            pose[2] = float(hs_ctx.grasp_point[2])
+            pose[2] = round(pose[2] + float(_d_xyz[2]), 4)
         if hs_ctx.grasp_yaw is not None:
             pose[5] = float(hs_ctx.grasp_yaw)
         out["tcp_pose"] = pose
-        if pname == "lift":
-            hs_ctx.passed_lift_stage = True
-    elif hs_ctx.passed_lift_stage and hs_ctx.rim_delta_xy is not None and pname in ("move", "descend", "release", "lift"):
-        pose[0] = round(pose[0] + float(hs_ctx.rim_delta_xy[0]), 4)
-        pose[1] = round(pose[1] + float(hs_ctx.rim_delta_xy[1]), 4)
+    elif (not hs_ctx.passed_lift_stage) and pname == "lift":
+        pose[0] = round(pose[0] + float(_d_xyz[0]), 4)
+        pose[1] = round(pose[1] + float(_d_xyz[1]), 4)
         if hs_ctx.grasp_yaw is not None:
             pose[5] = float(hs_ctx.grasp_yaw)
         out["tcp_pose"] = pose
+        hs_ctx.passed_lift_stage = True
+    elif hs_ctx.passed_grasp_stage or hs_ctx.passed_lift_stage:
+        if hs_ctx.rim_delta_xy is not None and pname in ("move", "descend", "release"):
+            # #886 B1: Rotate rim_delta_xy into destination orientation by (place_yaw - grasp_yaw).
+            dx_r = float(hs_ctx.rim_delta_xy[0])
+            dy_r = float(hs_ctx.rim_delta_xy[1])
+            if hs_ctx.grasp_yaw is not None and len(pose) >= 6:
+                dyaw = float(pose[5]) - float(hs_ctx.grasp_yaw)
+                c_y, s_y = math.cos(dyaw), math.sin(dyaw)
+                dx_r, dy_r = (c_y * dx_r - s_y * dy_r), (s_y * dx_r + c_y * dy_r)
+            pose[0] = round(pose[0] + dx_r, 4)
+            pose[1] = round(pose[1] + dy_r, 4)
+            out["tcp_pose"] = pose
+        if pname == "release":
+            # End payload hot-swap binding once released so subsequent objects/placements are untouched
+            hs_ctx.released = True
     return out
 
 
@@ -932,7 +1682,7 @@ async def _execute_single_phase(
     hud: Optional[HUDRecorder],
     hud_state: HUDState,
     ep_start_ts: float,
-    z_min: float,
+    z_min: Optional[float],
     empty_grasp_w: float,
     otg: Any = None,
     ctrl_state: Any = None,
@@ -945,6 +1695,7 @@ async def _execute_single_phase(
     holding_state: Optional[Dict[str, Any]] = None,
     on_tick_yield: Optional[Callable[[], None]] = None,
     prev_scene_3d: Optional[List[Dict[str, Any]]] = None,
+    stream_invalid_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[_PrefetchHandle], int]:
     """Execute one validated phase with either persistent SmoothHotSwapOTG or interpolate_40hz.
 
@@ -953,20 +1704,90 @@ async def _execute_single_phase(
     pname = str(phase.get("name", "move"))
     pname_l = pname.lower()
     target_pose = [float(x) for x in phase["tcp_pose"]]
+    _raw_planned_yaw_sp = float(target_pose[5]) if len(target_pose) >= 6 else 0.0
     grip_cmd = float(phase.get("gripper", 1.0))
     speed_lbl = str(phase.get("speed", "normal"))
+    resolve_pose_fn = _safe_getattr(env, "resolve_reachable_pose", None)
+    if callable(resolve_pose_fn):
+        _holding_entry_sp = bool(
+            holding_state is not None and (holding_state.get("holding") or holding_state.get("verified"))
+        )
+        _grasp_y_delta_sp = float(holding_state.get("grasp_yaw_delta", 0.0) or 0.0) if holding_state is not None else 0.0
+        # #890/#892 + #919 B2: Pre-hold grasp allows symmetry; held phases forbid symmetry and preserve +/-pi branch on stateless resolvers!
+        _allow_sym_sp = bool((not _holding_entry_sp) and (pname_l != "rotate"))
+        _resolved_sp = _resolve_pose_preserving_grasp_yaw(
+            resolve_pose_fn,
+            target_pose,
+            grip_cmd,
+            allow_jaw_symmetry=_allow_sym_sp,
+            holding_now=_holding_entry_sp,
+            grasp_yaw_delta=_grasp_y_delta_sp,
+        )
+        if _resolved_sp is not None:
+            target_pose = _resolved_sp
 
     start_tcp = _get_robot_tcp(None, env)
     move_dist_m = float(np.linalg.norm(np.asarray(target_pose[:3]) - np.asarray(start_tcp[:3])))
-    project_fn = getattr(env, "project_3d_to_agentview", None)
+    project_fn = _safe_getattr(env, "project_3d_to_agentview", None)
 
     use_otg = bool(config.enable_otg_servo and otg is not None and ctrl_state is not None)
+
+    def _is_cal_valid_now() -> bool:
+        if _safe_getattr(env, "support_plane_valid", False) is not True:
+            return False
+        raw_zs = _safe_getattr(env, "z_table_safe", None)
+        if raw_zs is None:
+            return False
+        try:
+            if not math.isfinite(float(raw_zs)):
+                return False
+        except Exception:
+            return False
+        if otg is not None and getattr(getattr(otg, "cfg", None), "safety", None) is not None:
+            _s = otg.cfg.safety
+            if getattr(_s, "support_plane_valid", False) is not True:
+                return False
+            try:
+                if not math.isfinite(float(_s.z_min)):
+                    return False
+            except Exception:
+                return False
+        return True
+
+    if not _is_cal_valid_now():
+        return (
+            {
+                "status": "EARLY_STOP_UNCALIBRATED",
+                "aborted_phase": pname,
+                "reason": "Support plane calibration is invalid; actuator motion inhibited.",
+                "completed_phases": list(completed),
+            },
+            None,
+            0,
+        )
+    _step_caps = _inspect_env_plan_caps(env)
+    ph_plan_id = phase.get("_plan_id")
+    ph_phase_id = phase.get("_phase_id")
+    nonjaw_hold_s = 0.0
     dt_s = max(float(config.otg_dt), 1e-3)
     traj: List[Any] = []
-    if use_otg:
-        is_gripper_phase = pname_l in ("grasp", "release") or (
-            move_dist_m < 0.012 and pname_l not in ("approach", "move", "lift", "descend")
+    if holding_state is not None and "last_grip_cmd" in holding_state:
+        _prev_g_cmd = float(holding_state["last_grip_cmd"])
+    elif ctrl_state is not None and str(getattr(ctrl_state, "phase_name", "") or "") not in ("", "init"):
+        _prev_g_cmd = float(getattr(ctrl_state, "target_gripper", 1.0))
+    else:
+        # #754B: Initialize turn-start prev_g_cmd from live encoder open threshold (never hardcoded 1.0 on shut jaws!)
+        _open_thr_prev = config.gripper_open_width_m - config.gripper_open_tol_m
+        _prev_g_cmd = (
+            0.0
+            if (holding_state is not None and (holding_state.get("verified") or holding_state.get("holding")))
+            else (1.0 if _get_gripper_width(None, env) >= (_open_thr_prev if _open_thr_prev > 0.0 else 0.04) else 0.0)
         )
+    _grip_crosses_half = (grip_cmd < 0.5) != (_prev_g_cmd < 0.5)
+    _hold_grip_init = _prev_g_cmd
+    if use_otg:
+        # #758 B4 / #755: Classify gripper phases strictly by explicit gripper phase name or command crossing 0.5!
+        is_gripper_phase = pname_l in ("grasp", "release", "open", "close") or _grip_crosses_half
         speed_scale_est = 1.0 if speed_lbl == "fast" else (0.35 if speed_lbl == "precise" else 0.65)
         transit_est_s = move_dist_m / max(config.otg_v_max * speed_scale_est, 0.05) + 0.35
         phase_est_s = (transit_est_s + config.gripper_timeout_s) if is_gripper_phase else transit_est_s
@@ -978,27 +1799,33 @@ async def _execute_single_phase(
         max_ticks = max(1, int(math.ceil(phase_timeout_s / dt_s)))
         ctrl_state.hot_swap(
             target_pose,
-            target_gripper=grip_cmd,
+            target_gripper=(_hold_grip_init if is_gripper_phase else grip_cmd),
             speed_label=speed_lbl,
             phase_name=pname,
         )
     else:
-        traj = _interpolate_phase(env, phase)
+        # #768 B7: Interpolate toward the exact IK-resolved target_pose used by arrival checks!
+        _phase_resolved = dict(phase, tcp_pose=list(target_pose))
+        traj = _interpolate_phase(env, _phase_resolved)
         est_steps = max(len(traj), 1)
         max_ticks = len(traj)
-        is_gripper_phase = pname_l in ("grasp", "release")
+        is_gripper_phase = pname_l in ("grasp", "release", "open", "close") or _grip_crosses_half
 
-    # Determine Lookahead Prefetch eligibility (checked dynamically so streaming mode knows EOF!)
-    prev_name_l = str(completed[-1]).lower() if completed else ""
-    prev_was_verified_grasp = prev_name_l == "grasp"
-    prev_was_release = prev_name_l == "release"
-    is_post_grasp_lift = pname_l == "lift" and prev_was_verified_grasp
-    is_post_release_lift = pname_l in ("lift", "retract") and (prev_was_release or grip_cmd > 0.5)
+    # Determine Lookahead Prefetch eligibility (#743 B4 + #768 B4: require measured hold / observed prior release!)
+    _holding_measured_pf = bool(
+        holding_state is not None
+        and (holding_state.get("verified") or holding_state.get("holding"))
+        and _get_gripper_width(None, env) >= empty_grasp_w
+    )
+    _has_prior_release_pf = any(str(c).lower() == "release" for c in completed)
+    is_post_grasp_lift = pname_l == "lift" and grip_cmd < 0.5 and _holding_measured_pf
+    is_post_release_lift = pname_l in ("lift", "retract") and grip_cmd > 0.5 and (not _holding_measured_pf) and _has_prior_release_pf
 
     def _should_trigger_prefetch(step_i: int, n_est: int) -> bool:
         if not config.enable_lookahead or not is_final_phase_fn() or not can_prefetch_fn():
             return False
-        if pname_l == "release" or n_est < 5:
+        # #850 B1: Never prefetch before jaw actuation completes on any gripper phase!
+        if is_gripper_phase or pname_l == "release" or n_est < 5:
             return False
         qualifies = (
             is_post_grasp_lift
@@ -1027,7 +1854,7 @@ async def _execute_single_phase(
         )
         hud_state.gateway_level = "info"
 
-    fast_ctrl = getattr(env, "fast_ctrl", None)
+    fast_ctrl = _safe_getattr(env, "fast_ctrl", None)
     conv_tracker = (
         fast_ctrl.create_convergence_tracker(phase)
         if (fast_ctrl is not None and hasattr(fast_ctrl, "create_convergence_tracker"))
@@ -1040,30 +1867,40 @@ async def _execute_single_phase(
     turn_sim_steps = 0
     stall_s = 0.0
     touchdown_s = 0.0
+    unloaded_touch_s = 0.0
     mech_stop_s = 0.0
+    pos_settle_s = 0.0
     grip_stable_s = 0.0
     grip_actuate_s = 0.0
+    _init_gw_phase = _get_gripper_width(None, env)
+    jaw_start_width: Optional[float] = None
+    jaw_vertical_slack_allowed: bool = False
     tcp_arrived = False
-    phase_converged = not use_otg
+    phase_converged = False
     drop_s = 0.0
     prev_tcp_pos: Optional[np.ndarray] = None
+    prev_tcp_rpy: Optional[List[float]] = None
     prev_gw: Optional[float] = None
     last_force = 0.0
+    _actual_last_grip_sent: Optional[float] = None
 
-    # Pure differential proprioceptive holding-state tracking across phases of the turn
-    if holding_state is not None and grip_cmd > 0.5:
-        holding_state["verified"] = False
-        holding_state["gw_at_grasp"] = 0.0
+    # #721 B2: Preserve prior measured holding state during release transit so release arrival
+    # NEVER enables empty-jaw 180-deg symmetry while still holding; clear ONLY after physical opening!
+    _was_holding_at_start = bool(
+        holding_state is not None
+        and (holding_state.get("verified") or holding_state.get("holding"))
+    )
     explicit_expect_hold = phase.get("expect_holding")
     gw_at_grasp = float(holding_state.get("gw_at_grasp", 0.0)) if holding_state is not None else 0.0
+    # #780 B1: Monitor closed-jaw transport drops whenever verified holding OR expect_holding (independent of omitted 'h'!)
     monitor_midtransit_drop = (
         config.enable_watchdog
-        and grip_cmd < 0.3
+        and grip_cmd <= 0.15
+        and (not is_gripper_phase)
         and pname_l not in ("grasp", "pull", "push", "rotate")
-        and (explicit_expect_hold is not False)
         and (
-            (bool(holding_state is not None and holding_state.get("verified", False)) and gw_at_grasp >= 0.006)
-            or (bool(explicit_expect_hold) and (gw_at_grasp == 0.0 or gw_at_grasp >= 0.006))
+            (_was_holding_at_start and (gw_at_grasp == 0.0 or gw_at_grasp >= empty_grasp_w))
+            or (bool(explicit_expect_hold) and (gw_at_grasp == 0.0 or gw_at_grasp >= empty_grasp_w))
         )
     )
 
@@ -1071,6 +1908,10 @@ async def _execute_single_phase(
         for step_i in range(max_ticks):
             if on_tick_yield is not None:
                 on_tick_yield()
+            if stream_invalid_fn is not None:
+                _sinv = stream_invalid_fn()
+                if _sinv is not None:
+                    return _sinv, prefetch_handle, turn_sim_steps
 
             # Optional external demo/test hook (e.g. external disturbance injection)
             if step_hook is not None:
@@ -1100,6 +1941,7 @@ async def _execute_single_phase(
                     and track_res.get("grasp_point") is not None
                     and track_res.get("center") is not None
                     and hs_ctx is not None
+                    and _anchor_matches_hotswap(phase, hs_ctx)
                     and float(track_res.get("shift_m", 0.0)) >= config.hotswap_shift_threshold_m
                 ):
                     t_sw0 = time.perf_counter()
@@ -1108,35 +1950,83 @@ async def _execute_single_phase(
                     new_ctr = np.asarray(track_res["center"], dtype=np.float64)[:3]
                     new_rim = np.asarray(track_res.get("rim_offset_xy") or [0.0, 0.0], dtype=np.float64)[:2]
                     z_top = float(track_res.get("z_top", new_gp[2]))
+                    app_clr = float(
+                        track_res["approach_clearance_m"]
+                        if track_res.get("approach_clearance_m") is not None
+                        else 0.10
+                    )
+                    app_z_lim = z_top + app_clr
+                    if use_otg and otg is not None:
+                        app_z_lim = min(app_z_lim, float(otg.config.safety.z_max))
+                    if pname_l == "approach":
+                        _hs_z = min(
+                            max(float(target_pose[2]), app_z_lim),
+                            float(otg.config.safety.z_max) if (use_otg and otg is not None) else app_z_lim,
+                        )
+                    elif pname_l == "move":
+                        # #689 B1: Preserve planned transit altitude on 'move' (never drop to contact grasp_z!)
+                        _hs_z = float(target_pose[2])
+                    else:
+                        _hs_z = float(new_gp[2])
+                    # #909 B1 + #945 B1: Shift planned target_pose[:2] by exact grasp-point displacement
+                    # (includes both center motion and any rim-side switch, consistent with post-grasp placement!)
+                    _prev_gp_hs = (
+                        hs_ctx.grasp_point[:2]
+                        if hs_ctx.grasp_point is not None
+                        else (hs_ctx.center[:2] + hs_ctx.rim_offset_xy[:2])
+                    )
+                    _delta_xy_hs = new_gp[:2] - _prev_gp_hs
                     new_target = [
-                        float(new_gp[0]),
-                        float(new_gp[1]),
-                        max(float(target_pose[2]), z_top + 0.11) if pname_l == "approach" else float(new_gp[2]),
+                        float(target_pose[0] + _delta_xy_hs[0]),
+                        float(target_pose[1] + _delta_xy_hs[1]),
+                        _hs_z,
                         float(target_pose[3]),
                         float(target_pose[4]),
-                        new_yaw,
+                        float(target_pose[5]) if pname_l == "move" else new_yaw,
                     ]
                     preview_ok = True
+                    _hs_preview_ph = {"name": pname, "tcp_pose": new_target, "gripper": grip_cmd, "speed": speed_lbl}
+                    if ph_plan_id is not None:
+                        _hs_preview_ph["_plan_id"] = ph_plan_id
+                    if ph_phase_id is not None:
+                        _hs_preview_ph["_phase_id"] = ph_phase_id
                     if config.enable_preview and hasattr(env, "gateway_preview"):
                         p_err, _ = _run_gateway_preview(
                             env,
-                            [{"name": pname, "tcp_pose": new_target, "gripper": grip_cmd, "speed": speed_lbl}],
+                            [_hs_preview_ph],
                             z_min=config.z_table_safe,
                             max_phases=1,
                         )
                         preview_ok = p_err is None
+                        if preview_ok:
+                            if _hs_preview_ph.get("_plan_id") is not None:
+                                ph_plan_id = _hs_preview_ph["_plan_id"]
+                                phase["_plan_id"] = ph_plan_id
+                            if _hs_preview_ph.get("_phase_id") is not None:
+                                ph_phase_id = _hs_preview_ph["_phase_id"]
+                                phase["_phase_id"] = ph_phase_id
                     if preview_ok and use_otg and ctrl_state is not None:
                         old_ctr = hs_ctx.center.copy()
                         ctrl_state.hot_swap(
                             new_target,
-                            target_gripper=grip_cmd,
+                            target_gripper=(_hold_grip_init if (is_gripper_phase and not tcp_arrived) else grip_cmd),
                             speed_label=speed_lbl,
                             phase_name=f"{pname}_chase",
                         )
                         target_pose = list(new_target)
                         phase["tcp_pose"] = list(new_target)
                         hs_ctx.rim_delta_xy = new_rim - hs_ctx.rim_offset_xy
-                        hs_ctx.delta_xyz = new_ctr - old_ctr
+                        # #933 B2 + #945 B1: Cumulative grasp-point displacement from immutable orig_grasp_point!
+                        _orig_gp_ref = (
+                            hs_ctx.orig_grasp_point
+                            if hs_ctx.orig_grasp_point is not None
+                            else np.array([
+                                float(old_ctr[0] + hs_ctx.rim_offset_xy[0]),
+                                float(old_ctr[1] + hs_ctx.rim_offset_xy[1]),
+                                float(old_ctr[2]),
+                            ], dtype=np.float64)
+                        )
+                        hs_ctx.delta_xyz = new_gp - _orig_gp_ref
                         hs_ctx.center = new_ctr
                         hs_ctx.grasp_point = new_gp
                         hs_ctx.grasp_yaw = new_yaw
@@ -1178,6 +2068,7 @@ async def _execute_single_phase(
                 use_otg
                 and config.enable_midflight_hotswap
                 and hs_ctx is not None
+                and _anchor_matches_hotswap(phase, hs_ctx)
                 and not hs_ctx.passed_grasp_stage
                 and pname_l in ("approach", "move")
                 and hasattr(perception, "track_target_midflight")
@@ -1203,6 +2094,28 @@ async def _execute_single_phase(
             if first_cmd_ts_ref is not None and first_cmd_ts_ref[0] is None:
                 first_cmd_ts_ref[0] = time.perf_counter()
 
+            if not _is_cal_valid_now():
+                return (
+                    {
+                        "status": "EARLY_STOP_UNCALIBRATED",
+                        "aborted_phase": pname,
+                        "reason": "Support plane calibration invalidated mid-phase; actuator motion inhibited.",
+                        "completed_phases": list(completed),
+                    },
+                    None,
+                    turn_sim_steps,
+                )
+            if _is_horizon_exhausted(env, step_counter[0], config):
+                return (
+                    {
+                        "status": "EARLY_STOP_HORIZON",
+                        "aborted_phase": pname,
+                        "reason": "Episode action-step horizon reached; motion frozen.",
+                        "completed_phases": list(completed),
+                    },
+                    None,
+                    turn_sim_steps,
+                )
             if use_otg:
                 cur_tcp_before = _get_robot_tcp(None, env)
                 nxt_tcp, nxt_grip = otg.step_shared_state(
@@ -1212,9 +2125,42 @@ async def _execute_single_phase(
                     z_min=z_min,
                     dt=config.otg_dt,
                 )
-                state = env.step_controller(nxt_tcp, float(nxt_grip))
+                _actual_last_grip_sent = float(nxt_grip)
+                state = _call_step_controller(
+                    env, nxt_tcp, float(nxt_grip),
+                    plan_id=ph_plan_id, phase_id=ph_phase_id, caps=_step_caps,
+                )
             else:
-                state = env.step_controller(traj[step_i], grip_cmd)
+                if is_gripper_phase:
+                    _cur_nonotg = _get_robot_tcp(None, env)
+                    _dx_no = float(_cur_nonotg[0]) - float(target_pose[0])
+                    _dy_no = float(_cur_nonotg[1]) - float(target_pose[1])
+                    _dz_no = float(_cur_nonotg[2]) - float(target_pose[2])
+                    _xy_no = math.hypot(_dx_no, _dy_no)
+                    _d_nonotg = math.sqrt(_dx_no * _dx_no + _dy_no * _dy_no + _dz_no * _dz_no)
+                    _rot_no = 0.0
+                    try:
+                        from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                        _rot_no = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(_cur_nonotg[3:6]).T @ euler_xyz_to_mat(target_pose[3:6]))))
+                    except Exception:
+                        pass
+                    # #768 B1: No last-4-ticks bypass; require measured arrival (vertical slack only on contact settle)!
+                    _nonotg_contact = bool(pos_settle_s >= 0.25 or last_force >= 8.0)
+                    if grip_cmd > 0.5:
+                        _z_tol_no = float(config.touchdown_max_rem_m) if _nonotg_contact else 0.015
+                        _nonotg_arr = (_xy_no <= 0.015) and (abs(_dz_no) <= _z_tol_no) and (_rot_no <= 0.25)
+                    else:
+                        _nonotg_arr = (_d_nonotg <= 0.015) and (_rot_no <= 0.22)
+                    if _nonotg_arr and jaw_start_width is None:
+                        jaw_start_width = _get_gripper_width(None, env)
+                    _g_nonotg = grip_cmd if _nonotg_arr else _hold_grip_init
+                else:
+                    _g_nonotg = grip_cmd
+                _actual_last_grip_sent = float(_g_nonotg)
+                state = _call_step_controller(
+                    env, traj[step_i], _g_nonotg,
+                    plan_id=ph_plan_id, phase_id=ph_phase_id, caps=_step_caps,
+                )
 
             step_counter[0] += 1
             turn_sim_steps += 1
@@ -1242,25 +2188,37 @@ async def _execute_single_phase(
             xy_err_now = float(np.linalg.norm(cur_tcp_xyz[:2] - tgt_xyz[:2]))
             step_disp = float(np.linalg.norm(cur_tcp_xyz - prev_tcp_pos)) if prev_tcp_pos is not None else 1.0
             prev_tcp_pos = cur_tcp_xyz
+            rot_err_now = 0.0
+            rot_disp = 0.0
+            try:
+                from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                _r_c = euler_xyz_to_mat(cur_tcp[3:6])
+                _r_t = euler_xyz_to_mat(target_pose[3:6])
+                rot_err_now = float(np.linalg.norm(rotmat_to_rotvec(_r_c.T @ _r_t)))
+                if prev_tcp_rpy is not None:
+                    _r_p = euler_xyz_to_mat(prev_tcp_rpy)
+                    rot_disp = float(np.linalg.norm(rotmat_to_rotvec(_r_p.T @ _r_c)))
+            except Exception:
+                pass
+            prev_tcp_rpy = list(cur_tcp[3:6])
 
             is_loaded_descend = (pname_l == "descend") and (grip_cmd <= 0.5)
+            # #825 B1: Require positive measured contact force (>=5.0N) for early touchdown beyond pos_tol.
             is_vertical_touchdown = (
                 is_loaded_descend
                 and (not force_exceeded)
                 and (not otg_overloaded)
+                and last_force >= 5.0
                 and rem_dist_now <= config.touchdown_max_rem_m
                 and xy_err_now <= 0.030
             )
-            if is_vertical_touchdown and step_disp < 0.0020:
+            if is_vertical_touchdown and step_disp < 0.0020 and rot_disp < 0.020:
                 touchdown_s += dt_s
             else:
                 touchdown_s = 0.0
 
-            # Compliant mechanical end-stop arrival for guarded push/slide/articulated actuation
-            is_mech_actuate = (
-                pname_l in ("push", "slide", "close", "pull", "actuate")
-                or (pname_l == "move" and grip_cmd <= 0.5 and (not monitor_midtransit_drop))
-            )
+            # #886 B3: Reserve MECHANICAL_STOP strictly for explicit contact actuation primitives (never free-space 'move').
+            is_mech_actuate = pname_l in ("push", "slide", "close", "pull", "actuate")
             is_mech_stop_candidate = (
                 is_mech_actuate
                 and (not force_exceeded)
@@ -1268,14 +2226,72 @@ async def _execute_single_phase(
                 and last_force >= 12.0
                 and rem_dist_now <= 0.080
             )
-            if is_mech_stop_candidate and step_disp < 0.0020:
+            if is_mech_stop_candidate and step_disp < 0.0020 and rot_disp < 0.020:
                 mech_stop_s += dt_s
             else:
                 mech_stop_s = 0.0
+            _f_lim_loop = (
+                float(getattr(getattr(getattr(otg, "config", None), "safety", None), "force_limit_n", 40.0))
+                if otg is not None
+                else 40.0
+            )
+            _stall_contact_thresh = min(38.0, max(15.0, 0.45 * _f_lim_loop))
+            # #825 B1: Require positive measured contact force ([5.0N, _stall_contact_thresh)) for unloaded descend settle beyond pos_tol.
+            is_unloaded_descend = (
+                (pname_l == "descend")
+                and (grip_cmd > 0.5)
+                and (not force_exceeded)
+                and (not otg_overloaded)
+                and (5.0 <= last_force < _stall_contact_thresh)
+                and rem_dist_now <= config.touchdown_max_rem_m
+                and xy_err_now <= 0.030
+            )
+            if is_unloaded_descend and step_disp < 0.0020 and rot_disp < 0.020:
+                unloaded_touch_s += dt_s
+            else:
+                unloaded_touch_s = 0.0
 
-            if (not is_gripper_phase) and (not is_vertical_touchdown) and (not is_mech_stop_candidate) and (
-                (pos_error > config.tracking_err_max or rem_dist_now > config.tracking_err_max) and step_disp < 0.0020
-            ):
+            is_pos_settle_cand = (
+                ((not is_gripper_phase) or (not tcp_arrived))
+                and pname_l not in ("align", "rotate")
+                and (not force_exceeded)
+                and (not otg_overloaded)
+                and rem_dist_now <= 0.025
+                and step_disp < 0.0020
+                and rot_disp < 0.020
+            )
+            if is_pos_settle_cand:
+                pos_settle_s += dt_s
+            else:
+                pos_settle_s = 0.0
+
+            pos_tol_loop = 0.015 if speed_lbl == "fast" else (0.008 if speed_lbl == "precise" else 0.012)
+            _settle_pos_tol_loop = max(
+                pos_tol_loop, 0.018 if pname_l in ("approach", "move", "lift", "retract") else 0.015
+            )
+            rot_tol_loop = 0.14 if speed_lbl == "fast" else 0.09
+            _pre_jaw_stuck = (
+                is_gripper_phase
+                and (not tcp_arrived)
+                and rem_dist_now > 0.025
+                and step_disp < 0.0018
+            )
+            _motion_stuck = (
+                (not is_gripper_phase)
+                and (not is_vertical_touchdown)
+                and (not is_unloaded_descend)
+                and (not is_mech_stop_candidate)
+                and (nonjaw_hold_s <= 0.0)
+                and step_disp < 0.0018
+                and rot_disp < 0.020
+                and (
+                    rem_dist_now > _settle_pos_tol_loop
+                    or rot_err_now > rot_tol_loop
+                    or pos_error > config.tracking_err_max
+                    or rem_dist_now > config.tracking_err_max
+                )
+            )
+            if _pre_jaw_stuck or _motion_stuck:
                 stall_s += dt_s
             else:
                 stall_s = 0.0
@@ -1286,8 +2302,8 @@ async def _execute_single_phase(
                 grip_stable_s = 0.0
             prev_gw = cur_gw
 
-            drop_delta_ok = (gw_at_grasp <= 0.0) or ((gw_at_grasp - cur_gw) >= 0.004)
-            if monitor_midtransit_drop and cur_gw < empty_grasp_w and drop_delta_ok:
+            # #790 B4: Physically empty jaws (< empty_grasp_w) during closed carry always count toward drop.
+            if monitor_midtransit_drop and cur_gw < empty_grasp_w:
                 drop_s += dt_s
             else:
                 drop_s = 0.0
@@ -1318,16 +2334,12 @@ async def _execute_single_phase(
 
             # 1) Hardware-level Watchdog Early-Stop (force spike, OTG overload latch, or sustained contact stall)
             tracking_abort = stall_s >= config.stall_confirm_s
-            if config.enable_watchdog and tracking_abort and (not force_exceeded) and (not otg_overloaded) and last_force < 15.0:
-                # Zero-force kinematic settle/limit is NEVER a collision!
-                if rem_dist_now <= 0.080:
-                    if holding_state is not None and rem_dist_now > SHORT_STOP_THRESHOLD_M:
-                        holding_state["had_short_stop_settle"] = True
-                    phase_converged = True
-                    break
+            if config.enable_watchdog and tracking_abort and (not force_exceeded) and (not otg_overloaded) and last_force < _stall_contact_thresh:
+                # #790 B3 + #875(b): Sub-threshold kinematic stall beyond pos_tol/rot_tol NEVER silently completes as OK!
                 reason = (
                     f"Zero-contact kinematic limit: pos_err={pos_error:.3f}m, rem_dist={rem_dist_now:.3f}m, "
-                    f"stall_s={stall_s:.2f}s, force={last_force:.1f}N (<15N)"
+                    f"rot_err={rot_err_now:.3f}rad, stall_s={stall_s:.2f}s, "
+                    f"force={last_force:.1f}N (<{_stall_contact_thresh:.1f}N)"
                 )
                 hud_state.aborted_phase = pname
                 hud_state.gateway_status = "WATCHDOG: EARLY_STOP_KINEMATIC_LIMIT"
@@ -1349,12 +2361,33 @@ async def _execute_single_phase(
                         "completed_phases": list(completed),
                         "aborted_phase": pname,
                         "reason": reason,
+                        "tcp_pose_at_abort": [round(float(v), 4) for v in cur_tcp],
+                        "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                        "peak_force_n": round(float(last_force), 2),
                     },
                     prefetch_handle,
                     turn_sim_steps,
                 )
 
-            if config.enable_watchdog and (force_exceeded or otg_overloaded or (tracking_abort and last_force >= 15.0)):
+            if config.enable_watchdog and (force_exceeded or otg_overloaded or (tracking_abort and last_force >= _stall_contact_thresh)):
+                # #825 B2: Over-limit force / force_exceeded / OTG overload ALWAYS triggers EARLY_STOP_COLLISION!
+                # Compliant push end-stop is permitted ONLY on sustained sub-limit contact (< force_limit_n) and ALWAYS marks short_stop.
+                _f_lim_v4 = float(getattr(getattr(getattr(otg, "config", None), "safety", None), "force_limit_n", 40.0)) if otg is not None else 40.0
+                if (
+                    pname_l == "push"
+                    and (not force_exceeded)
+                    and (not otg_overloaded)
+                    and (not getattr(otg, "safety_latched", False))
+                    and math.isfinite(last_force)
+                    and (12.0 <= last_force < _f_lim_v4)
+                    and rem_dist_now <= 0.035
+                    and rot_err_now <= 0.25
+                ):
+                    if holding_state is not None:
+                        holding_state["mechanical_stop"] = True
+                        holding_state["had_short_stop_settle"] = True
+                    phase_converged = True
+                    break
                 reason = (
                     f"pos_err={pos_error:.3f}m, rem_dist={rem_dist_now:.3f}m, stall_s={stall_s:.2f}s, "
                     f"force={last_force:.1f}N, force_spike={force_exceeded}, otg_overload={otg_overloaded}"
@@ -1390,6 +2423,9 @@ async def _execute_single_phase(
                         "completed_phases": list(completed),
                         "aborted_phase": pname,
                         "reason": reason,
+                        "tcp_pose_at_abort": [round(float(v), 4) for v in cur_tcp],
+                        "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                        "peak_force_n": round(float(last_force), 2),
                     },
                     prefetch_handle,
                     turn_sim_steps,
@@ -1449,6 +2485,7 @@ async def _execute_single_phase(
                     "in_flight_phase": pname,
                     "target_tcp": list(target_pose),
                 }
+                _attach_ready_pose_tcp(prefetch_receipt, obs_mid)
                 if prev_scene_3d and scene_3d_mid:
                     pf_deltas = _compute_scene_deltas(prev_scene_3d, scene_3d_mid)
                     if pf_deltas:
@@ -1518,117 +2555,541 @@ async def _execute_single_phase(
 
             # 3) Kinematic & Proprioceptive Phase Convergence Check (SI-unit time/velocity, ZERO sim oracle!)
             if use_otg:
+                _is_holding_now = bool(
+                    holding_state and (holding_state.get("verified") or holding_state.get("holding"))
+                )
                 if is_gripper_phase:
                     if not tcp_arrived:
-                        g_pos_tol = config.touchdown_max_rem_m if grip_cmd > 0.5 else 0.025
-                        g_rot_tol = 0.25 if grip_cmd > 0.5 else 0.20
-                        g_vel_tol = 0.25 if grip_cmd > 0.5 else 0.20
-                        tcp_arrived = bool(
-                            otg.is_at_target(
-                                target_pose,
-                                pos_tol_m=g_pos_tol,
-                                rot_tol_rad=g_rot_tol,
-                                vel_tol_mps=g_vel_tol,
-                                measured_tcp=cur_tcp,
-                            )
+                        _rel_contact_ev = bool(pos_settle_s >= 0.25 or last_force >= 8.0)
+                        tcp_arrived, _g_rem_now, _g_xy_now, g_rot_tol = _check_gripper_tcp_arrived(
+                            otg,
+                            target_pose,
+                            cur_tcp,
+                            grip_cmd,
+                            config.touchdown_max_rem_m,
+                            symmetric_jaw=bool(not _is_holding_now),
+                            vertical_slack_allowed=_rel_contact_ev,
                         )
+                        _g_strict_pos_tol = 0.015
+                        if tcp_arrived:
+                            jaw_vertical_slack_allowed = bool(_rel_contact_ev)
+                            if grip_cmd >= 0.5 and _g_rem_now > 0.015 and holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                        if (not tcp_arrived) and pos_settle_s >= 0.35:
+                            if grip_cmd >= 0.5:
+                                # #721 B1 + #790 B2 + #945 B2: Enforce mandatory opening XY/Z/rot envelope!
+                                _dz_rel = abs(float(cur_tcp[2]) - float(target_pose[2]))
+                                _z_tol_settle = float(config.touchdown_max_rem_m) if _rel_contact_ev else 0.015
+                                _rel_env_ok = (_g_xy_now <= 0.015) and (_dz_rel <= _z_tol_settle) and (rot_err_now <= g_rot_tol)
+                                if not _rel_env_ok:
+                                    if holding_state is not None:
+                                        holding_state["had_short_stop_settle"] = True
+                                    break
+                            else:
+                                # #780 B2: Closing grasp requires measured <=15mm pos AND <=0.22 rad rot 鈥?never close misaligned!
+                                if rem_dist_now > _g_strict_pos_tol or rot_err_now > g_rot_tol:
+                                    if holding_state is not None:
+                                        holding_state["had_short_stop_settle"] = True
+                                    break
+                            tcp_arrived = True
+                            jaw_vertical_slack_allowed = bool(_rel_contact_ev)
+                            if holding_state is not None and (rem_dist_now > _g_strict_pos_tol or rot_err_now > g_rot_tol):
+                                holding_state["had_short_stop_settle"] = True
                     if tcp_arrived:
+                        if jaw_start_width is None:
+                            if stream_invalid_fn is not None:
+                                _sinv_jaw = stream_invalid_fn()
+                                if _sinv_jaw is not None:
+                                    return _sinv_jaw, prefetch_handle, turn_sim_steps
+                            jaw_start_width = cur_gw
+                            ctrl_state.hot_swap(
+                                target_pose,
+                                target_gripper=grip_cmd,
+                                speed_label=speed_lbl,
+                                phase_name=pname,
+                            )
                         grip_actuate_s += dt_s
-                        open_reached = (grip_cmd > 0.5) and (
-                            cur_gw >= (config.gripper_open_width_m - config.gripper_open_tol_m)
+                        is_opening = grip_cmd >= 0.5
+                        grip_done, open_reached = _check_jaw_settled(
+                            grip_cmd, cur_gw, jaw_start_width, grip_stable_s, config,
+                            prior_hold_ok=bool(_is_holding_now), env=env,
                         )
-                        stalled = grip_stable_s >= config.gripper_stall_confirm_s
-                        if grip_actuate_s >= config.gripper_min_settle_s and (open_reached or stalled):
+                        if open_reached and holding_state is not None:
+                            # #721 B2: Clear verified holding ONLY after opening physically actuates!
+                            holding_state["verified"] = False
+                            holding_state["holding"] = False
+                            holding_state["gw_at_grasp"] = 0.0
+                            holding_state["grasp_yaw_delta"] = 0.0
+                        if grip_actuate_s >= config.gripper_min_settle_s and grip_done:
+                            # #933 B3 + #945 B2: Enforce exact admission pose-and-contact envelope at jaw completion!
+                            _dz_now_j = abs(float(cur_tcp[2]) - float(target_pose[2]))
+                            if is_opening:
+                                _z_lim_j = float(config.touchdown_max_rem_m) if jaw_vertical_slack_allowed else 0.015
+                                _env_ok_j = (xy_err_now <= 0.015) and (_dz_now_j <= _z_lim_j) and (rot_err_now <= 0.25)
+                            else:
+                                _env_ok_j = (rem_dist_now <= 0.015) and (rot_err_now <= 0.22)
+                            if not _env_ok_j:
+                                if holding_state is not None:
+                                    holding_state["had_short_stop_settle"] = True
+                                _ot_reason = (
+                                    f"TCP drifted outside contact pose envelope during jaw actuation "
+                                    f"(xy_err={xy_err_now:.3f}m, dz={_dz_now_j:.3f}m, rot_err={rot_err_now:.3f}rad)"
+                                )
+                                return (
+                                    {
+                                        "status": "EARLY_STOP_OFF_TARGET_JAW",
+                                        "completed_phases": list(completed),
+                                        "aborted_phase": pname,
+                                        "reason": _ot_reason,
+                                        "had_short_stop_settle": True,
+                                    },
+                                    prefetch_handle,
+                                    turn_sim_steps,
+                                )
                             phase_converged = True
                             break
                         if grip_actuate_s >= config.gripper_timeout_s:
                             break
                 else:
-                    if is_loaded_descend and touchdown_s >= config.touchdown_confirm_s:
-                        # Compliant placement touch-down: held object settled gently onto support surface!
-                        phase_converged = True
-                        break
-                    if is_mech_stop_candidate and mech_stop_s >= 0.35:
-                        # Guarded push/slide/articulated motion reached physical mechanical end-stop!
-                        phase_converged = True
-                        if holding_state is not None:
-                            holding_state["mechanical_stop"] = True
-                            if rem_dist_now > SHORT_STOP_THRESHOLD_M:
-                                holding_state["had_short_stop_settle"] = True
-                        break
                     pos_tol = 0.015 if speed_lbl == "fast" else (0.008 if speed_lbl == "precise" else 0.012)
                     rot_tol = 0.14 if speed_lbl == "fast" else 0.09
                     vel_tol = 0.18 if speed_lbl == "fast" else 0.10
-                    if ((step_i + 1) * dt_s) >= (2.0 * dt_s) and otg.is_at_target(
+                    _nj_jaw_ok = _nonjaw_aperture_settled(
+                        grip_cmd, _prev_g_cmd, cur_gw, _init_gw_phase, grip_stable_s, config,
+                        prior_hold_ok=bool(_is_holding_now), env=env,
+                    )
+                    if is_unloaded_descend and unloaded_touch_s >= 0.35:
+                        # #971 B2: Never let contact-settle complete cleanly with an unsettled aperture!
+                        if _nj_jaw_ok:
+                            phase_converged = True
+                            if holding_state is not None and (rem_dist_now > pos_tol or rot_err_now > 0.25):
+                                holding_state["had_short_stop_settle"] = True
+                            break
+                        nonjaw_hold_s += dt_s
+                        if nonjaw_hold_s >= config.gripper_timeout_s:
+                            if holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                            break
+                        continue
+                    if is_loaded_descend and touchdown_s >= config.touchdown_confirm_s:
+                        # #758 B2 + #971 B2: Compliant placement touch-down also requires settled aperture!
+                        if _nj_jaw_ok:
+                            phase_converged = True
+                            if holding_state is not None and (rem_dist_now > pos_tol or rot_err_now > 0.25):
+                                holding_state["had_short_stop_settle"] = True
+                            break
+                        nonjaw_hold_s += dt_s
+                        if nonjaw_hold_s >= config.gripper_timeout_s:
+                            if holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                            break
+                        continue
+                    if is_mech_stop_candidate and mech_stop_s >= 0.35:
+                        # Guarded push/slide/articulated motion reached physical mechanical end-stop!
+                        if _nj_jaw_ok:
+                            phase_converged = True
+                            if holding_state is not None:
+                                holding_state["mechanical_stop"] = True
+                                # #825 B2 + #886 B3: Mark short-stop whenever remaining > pos_tol (or rot_err > 0.25 or push)!
+                                if pname_l == "push" or rem_dist_now > pos_tol or rot_err_now > 0.25:
+                                    holding_state["had_short_stop_settle"] = True
+                            break
+                        nonjaw_hold_s += dt_s
+                        if nonjaw_hold_s >= config.gripper_timeout_s:
+                            if holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                            break
+                        continue
+                    if _nj_jaw_ok and ((step_i + 1) * dt_s) >= (2.0 * dt_s) and otg.is_at_target(
                         target_pose,
                         pos_tol_m=pos_tol,
                         rot_tol_rad=rot_tol,
                         vel_tol_mps=vel_tol,
                         measured_tcp=cur_tcp,
+                        symmetric_jaw=bool((not _is_holding_now) and (not monitor_midtransit_drop)),
                     ):
                         phase_converged = True
                         break
-            elif conv_tracker is not None and hasattr(env, "_get_tcp_pos_and_mat"):
+                    if pos_settle_s >= 0.35:
+                        _settle_pos_tol = max(
+                            pos_tol, 0.018 if pname_l in ("approach", "move", "lift", "retract") else 0.015
+                        )
+                        if rem_dist_now <= _settle_pos_tol and rot_err_now <= rot_tol:
+                            if _nj_jaw_ok:
+                                phase_converged = True
+                                if holding_state is not None and rem_dist_now > pos_tol:
+                                    holding_state["had_short_stop_settle"] = True
+                                break
+                            # #971 B5: TCP is within settle envelope and only aperture is still moving ->
+                            # hold guarded until aperture settles or gripper_timeout_s expires (never KINEMATIC_LIMIT)!
+                            nonjaw_hold_s += dt_s
+                            if nonjaw_hold_s >= config.gripper_timeout_s:
+                                if holding_state is not None:
+                                    holding_state["had_short_stop_settle"] = True
+                                break
+                            continue
+                        # #874 B1: Free-space settle outside pos_tol or rot_tol MUST NOT complete as OK!
+                        if holding_state is not None:
+                            holding_state["had_short_stop_settle"] = True
+                        _st_settle = "EARLY_STOP_KINEMATIC_LIMIT" if config.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                        reason = (
+                            f"Free-space pose settle outside tolerance: rem_dist={rem_dist_now:.3f}m "
+                            f"(tol={pos_tol:.3f}m), rot_err={rot_err_now:.3f}rad (tol={rot_tol:.3f}rad), "
+                            f"settle_s={pos_settle_s:.2f}s"
+                        )
+                        hud_state.aborted_phase = pname
+                        hud_state.gateway_status = f"WATCHDOG: {_st_settle}"
+                        hud_state.gateway_detail = reason
+                        hud_state.gateway_level = "alert"
+                        hud_state.episode_status = "RECOVERY"
+                        if events is not None:
+                            events.append({
+                                "event": _st_settle,
+                                "turn": turn,
+                                "phase": pname,
+                                "step": step_counter[0],
+                                "wall_ms": round((time.perf_counter() - ep_start_ts) * 1000.0, 2),
+                                "reason": reason,
+                            })
+                        return (
+                            {
+                                "status": _st_settle,
+                                "completed_phases": list(completed),
+                                "aborted_phase": pname,
+                                "reason": reason,
+                                "tcp_pose_at_abort": [round(float(v), 4) for v in cur_tcp],
+                                "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                                "peak_force_n": round(float(last_force), 2),
+                            },
+                            prefetch_handle,
+                            turn_sim_steps,
+                        )
+                    nonjaw_hold_s = 0.0
+            elif conv_tracker is not None and (_safe_getattr(env, "_get_tcp_pos_and_mat", None) is not None):
                 if prefetch_handle is not None or not _should_trigger_prefetch(est_steps - 1, est_steps):
                     try:
                         p_now, R_now = env._get_tcp_pos_and_mat()
                         if conv_tracker.check_converged(p_now, R_now, cur_gw, step_i):
+                            phase_converged = True
                             break
                     except Exception:
                         pass
 
-        # End-of-phase convergence verification (non-converged OTG timeout is NOT silent completion!)
+        # #886 B2: For non-OTG (A0/A1) gripper phases, once TCP enters the arrival envelope
+        # (including on the final waypoint), execute a bounded post-arrival jaw-actuation & settling
+        # loop holding target_pose with grip_cmd, charging every tick to the official horizon.
+        if (not use_otg) and is_gripper_phase and (not phase_converged):
+            _f_tcp_pre = _get_robot_tcp(None, env)
+            _dx_p = float(_f_tcp_pre[0]) - float(target_pose[0])
+            _dy_p = float(_f_tcp_pre[1]) - float(target_pose[1])
+            _dz_p = float(_f_tcp_pre[2]) - float(target_pose[2])
+            _xy_p = math.hypot(_dx_p, _dy_p)
+            _d_p = math.sqrt(_dx_p * _dx_p + _dy_p * _dy_p + _dz_p * _dz_p)
+            _rot_p = 0.0
+            try:
+                from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                _rot_p = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(_f_tcp_pre[3:6]).T @ euler_xyz_to_mat(target_pose[3:6]))))
+            except Exception:
+                pass
+            _nonotg_contact_p = bool(pos_settle_s >= 0.25 or last_force >= 8.0)
+            if grip_cmd >= 0.5:
+                _z_tol_p = float(config.touchdown_max_rem_m) if _nonotg_contact_p else 0.015
+                _arr_post = (_xy_p <= 0.015) and (abs(_dz_p) <= _z_tol_p) and (_rot_p <= 0.25)
+            else:
+                _arr_post = (_d_p <= 0.015) and (_rot_p <= 0.22)
+            if _arr_post:
+                tcp_arrived = True
+                jaw_vertical_slack_allowed = bool(_nonotg_contact_p)
+                if jaw_start_width is None:
+                    jaw_start_width = _get_gripper_width(None, env)
+                _was_hold_p = bool(holding_state and (holding_state.get("verified") or holding_state.get("holding")))
+                _jaw_max_ticks = max(1, int(math.ceil(config.gripper_timeout_s / dt_s)))
+                _prev_gw_p = _get_gripper_width(None, env)
+                for _ in range(_jaw_max_ticks):
+                    if _is_horizon_exhausted(env, step_counter[0], config):
+                        return (
+                            {
+                                "status": "EARLY_STOP_HORIZON",
+                                "completed_phases": list(completed),
+                                "aborted_phase": pname,
+                                "reason": f"Official episode step horizon reached ({step_counter[0]}).",
+                            },
+                            prefetch_handle,
+                            turn_sim_steps,
+                        )
+                    _actual_last_grip_sent = float(grip_cmd)
+                    _st_j = _call_step_controller(
+                        env, target_pose, float(grip_cmd),
+                        plan_id=ph_plan_id, phase_id=ph_phase_id, caps=_step_caps,
+                    )
+                    step_counter[0] += 1
+                    turn_sim_steps += 1
+                    _jf_exc = bool(_get_step_attr(_st_j, "force_exceeded", False))
+                    _jf_val = float(_get_step_attr(_st_j, "max_contact_force_n", 0.0) or 0.0)
+                    _jf_lim = (
+                        float(getattr(getattr(getattr(otg, "config", None), "safety", None), "force_limit_n", 40.0))
+                        if otg is not None
+                        else 40.0
+                    )
+                    if config.enable_watchdog and (_jf_exc or (not math.isfinite(_jf_val)) or _jf_val >= _jf_lim):
+                        _jf_tcp = _get_robot_tcp(None, env)
+                        _jf_reason = f"Non-OTG jaw settle collision: force={_jf_val:.1f}N (limit={_jf_lim:.1f}N), spike={_jf_exc}"
+                        if holding_state is not None:
+                            holding_state["had_short_stop_settle"] = True
+                        return (
+                            {
+                                "status": "EARLY_STOP_COLLISION",
+                                "completed_phases": list(completed),
+                                "aborted_phase": pname,
+                                "reason": _jf_reason,
+                                "tcp_pose_at_abort": [round(float(v), 4) for v in _jf_tcp],
+                                "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                                "peak_force_n": round(float(_jf_val), 2),
+                            },
+                            prefetch_handle,
+                            turn_sim_steps,
+                        )
+                    grip_actuate_s += dt_s
+                    if config.enable_watchdog and bool(_get_step_attr(_st_j, "force_exceeded", False)):
+                        return (
+                            {
+                                "status": "EARLY_STOP_COLLISION",
+                                "completed_phases": list(completed),
+                                "aborted_phase": pname,
+                                "reason": "Contact force exceeded limit during non-OTG jaw actuation.",
+                            },
+                            prefetch_handle,
+                            turn_sim_steps,
+                        )
+                    _gw_raw_p = _get_step_attr(_st_j, "gripper_width_m", None)
+                    cur_gw = float(_gw_raw_p) if _gw_raw_p is not None else _get_gripper_width(None, env)
+                    if (abs(cur_gw - _prev_gw_p) / dt_s) < config.gripper_stall_vel_mps:
+                        grip_stable_s += dt_s
+                    else:
+                        grip_stable_s = 0.0
+                    _prev_gw_p = cur_gw
+                    _grip_done_p, _open_ok_p = _check_jaw_settled(
+                        grip_cmd, cur_gw, jaw_start_width, grip_stable_s, config,
+                        prior_hold_ok=_was_hold_p, env=env,
+                    )
+                    if _open_ok_p and holding_state is not None:
+                        holding_state["verified"] = False
+                        holding_state["holding"] = False
+                        holding_state["gw_at_grasp"] = 0.0
+                        holding_state["grasp_yaw_delta"] = 0.0
+                    if grip_actuate_s >= config.gripper_min_settle_s and _grip_done_p:
+                        # #933 B3 + #945 B2: Enforce exact admission pose-and-contact envelope at jaw completion!
+                        _jtcp = _get_robot_tcp(None, env)
+                        _jxy = math.hypot(float(_jtcp[0]) - float(target_pose[0]), float(_jtcp[1]) - float(target_pose[1]))
+                        _jdz = abs(float(_jtcp[2]) - float(target_pose[2]))
+                        _jrem = math.sqrt(_jxy * _jxy + _jdz * _jdz)
+                        _jrot = 0.0
+                        try:
+                            from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                            _jrot = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(_jtcp[3:6]).T @ euler_xyz_to_mat(target_pose[3:6]))))
+                        except Exception:
+                            pass
+                        if grip_cmd >= 0.5:
+                            _jz_lim = float(config.touchdown_max_rem_m) if jaw_vertical_slack_allowed else 0.015
+                            _j_env_ok = (_jxy <= 0.015) and (_jdz <= _jz_lim) and (_jrot <= 0.25)
+                        else:
+                            _j_env_ok = (_jrem <= 0.015) and (_jrot <= 0.22)
+                        if not _j_env_ok:
+                            if holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                            return (
+                                {
+                                    "status": "EARLY_STOP_OFF_TARGET_JAW",
+                                    "completed_phases": list(completed),
+                                    "aborted_phase": pname,
+                                    "reason": f"TCP drifted outside contact pose envelope during non-OTG jaw actuation (xy={_jxy:.3f}m, dz={_jdz:.3f}m, rot={_jrot:.3f}rad)",
+                                    "had_short_stop_settle": True,
+                                },
+                                prefetch_handle,
+                                turn_sim_steps,
+                            )
+                        phase_converged = True
+                        break
+                    if grip_actuate_s >= config.gripper_timeout_s:
+                        break
+
+        # #894 B2 + #909 B3: Non-OTG motion convergence uses the exact speed-appropriate (pos_tol, rot_tol)
+        # as OTG; outside tolerance fails closed (never promotes 30mm / 0.25 rad misses to clean convergence!).
+        if (not use_otg) and (not phase_converged) and (not is_gripper_phase):
+            _f_tcp = _get_robot_tcp(None, env)
+            _f_pos_err = float(np.linalg.norm(np.asarray(_f_tcp[:3]) - np.asarray(target_pose[:3])))
+            _f_rot_err = 0.0
+            try:
+                from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                _f_rot_err = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(_f_tcp[3:6]).T @ euler_xyz_to_mat(target_pose[3:6]))))
+            except Exception:
+                pass
+            _no_pos_tol = 0.015 if speed_lbl == "fast" else (0.008 if speed_lbl == "precise" else 0.012)
+            _no_rot_tol = 0.14 if speed_lbl == "fast" else 0.09
+            if _f_pos_err <= _no_pos_tol and _f_rot_err <= _no_rot_tol:
+                _no_hold_ok = bool(holding_state and (holding_state.get("verified") or holding_state.get("holding")))
+                _no_cur_gw = _get_gripper_width(None, env)
+                if _nonjaw_aperture_settled(
+                    grip_cmd, _prev_g_cmd, _no_cur_gw, _init_gw_phase, grip_stable_s, config,
+                    prior_hold_ok=_no_hold_ok, env=env,
+                ):
+                    phase_converged = True
+                else:
+                    # #962 B1 + #971 B3: Bounded post-arrival aperture-settling ticks with per-tick force/collision
+                    # guard AND simultaneous final TCP pose (<= _no_pos_tol, <= _no_rot_tol) + aperture recheck!
+                    _nj_ticks = max(1, int(math.ceil(config.gripper_timeout_s / dt_s)))
+                    _nj_prev_gw = _no_cur_gw
+                    _nj_f_lim = (
+                        float(getattr(getattr(getattr(otg, "config", None), "safety", None), "force_limit_n", 40.0))
+                        if otg is not None
+                        else 40.0
+                    )
+                    for _ in range(_nj_ticks):
+                        if _is_horizon_exhausted(env, step_counter[0], config):
+                            return (
+                                {
+                                    "status": "EARLY_STOP_HORIZON",
+                                    "completed_phases": list(completed),
+                                    "aborted_phase": pname,
+                                    "reason": f"Official episode step horizon reached ({step_counter[0]}).",
+                                },
+                                prefetch_handle,
+                                turn_sim_steps,
+                            )
+                        _actual_last_grip_sent = float(grip_cmd)
+                        _st_nj = _call_step_controller(
+                            env, target_pose, float(grip_cmd),
+                            plan_id=ph_plan_id, phase_id=ph_phase_id, caps=_step_caps,
+                        )
+                        step_counter[0] += 1
+                        turn_sim_steps += 1
+                        _nj_f_exc = bool(_get_step_attr(_st_nj, "force_exceeded", False))
+                        _nj_f_val = float(_get_step_attr(_st_nj, "max_contact_force_n", 0.0) or 0.0)
+                        _nj_tcp_raw = _get_step_attr(_st_nj, "tcp_pose", None)
+                        _nj_tcp = list(_nj_tcp_raw) if _nj_tcp_raw is not None else _get_robot_tcp(None, env)
+                        if config.enable_watchdog and (_nj_f_exc or (not math.isfinite(_nj_f_val)) or _nj_f_val >= _nj_f_lim):
+                            _nj_c_reason = (
+                                f"Non-OTG aperture settle collision: force={_nj_f_val:.1f}N "
+                                f"(limit={_nj_f_lim:.1f}N), spike={_nj_f_exc}"
+                            )
+                            if holding_state is not None:
+                                holding_state["had_short_stop_settle"] = True
+                            hud_state.aborted_phase = pname
+                            hud_state.gateway_status = "WATCHDOG: EARLY_STOP_COLLISION"
+                            hud_state.gateway_detail = _nj_c_reason
+                            hud_state.gateway_level = "alert"
+                            hud_state.watchdog_saves += 1
+                            hud_state.episode_status = "RECOVERY"
+                            if events is not None:
+                                events.append({
+                                    "event": "EARLY_STOP_COLLISION",
+                                    "turn": turn,
+                                    "phase": pname,
+                                    "step": step_counter[0],
+                                    "wall_ms": round((time.perf_counter() - ep_start_ts) * 1000.0, 2),
+                                    "reason": _nj_c_reason,
+                                })
+                            return (
+                                {
+                                    "status": "EARLY_STOP_COLLISION",
+                                    "completed_phases": list(completed),
+                                    "aborted_phase": pname,
+                                    "reason": _nj_c_reason,
+                                    "tcp_pose_at_abort": [round(float(v), 4) for v in _nj_tcp],
+                                    "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                                    "peak_force_n": round(float(_nj_f_val), 2),
+                                },
+                                prefetch_handle,
+                                turn_sim_steps,
+                            )
+                        _nj_pos_err = float(np.linalg.norm(np.asarray(_nj_tcp[:3], dtype=np.float64) - np.asarray(target_pose[:3], dtype=np.float64)))
+                        _nj_rot_err = 0.0
+                        try:
+                            from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                            _nj_rot_err = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(_nj_tcp[3:6]).T @ euler_xyz_to_mat(target_pose[3:6]))))
+                        except Exception:
+                            pass
+                        _gw_nj_raw = _get_step_attr(_st_nj, "gripper_width_m", None)
+                        _nj_gw = float(_gw_nj_raw) if _gw_nj_raw is not None else _get_gripper_width(None, env)
+                        if (abs(_nj_gw - _nj_prev_gw) / dt_s) < config.gripper_stall_vel_mps:
+                            grip_stable_s += dt_s
+                        else:
+                            grip_stable_s = 0.0
+                        _nj_prev_gw = _nj_gw
+                        if (
+                            _nj_pos_err <= _no_pos_tol
+                            and _nj_rot_err <= _no_rot_tol
+                            and _nonjaw_aperture_settled(
+                                grip_cmd, _prev_g_cmd, _nj_gw, _init_gw_phase, grip_stable_s, config,
+                                prior_hold_ok=_no_hold_ok, env=env,
+                            )
+                        ):
+                            phase_converged = True
+                            break
+            elif holding_state is not None:
+                holding_state["had_short_stop_settle"] = True
+
+        # End-of-phase convergence verification (#678 B2: non-converged phase NEVER reports OK even if watchdog off!)
         hud_state.otg_arc_3d = None
-        if use_otg and not phase_converged and config.enable_watchdog:
+        if not phase_converged:
             final_tcp = _get_robot_tcp(None, env)
             rem_dist = float(np.linalg.norm(np.asarray(final_tcp[:3]) - np.asarray(target_pose[:3])))
-            if is_gripper_phase or rem_dist > 0.050:
-                reason = (
-                    f"Phase '{pname}' timed out without convergence "
-                    f"(tcp_arrived={tcp_arrived}, rem_dist={rem_dist:.3f}m, "
-                    f"grip_actuate_s={grip_actuate_s:.2f}s, grip_stable_s={grip_stable_s:.2f}s)"
-                )
-                hud_state.aborted_phase = pname
-                hud_state.gateway_status = "WATCHDOG: EARLY_STOP_TIMEOUT"
-                hud_state.gateway_detail = reason
-                hud_state.gateway_level = "alert"
+            if holding_state is not None:
+                holding_state["had_short_stop_settle"] = True
+            _nc_status = "EARLY_STOP_TIMEOUT" if config.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+            reason = (
+                f"Phase '{pname}' ended without SE(3)/gripper convergence "
+                f"(tcp_arrived={tcp_arrived}, rem_dist={rem_dist:.3f}m, "
+                f"grip_actuate_s={grip_actuate_s:.2f}s, grip_stable_s={grip_stable_s:.2f}s)"
+            )
+            hud_state.aborted_phase = pname
+            hud_state.gateway_status = f"WATCHDOG: {_nc_status}"
+            hud_state.gateway_detail = reason
+            hud_state.gateway_level = "alert"
+            if config.enable_watchdog:
                 hud_state.watchdog_saves += 1
-                hud_state.episode_status = "RECOVERY"
-                if events is not None:
-                    events.append({
-                        "event": "EARLY_STOP_TIMEOUT",
-                        "turn": turn,
-                        "phase": pname,
-                        "tcp_arrived": tcp_arrived,
-                        "rem_dist_m": round(rem_dist, 4),
-                        "step": step_counter[0],
-                        "wall_ms": round((time.perf_counter() - ep_start_ts) * 1000.0, 2),
-                    })
-                return (
-                    {
-                        "status": "EARLY_STOP_TIMEOUT",
-                        "completed_phases": list(completed),
-                        "aborted_phase": pname,
-                        "reason": reason,
-                    },
-                    prefetch_handle,
-                    turn_sim_steps,
-                )
+            hud_state.episode_status = "RECOVERY"
+            if events is not None:
+                events.append({
+                    "event": _nc_status,
+                    "turn": turn,
+                    "phase": pname,
+                    "tcp_arrived": tcp_arrived,
+                    "rem_dist_m": round(rem_dist, 4),
+                    "step": step_counter[0],
+                    "wall_ms": round((time.perf_counter() - ep_start_ts) * 1000.0, 2),
+                })
+            return (
+                {
+                    "status": _nc_status,
+                    "completed_phases": list(completed),
+                    "aborted_phase": pname,
+                    "reason": reason,
+                    "tcp_pose_at_abort": [round(float(v), 4) for v in final_tcp],
+                    "failed_target_tcp": [round(float(v), 4) for v in target_pose],
+                    "peak_force_n": round(float(last_force), 2),
+                },
+                prefetch_handle,
+                turn_sim_steps,
+            )
 
         # End-of-phase hard proprioceptive verification: Empty-Grasp / Slip Watchdog!
         cur_gw = _get_gripper_width(None, env)
-        expect_hold_now = bool(phase.get("expect_holding", False)) or monitor_midtransit_drop
+        # #837 B1 + #879: Verify closing grasp (g<=0.15) when expect_holding is True or (None on 'grasp'),
+        # never falsely aborting non-grasp closed-jaw phases (move/lift/align/push) with omitted 'h'!
+        expect_hold_now = (
+            (phase.get("expect_holding") is not False)
+            if (pname_l == "grasp" and grip_cmd <= 0.15)
+            else bool(phase.get("expect_holding") is True)
+        ) or monitor_midtransit_drop
         if config.enable_watchdog and expect_hold_now and cur_gw < empty_grasp_w:
             if holding_state is not None:
                 holding_state["verified"] = False
-            aborted_name = (
-                next_phase_name_hint
-                if (pname_l == "grasp" and next_phase_name_hint)
-                else ("lift" if pname_l == "grasp" else pname)
-            )
+                holding_state["holding"] = False
+                holding_state["grasp_yaw_delta"] = 0.0
+            # #894 B3: Record the actual failed phase as aborted; never mark failed grasp completed or fabricate 'lift'!
+            aborted_name = pname
             comp_out = list(completed)
-            if pname_l == "grasp":
-                comp_out.append(pname)
             reason = (
                 f"expect_holding=true but gripper closed to {cur_gw:.4f}m "
                 f"(< {empty_grasp_w:.4f}m threshold)"
@@ -1675,12 +3136,30 @@ async def _execute_single_phase(
             )
 
         if holding_state is not None:
-            if pname_l == "grasp" and grip_cmd < 0.3 and bool(phase.get("expect_holding", False)) and cur_gw >= 0.006:
+            holding_state["last_grip_cmd"] = float(grip_cmd)
+            _sp_grasp_latch = (
+                grip_cmd <= 0.15
+                and (
+                    phase.get("expect_holding") is True
+                    or (phase.get("expect_holding") is None and pname_l == "grasp")
+                )
+            )
+            if (pname_l == "grasp" or is_gripper_phase) and _sp_grasp_latch and cur_gw >= empty_grasp_w:
                 holding_state["verified"] = True
                 holding_state["gw_at_grasp"] = float(cur_gw)
+                # #919 B2: Persist realized +/-pi grasp yaw delta regardless of whether resolve_reachable_pose was used!
+                _y_applied = float(phase.get("_yaw_shift_applied", 0.0) or 0.0)
+                try:
+                    _real_yaw = float(_get_robot_tcp(None, env)[5])
+                    _tot_dy = _wrap_angle_pi(_real_yaw - _raw_planned_yaw_sp + _y_applied)
+                    holding_state["grasp_yaw_delta"] = math.pi if abs(abs(_tot_dy) - math.pi) < 0.35 else 0.0
+                except Exception:
+                    holding_state["grasp_yaw_delta"] = math.pi if abs(abs(_y_applied) - math.pi) < 0.35 else 0.0
             elif grip_cmd > 0.5:
                 holding_state["verified"] = False
+                holding_state["holding"] = False
                 holding_state["gw_at_grasp"] = 0.0
+                holding_state["grasp_yaw_delta"] = 0.0
 
         if prefetch_handle is not None:
             prefetch_handle.motion_end_ts = time.perf_counter()
@@ -1688,6 +3167,8 @@ async def _execute_single_phase(
 
         return None, prefetch_handle, turn_sim_steps
     finally:
+        if holding_state is not None and _actual_last_grip_sent is not None:
+            holding_state["last_grip_cmd"] = float(_actual_last_grip_sent)
         if track_task is not None and not track_task.done():
             track_task.cancel()
             try:
@@ -1713,7 +3194,7 @@ async def execute_with_watchdog_and_prefetch(
     hud: Optional[HUDRecorder],
     hud_state: HUDState,
     ep_start_ts: float,
-    z_min: float = DEFAULT_Z_TABLE_SAFE,
+    z_min: Optional[float] = None,
     otg: Any = None,
     ctrl_state: Any = None,
     scene_3d: Optional[Sequence[Dict[str, Any]]] = None,
@@ -1723,6 +3204,7 @@ async def execute_with_watchdog_and_prefetch(
     first_cmd_ts_ref: Optional[List[Optional[float]]] = None,
     hotswap_stats_ref: Optional[Dict[str, float]] = None,
     allow_prefetch: bool = True,
+    holding_state: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Optional[_PrefetchHandle], int]:
     """Execute a pre-validated list of phases sequentially with Watchdog, C2 OTG, and Lookahead Prefetch."""
     completed: List[str] = []
@@ -1731,23 +3213,24 @@ async def execute_with_watchdog_and_prefetch(
     empty_grasp_w = (
         config.empty_grasp_width
         if config.empty_grasp_width is not None
-        else float(getattr(env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH))
+        else float(_safe_getattr(env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH))
     )
 
     # Identify visual target object for mid-flight hot-swap tracking
     hs_ctx: Optional[_HotSwapContext] = None
-    holding_state: Dict[str, Any] = {"verified": False, "gw_at_grasp": 0.0}
-    init_gw_turn = _get_gripper_width(None, env)
-    if 0.006 <= init_gw_turn < 0.072:
-        holding_state["verified"] = True
-        holding_state["gw_at_grasp"] = float(init_gw_turn)
+    if holding_state is None:
+        holding_state = {"verified": False, "gw_at_grasp": 0.0}
+    else:
+        holding_state.pop("had_short_stop_settle", None)
+        holding_state.pop("mechanical_stop", None)
     if config.enable_midflight_hotswap and scene_3d:
         ref_phase = next(
             (p for p in phases if str(p.get("name", "")).lower() in ("grasp", "approach")),
             phases[0] if phases else None,
         )
         if ref_phase is not None and "tcp_pose" in ref_phase:
-            hs_ctx = _match_visual_target(scene_3d, ref_phase["tcp_pose"])
+            _init_hold_b = bool(holding_state.get("holding") or holding_state.get("verified"))
+            hs_ctx = _match_visual_target(scene_3d, ref_phase["tcp_pose"], already_holding=_init_hold_b, anchor_id=ref_phase.get("anchor_id"))
 
     for idx, raw_phase in enumerate(phases):
         phase = _apply_hotswap_to_downstream_phase(raw_phase, hs_ctx)
@@ -1796,12 +3279,30 @@ async def execute_with_watchdog_and_prefetch(
         if abort_receipt is not None:
             if holding_state.get("had_short_stop_settle"):
                 abort_receipt["had_short_stop_settle"] = True
+            _cancel_env_active_plan(env)
             return abort_receipt, prefetch_handle, turn_sim_steps
 
         completed.append(str(phase.get("name", "move")))
-        if hs_ctx is not None and str(phase.get("name", "")).lower() == "grasp":
-            hs_ctx.passed_grasp_stage = True
+        if hs_ctx is not None:
+            _bn = str(phase.get("name", "")).lower()
+            if _bn == "grasp":
+                hs_ctx.passed_grasp_stage = True
+            elif _bn == "lift":
+                hs_ctx.passed_lift_stage = True
+            elif _bn == "release":
+                hs_ctx.released = True
         hud_state.completed_phases = list(completed)
+        if holding_state.get("had_short_stop_settle") and idx + 1 < len(phases):
+            # #909 B4 + #976: Mirror async_3clock motion_epoch tail purge 鈥?abort remaining tail & cancel adapter plan!
+            _cancel_env_active_plan(env)
+            _ss_rec: Dict[str, Any] = {
+                "status": "OK",
+                "completed_phases": list(completed),
+                "had_short_stop_settle": True,
+            }
+            if holding_state.get("mechanical_stop"):
+                _ss_rec["mechanical_stop"] = True
+            return _ss_rec, prefetch_handle, turn_sim_steps
 
     ok_receipt: Dict[str, Any] = {
         "status": "OK",
@@ -1839,20 +3340,18 @@ async def run_episode(
             intent_override_channel=intent_override_channel,
             intent_override_callback=intent_override_callback,
         )
+    tools = _filter_tools_for_config(tools, cfg)
     effort_selector = select_effort_fn or default_select_reasoning_effort
 
-    z_min = (
-        cfg.z_table_safe
-        if cfg.z_table_safe is not None
-        else float(getattr(env, "z_table_safe", DEFAULT_Z_TABLE_SAFE))
-    )
+    _require_horizon_if_enforced(env, cfg)
+    z_min = _resolve_calibrated_z_floor(env, cfg)
     empty_grasp_w = (
         cfg.empty_grasp_width
         if cfg.empty_grasp_width is not None
-        else float(getattr(env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH))
+        else float(_safe_getattr(env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH))
     )
-    control_hz = float(getattr(env, "control_freq", 1.0 / max(cfg.otg_dt, 1e-3)))
-    project_fn = getattr(env, "project_3d_to_agentview", None)
+    control_hz = float(_safe_getattr(env, "control_freq", 1.0 / max(cfg.otg_dt, 1e-3)))
+    project_fn = _safe_getattr(env, "project_3d_to_agentview", None)
 
     # Initialize persistent C2 SmoothHotSwapOTG servo once with calibrated SafetyEnvelope
     otg: Any = None
@@ -1882,6 +3381,13 @@ async def run_episode(
     belief = f"Task: {task_instruction}. No steps completed yet."
     consecutive_failures = 0
     consec_query_turns = 0
+    total_query_turns = 0
+    max_query_turns = 4
+    episode_holding_state: Dict[str, Any] = {"verified": False, "gw_at_grasp": 0.0}
+    proprio_buf_v4 = None
+    if cfg.enable_proprio_stream_feed:
+        from async_clocks import ProprioTelemetryRingBuffer
+        proprio_buf_v4 = ProprioTelemetryRingBuffer(window_s=max(2.0, cfg.proprio_stream_window_s + 0.2))
     queried_points_buf: List[Dict[str, Any]] = []
     prev_scene_3d: List[Dict[str, Any]] = []
     last_receipt: Dict[str, Any] = {"status": "INIT"}
@@ -1909,10 +3415,7 @@ async def run_episode(
     low_tier_turns = 0
     high_tier_turns = 0
 
-    sim_oracle_allowed = bool(getattr(env, "allow_sim_oracle", False))
-    perception_mode = str(
-        getattr(perception, "perception_mode", "oracle" if sim_oracle_allowed else "visual_rgbd")
-    )
+    perception_mode, sim_oracle_allowed = _resolve_episode_provenance(env, perception, cfg.enable_active_3d)
 
     agent_declared_success = False
     finish_status = "max_turns_reached"
@@ -1930,7 +3433,10 @@ async def run_episode(
         return round((ts - ep_start_ts) * 1000.0, 2)
 
     try:
-        for turn in range(cfg.max_turns):
+        action_turns_used = 0
+        for turn in range(cfg.max_turns + max_query_turns):
+            if action_turns_used >= cfg.max_turns:
+                break
             turn_start_ts = time.perf_counter()
             hud_state.turn = turn + 1
             hud_state.sim_step = step_counter[0]
@@ -1940,6 +3446,7 @@ async def run_episode(
             hud_state.last_receipt_reason = str(last_receipt.get("reason", ""))
 
             t_rec = TurnTelemetry(turn=turn + 1, t_obs_ms=_rel_ms(turn_start_ts))
+            _used_prefetch_turn = False
             annotated_imgs_for_hud: Any = None
             obs_cur: Any = None
             scene_3d: List[Dict[str, Any]] = []
@@ -1952,10 +3459,17 @@ async def run_episode(
             turn_steps = 0
             proposed_belief = ""
 
-            # Prevent infinite query_3d_point loops: after 3 consecutive queries, omit query_3d_point for this turn
+            # Enforce hard per-episode query_3d_point cap (max_query_turns=2) symmetrically across batch & streaming
             turn_tools = tools
-            if tools is not None and consec_query_turns >= 3:
-                filtered_tools = [t for t in tools if isinstance(t, dict) and t.get("name") != "query_3d_point"]
+            if total_query_turns >= max_query_turns or consec_query_turns >= 3:
+                _base_tools = tools
+                if _base_tools is None:
+                    from prompts import build_tools
+                    _base_tools = build_tools(cfg.max_phases_per_turn)
+                filtered_tools = [
+                    t for t in _base_tools
+                    if isinstance(t, dict) and t.get("function", t).get("name") != "query_3d_point"
+                ]
                 if filtered_tools:
                     turn_tools = filtered_tools
 
@@ -2001,6 +3515,8 @@ async def run_episode(
                 vlm_req_ts = time.perf_counter()
                 t_rec.t_vlm_req_ms = _rel_ms(vlm_req_ts)
                 t_rec.perception_ms = round(perc_ms, 2)
+                if otg is not None:
+                    _sync_otg_safety_envelope(otg, obs_cur, env, z_min)
 
                 _cur_av = obs_cur.get("agentview_rgb") if isinstance(obs_cur, dict) else None
                 if init_av_rgb_v4 is None and _cur_av is not None and hasattr(_cur_av, "copy"):
@@ -2019,6 +3535,12 @@ async def run_episode(
                     except Exception:
                         pass
                 turn_receipt = dict(last_receipt)
+                _attach_ready_pose_tcp(turn_receipt, obs_cur)
+                if cfg.enable_proprio_stream_feed and proprio_buf_v4 is not None:
+                    _p_rows_v4 = proprio_buf_v4.export_compact(max_samples=cfg.proprio_stream_samples, window_s=cfg.proprio_stream_window_s)
+                    if _p_rows_v4:
+                        turn_receipt["proprio_stream"] = _p_rows_v4
+                        t_rec.proprio_samples_sent = len(_p_rows_v4)
                 if prev_scene_3d and scene_3d and last_receipt.get("status", "INIT") != "INIT":
                     s_deltas = _compute_scene_deltas(prev_scene_3d, scene_3d)
                     if s_deltas:
@@ -2065,6 +3587,7 @@ async def run_episode(
                     })
 
                     streamed_phases: List[Dict[str, Any]] = []
+                    raw_streamed_phases: List[Dict[str, Any]] = []
                     completed_stream: List[str] = []
                     total_preview_ms = 0.0
                     total_queue_wait_ms = 0.0
@@ -2074,13 +3597,12 @@ async def run_episode(
                     has_pending = False
                     first_cmd_ts_ref: List[Optional[float]] = [None]
                     hotswap_stats: Dict[str, float] = {"count": 0.0, "reaction_ms": 0.0}
-                    stream_holding_state: Dict[str, Any] = {"verified": False, "gw_at_grasp": 0.0}
-                    cur_gw_init = _get_gripper_width(obs_cur, env)
-                    if 0.006 <= cur_gw_init < 0.072:
-                        stream_holding_state["verified"] = True
-                        stream_holding_state["gw_at_grasp"] = float(cur_gw_init)
+                    stream_holding_state = episode_holding_state
+                    stream_holding_state.pop("had_short_stop_settle", None)
+                    stream_holding_state.pop("mechanical_stop", None)
+                    _init_hold_s = bool(stream_holding_state.get("holding") or stream_holding_state.get("verified"))
                     hs_ctx = (
-                        _match_visual_target(scene_3d, first_ev.phase["tcp_pose"])
+                        _match_visual_target(scene_3d, first_ev.phase["tcp_pose"], already_holding=_init_hold_s, anchor_id=first_ev.phase.get("anchor_id"))
                         if (cfg.enable_midflight_hotswap and scene_3d and "tcp_pose" in first_ev.phase)
                         else None
                     )
@@ -2099,6 +3621,57 @@ async def run_episode(
                         except asyncio.QueueEmpty:
                             pass
 
+                    def _check_stream_invalid() -> Optional[Dict[str, Any]]:
+                        # #780 B3 + #790 B5: Mid-phase stream invalidation check before every tick & jaw actuation!
+                        if bool(getattr(stream_handle, "faulted", False)):
+                            return {
+                                "status": "PARSE_ERROR",
+                                "completed_phases": list(completed_stream),
+                                "reason": str(
+                                    getattr(stream_handle, "fault_reason", "")
+                                    or "Incremental stream parser faulted mid-phase."
+                                ),
+                            }
+                        if not stream_handle.final_plan.done():
+                            return None
+                        if stream_handle.final_plan.cancelled():
+                            return {
+                                "status": "PARSE_ERROR",
+                                "completed_phases": list(completed_stream),
+                                "reason": "Stream producer cancelled mid-phase.",
+                            }
+                        try:
+                            _fp_m = stream_handle.final_plan.result()
+                        except Exception as _exc_m:
+                            return {
+                                "status": "PARSE_ERROR",
+                                "completed_phases": list(completed_stream),
+                                "reason": f"Streamed plan raised mid-phase: {_exc_m}",
+                            }
+                        _args_m = getattr(_fp_m, "args", None) or {}
+                        _tool_m = str(getattr(_fp_m, "tool", "execute_trajectory") or "execute_trajectory")
+                        if not bool(getattr(_fp_m, "parse_ok", True)):
+                            return {
+                                "status": "PARSE_ERROR",
+                                "completed_phases": list(completed_stream),
+                                "reason": str(_args_m.get("error", "Streamed plan failed final validation mid-phase.")),
+                            }
+                        _ph_m = _args_m.get("phases") if isinstance(_args_m, Mapping) else None
+                        _n_m = len(raw_streamed_phases)
+                        _ok_m = (
+                            _tool_m == "execute_trajectory"
+                            and isinstance(_ph_m, list)
+                            and len(_ph_m) >= _n_m
+                            and all(_phases_equivalent(raw_streamed_phases[i], _ph_m[i]) for i in range(_n_m))
+                        )
+                        if not _ok_m:
+                            return {
+                                "status": "STREAM_PLAN_MISMATCH",
+                                "completed_phases": list(completed_stream),
+                                "reason": f"Streamed prefix ({_n_m} phases) diverged mid-phase from final plan (tool={_tool_m}).",
+                            }
+                        return None
+
                     exec_t0 = time.perf_counter()
                     hud_ov_stream_start = hud_overhead_ref[0]
                     cur_ev: Any = first_ev
@@ -2110,7 +3683,78 @@ async def run_episode(
                                 stream_aborted = True
                                 break
 
-                            phase_dict = _apply_hotswap_to_downstream_phase(dict(cur_ev.phase), hs_ctx)
+                            raw_ev_snap = _snapshot_raw_phase(cur_ev.phase)
+                            # #790 B5: Immediately reject any buffered/pending phase once parser faults!
+                            if bool(getattr(stream_handle, "faulted", False)):
+                                stream_handle.abort()
+                                stream_aborted = True
+                                receipt = {
+                                    "status": "PARSE_ERROR",
+                                    "completed_phases": list(completed_stream),
+                                    "reason": str(
+                                        getattr(stream_handle, "fault_reason", "")
+                                        or "Incremental stream parser faulted."
+                                    ),
+                                }
+                                break
+                            # #702 B4: If producer already finished, validate final_plan BEFORE admitting next buffered phase!
+                            if stream_handle.final_plan.done():
+                                if stream_handle.final_plan.cancelled():
+                                    stream_handle.abort()
+                                    stream_aborted = True
+                                    receipt = {
+                                        "status": "PARSE_ERROR",
+                                        "completed_phases": list(completed_stream),
+                                        "reason": "Stream producer cancelled before draining buffered phases.",
+                                    }
+                                    break
+                                try:
+                                    _fp_done = stream_handle.final_plan.result()
+                                except Exception as _fp_exc:
+                                    stream_handle.abort()
+                                    stream_aborted = True
+                                    receipt = {
+                                        "status": "PARSE_ERROR",
+                                        "completed_phases": list(completed_stream),
+                                        "reason": f"Streamed plan raised before buffered phase: {_fp_exc}",
+                                    }
+                                    break
+                                _fp_args = getattr(_fp_done, "args", None) or {}
+                                _fp_tool = str(getattr(_fp_done, "tool", "execute_trajectory") or "execute_trajectory")
+                                if not bool(getattr(_fp_done, "parse_ok", True)):
+                                    stream_handle.abort()
+                                    stream_aborted = True
+                                    receipt = {
+                                        "status": "PARSE_ERROR",
+                                        "completed_phases": list(completed_stream),
+                                        "reason": str(_fp_args.get("error", "Streamed plan failed final validation.")),
+                                    }
+                                    break
+                                _fp_phases = _fp_args.get("phases") if isinstance(_fp_args, Mapping) else None
+                                _cand_idx = len(raw_streamed_phases)
+                                _buf_ok = (
+                                    _fp_tool == "execute_trajectory"
+                                    and isinstance(_fp_phases, list)
+                                    and len(_fp_phases) > _cand_idx
+                                    and all(
+                                        _phases_equivalent(raw_streamed_phases[i], _fp_phases[i])
+                                        for i in range(_cand_idx)
+                                    )
+                                    and _phases_equivalent(raw_ev_snap, _fp_phases[_cand_idx])
+                                )
+                                if not _buf_ok:
+                                    stream_handle.abort()
+                                    stream_aborted = True
+                                    receipt = {
+                                        "status": "STREAM_PLAN_MISMATCH",
+                                        "completed_phases": list(completed_stream),
+                                        "reason": (
+                                            f"Buffered streamed phase #{_cand_idx} diverged from completed final plan "
+                                            f"(tool={_fp_tool}, final_phases={len(_fp_phases) if isinstance(_fp_phases, list) else 0})."
+                                        ),
+                                    }
+                                    break
+                            phase_dict = _apply_hotswap_to_downstream_phase(_snapshot_raw_phase(cur_ev.phase), hs_ctx)
                             # Refine hs_ctx if Phase 0 was distant and a later grasp phase reveals exact target
                             if (
                                 hs_ctx is None
@@ -2119,7 +3763,17 @@ async def run_episode(
                                 and str(phase_dict.get("name", "")).lower() in ("approach", "grasp")
                                 and "tcp_pose" in phase_dict
                             ):
-                                hs_ctx = _match_visual_target(scene_3d, phase_dict["tcp_pose"])
+                                _init_hold_r = bool(stream_holding_state.get("holding") or stream_holding_state.get("verified"))
+                                hs_ctx = _match_visual_target(scene_3d, phase_dict["tcp_pose"], already_holding=_init_hold_r, anchor_id=phase_dict.get("anchor_id"))
+
+                            # #933 B1: Mirror batch/async_3clock unloaded yaw unwrap & persisted carry shift in streaming_v4!
+                            if not callable(_safe_getattr(env, "resolve_reachable_pose", None)):
+                                _h_st = bool(stream_holding_state.get("verified") or stream_holding_state.get("holding"))
+                                _ys_st = float(stream_holding_state.get("grasp_yaw_delta", 0.0) or 0.0) if _h_st else 0.0
+                                _ys_out = _unwrap_parallel_jaw_phase_yaw(
+                                    phase_dict, _get_robot_tcp(None, env), holding_now=_h_st, carry_yaw_shift_pi=_ys_st
+                                )
+                                phase_dict["_yaw_shift_applied"] = float(_ys_out)
 
                             # Incremental Gateway Preview (<= 1ms per phase)
                             p_err: Optional[str] = None
@@ -2132,6 +3786,7 @@ async def run_episode(
                             if p_err:
                                 stream_handle.abort()
                                 stream_aborted = True
+                                _cancel_env_active_plan(env)
                                 preview_rejections += 1
                                 receipt = {
                                     "status": "PREVIEW_REJECTED",
@@ -2145,6 +3800,7 @@ async def run_episode(
                                 hud_state.gateway_level = "alert"
                                 break
 
+                            raw_streamed_phases.append(raw_ev_snap)
                             streamed_phases.append(phase_dict)
                             hud_state.phases = list(streamed_phases)
                             hud_state.completed_phases = list(completed_stream)
@@ -2166,7 +3822,7 @@ async def run_episode(
                                 try:
                                     fp = stream_handle.final_plan.result()
                                     f_args = getattr(fp, "args", None) or {}
-                                    if bool(f_args.get("end_after_macro", False) or f_args.get("finish_if_clean", False)):
+                                    if f_args.get("end_after_macro") is True:
                                         return False
                                 except Exception:
                                     return False
@@ -2210,6 +3866,7 @@ async def run_episode(
                                 holding_state=stream_holding_state,
                                 on_tick_yield=_peek_queue_nonblocking,
                                 prev_scene_3d=prev_scene_3d,
+                                stream_invalid_fn=_check_stream_invalid,
                             )
                             turn_steps += p_steps
                             if pf is not None:
@@ -2225,13 +3882,27 @@ async def run_episode(
                                         "status": abort_rec.get("status"),
                                         "wall_ms": _rel_ms(time.perf_counter()),
                                     })
+                                _cancel_env_active_plan(env)
                                 receipt = abort_rec
                                 break
 
                             completed_stream.append(str(phase_dict.get("name", "move")))
-                            if hs_ctx is not None and str(phase_dict.get("name", "")).lower() == "grasp":
-                                hs_ctx.passed_grasp_stage = True
+                            if hs_ctx is not None:
+                                _sn = str(phase_dict.get("name", "")).lower()
+                                if _sn == "grasp":
+                                    hs_ctx.passed_grasp_stage = True
+                                elif _sn == "lift":
+                                    hs_ctx.passed_lift_stage = True
+                                elif _sn == "release":
+                                    hs_ctx.released = True
                             hud_state.completed_phases = list(completed_stream)
+                            if stream_holding_state.get("had_short_stop_settle"):
+                                # #909 B4 + #976: Mirror async_3clock motion_epoch tail purge 鈥?abort stream & cancel adapter plan!
+                                if not stream_eof:
+                                    stream_handle.abort()
+                                    stream_aborted = True
+                                _cancel_env_active_plan(env)
+                                break
 
                             # Fetch next streamed phase (either already buffered or await arrival)
                             if has_pending:
@@ -2327,6 +3998,146 @@ async def run_episode(
                             "completed_phases": list(completed_stream),
                             "reason": str(plan_args.get("error", "Streamed plan failed final validation.")),
                         }
+                    elif (
+                        bool(getattr(plan, "parse_ok", True))
+                        and not t_rec.stream_aborted
+                        and receipt.get("status") == "OK"
+                    ):
+                        final_phases = plan_args.get("phases") if isinstance(plan_args, Mapping) else None
+                        prefix_ok = (
+                            t_rec.tool == "execute_trajectory"
+                            and isinstance(final_phases, list)
+                            and len(final_phases) >= len(raw_streamed_phases)
+                            and all(
+                                _phases_equivalent(raw_streamed_phases[i], final_phases[i])
+                                for i in range(len(raw_streamed_phases))
+                            )
+                        )
+                        if not prefix_ok:
+                            _cancel_env_active_plan(env)
+                            receipt = {
+                                "status": "STREAM_PLAN_MISMATCH",
+                                "completed_phases": list(completed_stream),
+                                "reason": (
+                                    f"Streamed prefix ({len(raw_streamed_phases)} phases) diverged from validated "
+                                    f"final plan (tool={t_rec.tool}, phases={len(final_phases) if isinstance(final_phases, list) else 0})."
+                                ),
+                            }
+                        elif len(final_phases) > len(raw_streamed_phases) and not stream_holding_state.get("had_short_stop_settle"):
+                            # B4: Discard any speculative pre-tail lookahead prefetch before running tail phases!
+                            if next_prefetch is not None:
+                                next_prefetch.task.cancel()
+                                try:
+                                    await next_prefetch.task
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+                                t_rec.lookahead_cancelled = True
+                                lookahead_cancels += 1
+                                hud_state.lookahead_active = False
+                                next_prefetch = None
+                            # #702 B1: Apply hotswap per tail phase right before preview/execution (not pre-loop comprehension!)
+                            raw_tail_phases = [_snapshot_raw_phase(p) for p in final_phases[len(raw_streamed_phases):]]
+                            for tail_idx, raw_tail_ph in enumerate(raw_tail_phases):
+                                tail_ph = _apply_hotswap_to_downstream_phase(raw_tail_ph, hs_ctx)
+                                if not callable(_safe_getattr(env, "resolve_reachable_pose", None)):
+                                    _h_tl = bool(stream_holding_state.get("verified") or stream_holding_state.get("holding"))
+                                    _ys_tl = float(stream_holding_state.get("grasp_yaw_delta", 0.0) or 0.0) if _h_tl else 0.0
+                                    _ys_tl_out = _unwrap_parallel_jaw_phase_yaw(
+                                        tail_ph, _get_robot_tcp(None, env), holding_now=_h_tl, carry_yaw_shift_pi=_ys_tl
+                                    )
+                                    tail_ph["_yaw_shift_applied"] = float(_ys_tl_out)
+                                live_z_tail = _resolve_calibrated_z_floor(env, cfg)
+                                if live_z_tail is None:
+                                    receipt = {
+                                        "status": "PREVIEW_REJECTED",
+                                        "completed_phases": list(completed_stream),
+                                        "aborted_phase": str(tail_ph.get("name", "move")),
+                                        "reason": "Support plane floor unavailable (uncalibrated_support_plane)",
+                                    }
+                                    break
+                                _clamp_phase_z(tail_ph, live_z_tail)
+                                if cfg.enable_preview:
+                                    t_err, t_pms = _run_gateway_preview(env, [tail_ph], live_z_tail, cfg.max_phases_per_turn)
+                                    t_rec.preview_ms = round(t_rec.preview_ms + t_pms, 2)
+                                    if t_err is not None:
+                                        _cancel_env_active_plan(env)
+                                        receipt = {
+                                            "status": "PREVIEW_REJECTED",
+                                            "completed_phases": list(completed_stream),
+                                            "aborted_phase": str(tail_ph.get("name", "move")),
+                                            "reason": t_err,
+                                        }
+                                        break
+                                streamed_phases.append(tail_ph)
+                                t_abort, _, t_steps = await _execute_single_phase(
+                                    env=env,
+                                    phase=tail_ph,
+                                    phase_idx=len(streamed_phases) - 1,
+                                    total_phases_hint=len(final_phases),
+                                    completed=completed_stream,
+                                    next_phase_name_hint=(
+                                        str(raw_tail_phases[tail_idx + 1].get("name", ""))
+                                        if tail_idx + 1 < len(raw_tail_phases)
+                                        else None
+                                    ),
+                                    is_final_phase_fn=(lambda _last=(tail_idx == len(raw_tail_phases) - 1): _last),
+                                    can_prefetch_fn=(lambda: False),
+                                    perception=perception,
+                                    vlm_client=vlm_client,
+                                    belief=belief,
+                                    task_instruction=task_instruction,
+                                    turn=turn + 1,
+                                    step_counter=step_counter,
+                                    config=cfg,
+                                    system_prompt=system_prompt,
+                                    tools=turn_tools,
+                                    select_effort_fn=effort_selector if cfg.enable_escalation else None,
+                                    hud=hud,
+                                    hud_state=hud_state,
+                                    ep_start_ts=ep_start_ts,
+                                    z_min=live_z_tail,
+                                    empty_grasp_w=empty_grasp_w,
+                                    otg=otg,
+                                    ctrl_state=ctrl_state,
+                                    hs_ctx=hs_ctx,
+                                    step_hook=step_hook,
+                                    events=events,
+                                    hud_overhead_ref=hud_overhead_ref,
+                                    first_cmd_ts_ref=first_cmd_ts_ref,
+                                    hotswap_stats_ref=hotswap_stats,
+                                    holding_state=stream_holding_state,
+                                    prev_scene_3d=prev_scene_3d,
+                                )
+                                turn_steps += t_steps
+                                if t_abort is not None:
+                                    _cancel_env_active_plan(env)
+                                    receipt = t_abort
+                                    break
+                                completed_stream.append(str(tail_ph.get("name", "move")))
+                                if hs_ctx is not None:
+                                    _tn = str(tail_ph.get("name", "")).lower()
+                                    if _tn == "grasp":
+                                        hs_ctx.passed_grasp_stage = True
+                                    elif _tn == "lift":
+                                        hs_ctx.passed_lift_stage = True
+                                    elif _tn == "release":
+                                        hs_ctx.released = True
+                                hud_state.completed_phases = list(completed_stream)
+                                if stream_holding_state.get("had_short_stop_settle"):
+                                    # #919 B3 + #976: Parity with streamed-prefix loop 鈥?abort suffix tail & cancel adapter plan!
+                                    _cancel_env_active_plan(env)
+                                    break
+                            t_rec.num_phases_planned = len(streamed_phases)
+                            t_rec.phases = streamed_phases
+                            if receipt.get("status") == "OK":
+                                receipt = {
+                                    "status": "OK",
+                                    "completed_phases": list(completed_stream),
+                                }
+                                if stream_holding_state.get("mechanical_stop"):
+                                    receipt["mechanical_stop"] = True
+                            if stream_holding_state.get("had_short_stop_settle"):
+                                receipt["had_short_stop_settle"] = True
                 else:
                     # Stream produced no phases (finish_task, query_3d_point, or parse error)
                     plan = await stream_handle.final_plan
@@ -2341,6 +4152,7 @@ async def run_episode(
             # PATH B: Prefetched or Synchronous Batch VLM Plan
             # ==============================================================
             elif prefetched is not None:
+                _used_prefetch_turn = True
                 await_start_ts = time.perf_counter()
                 await_ov = hud_overhead_ref[0]
                 motion_tail_ms = max(
@@ -2419,6 +4231,7 @@ async def run_episode(
                 vlm_req_ts = time.perf_counter()
                 t_rec.t_vlm_req_ms = _rel_ms(vlm_req_ts)
                 turn_receipt = dict(last_receipt)
+                _attach_ready_pose_tcp(turn_receipt, obs_cur)
                 if prev_scene_3d and scene_3d and last_receipt.get("status", "INIT") != "INIT":
                     s_deltas = _compute_scene_deltas(prev_scene_3d, scene_3d)
                     if s_deltas:
@@ -2497,12 +4310,25 @@ async def run_episode(
                     t_rec.receipt_reason = last_receipt["reason"]
                     t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
                     turn_records.append(t_rec)
+                    action_turns_used += 1
                     continue
 
                 # ----------------------------------------------------------
                 # Handle finish_task and query_3d_point tools
                 # ----------------------------------------------------------
                 if t_rec.tool == "finish_task":
+                    # #768 B4: Never accept a speculative prefetched finish_task without post-motion observation!
+                    if _used_prefetch_turn:
+                        last_receipt = {
+                            "status": "STALE_PREFETCH_FINISH",
+                            "reason": "Prefetched finish_task predated motion completion; re-observing post-motion scene.",
+                        }
+                        t_rec.visible_pause_ms = round(base_pause_ms, 2)
+                        t_rec.receipt_status = "STALE_PREFETCH_FINISH"
+                        t_rec.receipt_reason = last_receipt["reason"]
+                        t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
+                        turn_records.append(t_rec)
+                        continue
                     st_val = str(plan_args.get("status", "")).strip().lower()
                     if st_val not in ("success", "failure", "unrecoverable"):
                         consecutive_failures += 1
@@ -2515,6 +4341,7 @@ async def run_episode(
                         t_rec.receipt_reason = last_receipt["reason"]
                         t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
                         turn_records.append(t_rec)
+                        action_turns_used += 1
                         continue
 
                     t_rec.visible_pause_ms = round(base_pause_ms, 2)
@@ -2529,47 +4356,38 @@ async def run_episode(
                     break
 
                 if t_rec.tool == "query_3d_point":
-                    q_t0 = time.perf_counter()
-                    consec_query_turns += 1
-                    try:
-                        sig_q = inspect.signature(perception.unproject_pixel)
-                        if len(sig_q.parameters) == 1:
-                            pt_3d = perception.unproject_pixel(plan_args)
-                        else:
-                            pt_3d = perception.unproject_pixel(
-                                plan_args.get("camera_id", "third_person"),
-                                int(plan_args["u"]),
-                                int(plan_args["v"]),
-                            )
-                        pt_list = [round(float(x), 4) for x in pt_3d] if pt_3d is not None else None
-                        q_entry = {
-                            "camera_id": plan_args.get("camera_id", "third_person"),
-                            "u": plan_args.get("u"),
-                            "v": plan_args.get("v"),
-                            "point_3d": pt_list,
-                        }
-                        queried_points_buf.append(q_entry)
-                        if len(queried_points_buf) > 6:
-                            queried_points_buf = queried_points_buf[-6:]
-                        last_receipt = {
-                            "status": "QUERY_OK",
-                            **q_entry,
-                            "safe_z_min": round(z_min, 4),
-                            "consecutive_queries": consec_query_turns,
-                            "queried_points": list(queried_points_buf),
-                        }
-                        if consec_query_turns >= 2:
-                            last_receipt["note"] = (
-                                "Multiple point queries completed; all recent queried_points are attached above. "
-                                "Proceed directly to execute_trajectory."
-                            )
-                    except Exception as exc:
+                    if not cfg.enable_active_3d:
                         last_receipt = {
                             "status": "QUERY_ERROR",
-                            "reason": str(exc),
-                            "consecutive_queries": consec_query_turns,
-                            "queried_points": list(queried_points_buf),
+                            "reason": "query_3d_point is disabled when enable_active_3d=False (RGB-only ablation).",
                         }
+                        t_rec.receipt_status = "QUERY_ERROR"
+                        t_rec.receipt_reason = last_receipt["reason"]
+                        t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
+                        turn_records.append(t_rec)
+                        consecutive_failures += 1
+                        action_turns_used += 1
+                        continue
+                    if total_query_turns >= max_query_turns:
+                        last_receipt = {
+                            "status": "QUERY_LIMIT_REACHED",
+                            "reason": f"query_3d_point cap ({max_query_turns}/episode) reached; emit execute_trajectory directly.",
+                        }
+                        t_rec.receipt_status = "QUERY_LIMIT_REACHED"
+                        t_rec.receipt_reason = last_receipt["reason"]
+                        t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
+                        turn_records.append(t_rec)
+                        consecutive_failures += 1
+                        action_turns_used += 1
+                        continue
+                    q_t0 = time.perf_counter()
+                    consec_query_turns += 1
+                    total_query_turns += 1
+                    last_receipt, live_z_min = _execute_query_3d_point(
+                        perception, plan_args, env, cfg, queried_points_buf, consec_query_turns, obs=obs_cur
+                    )
+                    if live_z_min is not None:
+                        z_min = live_z_min
                     q_ms = (time.perf_counter() - q_t0) * 1000.0
                     t_rec.visible_pause_ms = round(base_pause_ms + q_ms, 2)
                     t_rec.receipt_status = last_receipt["status"]
@@ -2590,9 +4408,31 @@ async def run_episode(
                     t_rec.receipt_reason = last_receipt["reason"]
                     t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
                     turn_records.append(t_rec)
+                    action_turns_used += 1
                     continue
 
                 phases = [dict(p) for p in raw_phases[: max(1, int(cfg.max_phases_per_turn))]]
+                if not callable(_safe_getattr(env, "resolve_reachable_pose", None)):
+                    _ref_sync = _get_robot_tcp(None, env)
+                    _h_sync = bool(
+                        episode_holding_state.get("verified") or episode_holding_state.get("holding")
+                    )
+                    _yshift_sync = float(episode_holding_state.get("grasp_yaw_delta", 0.0) or 0.0) if _h_sync else 0.0
+                    for _p_s in phases:
+                        _yshift_sync = _unwrap_parallel_jaw_phase_yaw(
+                            _p_s, _ref_sync, holding_now=_h_sync, carry_yaw_shift_pi=_yshift_sync
+                        )
+                        _p_s["_yaw_shift_applied"] = float(_yshift_sync)
+                        _tp_s = _p_s.get("tcp_pose")
+                        if isinstance(_tp_s, (list, tuple)) and len(_tp_s) >= 6:
+                            _ref_sync = [float(v) for v in _tp_s[:6]]
+                        _g_s = float(_p_s.get("gripper", 1.0))
+                        _n_s = str(_p_s.get("name", "")).lower()
+                        _eh_s = _p_s.get("expect_holding")
+                        if _g_s <= 0.15 and (_eh_s is True or (_eh_s is None and _n_s == "grasp")):
+                            _h_sync = True
+                        elif _g_s > 0.5:
+                            _h_sync = False
                 subgoal = str(plan_args.get("subgoal_summary", "") or "")
                 proposed_belief = str(plan_args.get("updated_belief", "") or "").strip()
 
@@ -2619,6 +4459,7 @@ async def run_episode(
                 hud_state.visible_pause_ms = t_rec.visible_pause_ms
 
                 if preview_err:
+                    _cancel_env_active_plan(env)
                     consecutive_failures += 1
                     preview_rejections += 1
                     last_receipt = {"status": "PREVIEW_REJECTED", "reason": preview_err}
@@ -2627,6 +4468,7 @@ async def run_episode(
                     t_rec.belief = belief
                     t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
                     turn_records.append(t_rec)
+                    action_turns_used += 1
 
                     hud_state.preview_rejects = preview_rejections
                     hud_state.gateway_status = f"PREVIEW REJECTED ({preview_ms:.1f}ms)"
@@ -2666,9 +4508,7 @@ async def run_episode(
                         otg.reset_safety_latch()
                     otg.reset(_get_robot_tcp(None, env))
 
-                will_end_after_macro = bool(
-                    plan_args.get("end_after_macro", False) or plan_args.get("finish_if_clean", False)
-                )
+                will_end_after_macro = plan_args.get("end_after_macro") is True
                 first_cmd_ts_ref = [None]
                 hotswap_stats = {"count": 0.0, "reaction_ms": 0.0}
                 exec_t0 = time.perf_counter()
@@ -2699,6 +4539,7 @@ async def run_episode(
                     first_cmd_ts_ref=first_cmd_ts_ref,
                     hotswap_stats_ref=hotswap_stats,
                     allow_prefetch=(not will_end_after_macro),
+                    holding_state=episode_holding_state,
                 )
                 exec_hud_ov = hud_overhead_ref[0] - hud_ov_before_exec
                 t_rec.exec_wall_ms = round(max(0.0, (time.perf_counter() - exec_t0 - exec_hud_ov) * 1000.0), 2)
@@ -2714,6 +4555,16 @@ async def run_episode(
             # ==============================================================
             consec_query_turns = 0
             queried_points_buf.clear()
+            if proprio_buf_v4 is not None:
+                try:
+                    _p_tcp = _get_robot_tcp(None, env)
+                    _p_gw = _get_gripper_width(None, env)
+                    _p_fn = _safe_getattr(env, "get_external_force_norm", None)
+                    _p_f = float(_p_fn()) if callable(_p_fn) else 0.0
+                    _p_ph = str((receipt.get("completed_phases") or [""])[-1] if receipt.get("completed_phases") else (receipt.get("aborted_phase") or ""))
+                    proprio_buf_v4.record(tcp_xyz=_p_tcp[:3], speed_mps=0.0, grip_mm=_p_gw * 1000.0, effort_n=_p_f, phase=_p_ph)
+                except Exception:
+                    pass
             t_rec.sim_steps = turn_steps
             t_rec.receipt_status = str(receipt.get("status", "OK"))
             t_rec.completed_phases = list(receipt.get("completed_phases") or [])
@@ -2724,9 +4575,11 @@ async def run_episode(
                 t_rec.lookahead_triggered = True
                 lookahead_triggers += 1
 
+            # #790 B3: Only commit proposed_belief and prefetch on a clean macro (never after short-stop settle).
+            clean_macro = receipt.get("status") == "OK" and not receipt.get("had_short_stop_settle")
             if receipt.get("status") == "OK":
                 consecutive_failures = 0
-                if proposed_belief:
+                if clean_macro and proposed_belief:
                     belief = proposed_belief
                     hud_state.belief = belief
                 hud_state.episode_status = "RUNNING"
@@ -2736,9 +4589,6 @@ async def run_episode(
                     watchdog_empty_grasp_count += 1
                 elif receipt.get("status") == "EARLY_STOP_COLLISION":
                     watchdog_collision_count += 1
-
-            # An in-flight observation cannot confirm a short stop.
-            clean_macro = receipt.get("status") == "OK" and not receipt.get("had_short_stop_settle")
             if clean_macro:
                 prefetched = next_prefetch
             else:
@@ -2753,25 +4603,42 @@ async def run_episode(
                     hud_state.lookahead_active = False
                 prefetched = None
 
+            action_turns_used += 1
             t_rec.belief = belief
             t_rec.t_turn_end_ms = _rel_ms(time.perf_counter())
             last_receipt = receipt
             turn_records.append(t_rec)
 
-            # Real-robot fast termination: clean watchdog-verified end_after_macro (ZERO oracle!)
-            end_after_macro = bool(
-                plan_args.get("end_after_macro", False) or plan_args.get("finish_if_clean", False)
+            # Real-robot fast termination: strictly boolean, fully-executed end_after_macro (ZERO oracle!)
+            # Checked before exact-step-H horizon status when all phases completed cleanly (parity with async_3clock).
+            end_after_macro = plan_args.get("end_after_macro") is True
+            _validated_phases = plan_args.get("phases") if isinstance(plan_args, Mapping) else None
+            _all_validated_done = (
+                not isinstance(_validated_phases, list)
+                or len(t_rec.completed_phases) == len(_validated_phases)
             )
-            if end_after_macro and clean_macro:
+            # #756/#768 B6: Unified end_after_macro guard across all loops
+            _holding_after_macro = bool(
+                episode_holding_state.get("verified") or episode_holding_state.get("holding")
+            )
+            _macro_end_safe = _can_honor_end_after_macro(_holding_after_macro, t_rec.completed_phases)
+            if (
+                receipt.get("status") != "EARLY_STOP_HORIZON"
+                and end_after_macro
+                and clean_macro
+                and _all_validated_done
+                and _macro_end_safe
+            ):
                 agent_declared_success = True
-                if t_rec.completed_phases and str(t_rec.completed_phases[-1]).lower() == "release":
-                    dt_settle = 1.0 / float(getattr(env, "control_freq", 1.0 / max(cfg.otg_dt, 1e-3)))
-                    extra_s = _run_post_release_gravity_settle(env, _get_robot_tcp(None, env), dt_settle)
-                    t_rec.sim_steps += extra_s
                 finish_status = "end_after_macro"
                 finish_reason = (
                     f"All {len(t_rec.completed_phases)} planned phases completed cleanly with end_after_macro=True."
                 )
+                break
+
+            if receipt.get("status") == "EARLY_STOP_HORIZON" or _is_horizon_exhausted(env, step_counter[0], cfg):
+                finish_status = "horizon_reached"
+                finish_reason = "Episode action-step horizon reached; motion frozen."
                 break
 
     finally:
@@ -2888,6 +4755,13 @@ class _SlowCall:
     decoded_at: float = 0.0
     snapshot_gripper_epoch: int = 0
     is_override: bool = False
+    req_tcp: Optional[List[float]] = None
+    handled_phase_count: int = 0
+    streamed_phases: List[Dict[str, Any]] = field(default_factory=list)
+    deferred_rtc_prune: Optional[Dict[str, Any]] = None
+    obs_epoch: int = 0
+    obs_step_count: int = 0
+    yaw_shift_pi: float = 0.0
 
     async def produce(self, client: Any, perception: Any, frame: Any, cfg: HarnessConfig,
                       kwargs: Dict[str, Any], start: float) -> Any:
@@ -2931,16 +4805,19 @@ class _SlowCall:
             ))
 
 
-def _bound_phase(raw, scene, phase_id, previous, speed):
+def _bound_phase(raw, scene, phase_id, previous, speed, live_anchor=None, prev_gripper=None):
     from async_clocks import AnchorBinding, QueuedPhase, ROI_PHASES
 
     name = raw["name"].lower()
-    data = dict(raw, commit_lock=name in ("grasp", "release") or bool(raw.get("commit_lock")),
+    g_tgt = float(raw.get("gripper", 1.0))
+    grip_transition = (prev_gripper is not None) and ((g_tgt < 0.5) != (float(prev_gripper) < 0.5))
+    data = dict(raw, commit_lock=name in ("grasp", "release") or grip_transition or bool(raw.get("commit_lock")),
                 phase_id=phase_id)
-    if data["commit_lock"] or name not in ROI_PHASES:
+    # #669 B2: Bind ALL pre-contact phases (approach, descend, grasp) to anchor_id (frozen once commit_guard_active)
+    if name == "release" or (name not in ("approach", "descend", "grasp") and name not in ROI_PHASES):
         data.pop("anchor_binding", None)
         return QueuedPhase.from_mapping(data, prev_xyz=previous, v_nom_mps=speed)
-    pose = raw["tcp_pose"]
+    pose = [float(x) for x in raw["tcp_pose"]]
     key = raw.get("anchor_id")
     obj = None
     if key is not None:
@@ -2953,11 +4830,22 @@ def _bound_phase(raw, scene, phase_id, previous, speed):
     if key is not None:
         obj = obj or {}
         center = tuple(map(float, obj.get("center", pose)[:3]))
+        local_off = tuple(float(x) - y for x, y in zip(pose[:3], center))
+        anchor_xyz = center
+        if live_anchor is not None and getattr(live_anchor, "anchor_id", None) == str(key):
+            la_xyz = tuple(map(float, live_anchor.anchor_xyz[:3]))
+            _la_shift = math.sqrt(sum((la_xyz[i] - center[i]) ** 2 for i in range(3)))
+            if _la_shift <= 0.080:
+                anchor_xyz = la_xyz
+                pose[0] = la_xyz[0] + local_off[0]
+                pose[1] = la_xyz[1] + local_off[1]
+                pose[2] = la_xyz[2] + local_off[2]
+                data["tcp_pose"] = list(pose)
         data["anchor_binding"] = AnchorBinding(
-            str(key), str(obj.get("label", key)), center,
-            tuple(float(x) - y for x, y in zip(pose, center)), tuple(pose[3:6]),
+            str(key), str(obj.get("label", key)), anchor_xyz,
+            local_off, tuple(pose[3:6]),
             bbox_size=tuple(obj.get("bbox_size", (0.06,) * 3)),
-            z_top=float(obj.get("z_top", center[2])),
+            z_top=float(obj.get("z_top", anchor_xyz[2])),
         )
     return QueuedPhase.from_mapping(data, prev_xyz=previous, v_nom_mps=speed)
 
@@ -2975,9 +4863,15 @@ class _PhaseProgress:
     drop_s: float = 0.
     pos_settle_s: float = 0.
     unloaded_touch_s: float = 0.
+    jaw_start_width: Optional[float] = None
+    jaw_vertical_slack_allowed: bool = False
+    init_grip_cmd: Optional[float] = None
+    init_width_m: Optional[float] = None
+    nonjaw_hold_s: float = 0.0
+    prev_rpy: Optional[List[float]] = None
 
     def observe(self, cfg, dt, otg, snap, state, tcp, speed, width, prev_width,
-                gw_at_grasp, empty_width, force):
+                gw_at_grasp, empty_width, force, env=None, prev_grip_cmd=None):
         """Return a receipt status or None while motion is still in progress."""
         self.elapsed += dt
         ph = snap.active_phase
@@ -2986,39 +4880,103 @@ class _PhaseProgress:
         remaining = np.linalg.norm(delta)
         slow = speed < 0.04
         closed = ph.gripper < 0.5
-        # Controller feedback is derived from joint torque residuals (mj_rne).
-        if (otg.safety_latched or not math.isfinite(force) or force > otg.config.safety.force_limit_n
+        _rot_err_obs = 0.0
+        _rot_disp_obs = 0.0
+        try:
+            from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+            _rc_o = euler_xyz_to_mat(tcp[3:6])
+            _rt_o = euler_xyz_to_mat(snap.target_tcp[3:6])
+            _rot_err_obs = float(np.linalg.norm(rotmat_to_rotvec(_rc_o.T @ _rt_o)))
+            if self.prev_rpy is not None:
+                _rot_disp_obs = float(np.linalg.norm(rotmat_to_rotvec(euler_xyz_to_mat(self.prev_rpy).T @ _rc_o)))
+        except Exception:
+            pass
+        self.prev_rpy = list(tcp[3:6])
+        # #825 B2: Over-limit force (>= force_limit_n), force_exceeded, non-finite force, or safety_latched
+        # ALWAYS has unconditional EARLY_STOP_COLLISION priority (never overridden by push!).
+        if (otg.safety_latched or not math.isfinite(force) or force >= otg.config.safety.force_limit_n
                 or _get_step_attr(state, "force_exceeded", False)):
             return "EARLY_STOP_COLLISION"
-        carrying = closed and name not in ("grasp", "push", "pull", "rotate") and gw_at_grasp >= 0.006
-        slip = carrying and width < empty_width and (not gw_at_grasp or gw_at_grasp - width >= 0.004)
+        # #790 B4: Monitor empty-jaw drop whenever holding is expected or witnessed (no 6mm/4mm bypass).
+        carrying = (
+            ph.gripper <= 0.15
+            and (not ph.commit_lock)
+            and name not in ("grasp", "push", "pull", "rotate")
+            and (ph.expect_holding is True or gw_at_grasp >= empty_width)
+        )
+        slip = carrying and (width < empty_width)
         self.drop_s = self.drop_s + dt if slip else 0.
         if cfg.enable_watchdog and self.drop_s >= 0.15:
             return "EARLY_STOP_OBJECT_DROPPED"
 
+        _f_lim_obs = float(getattr(getattr(getattr(otg, "config", None), "safety", None), "force_limit_n", 40.0))
+        _stall_contact_thresh = min(38.0, max(15.0, 0.45 * _f_lim_obs))
+        if ph.commit_lock and not snap.commit_guard_active:
+            _pre_settled = (remaining <= 0.025 and slow and speed * dt < 0.002 and _rot_disp_obs < 0.020 and force < _stall_contact_thresh)
+            self.pos_settle_s = self.pos_settle_s + dt if _pre_settled else 0.
+            if self.pos_settle_s >= 0.35:
+                _g_pt = 0.015
+                _g_rt = 0.25 if not closed else 0.22
+                if not closed:
+                    # #721 B1 + #790 B2: Enforce mandatory opening XY/Z/rot envelope whether holding or not!
+                    _xy_obs = float(np.linalg.norm(delta[:2]))
+                    _dz_obs = abs(float(delta[2]))
+                    if _xy_obs > 0.015 or _dz_obs > float(cfg.touchdown_max_rem_m) or _rot_err_obs > _g_rt:
+                        self.short_stop = True
+                        return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                elif remaining > _g_pt or _rot_err_obs > _g_rt:
+                    # #780 B2: Never close a misaligned or >15mm-off hand on grasp settle!
+                    self.short_stop = True
+                    return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                if remaining > _g_pt or _rot_err_obs > _g_rt:
+                    self.short_stop = True
         if ph.commit_lock and snap.commit_guard_active:
+            if self.jaw_start_width is None:
+                # #874 B2: Latch pre-step width so single-tick jaw closure onto an object is measured!
+                self.jaw_start_width = prev_width
+                if (not closed) and remaining > 0.015:
+                    self.short_stop = True
             self.jaw_s += dt
             stable = abs(width - prev_width) / dt < cfg.gripper_stall_vel_mps
             self.stable_s = self.stable_s + dt if stable else 0.
-            opened = not closed and width >= cfg.gripper_open_width_m - cfg.gripper_open_tol_m
-            settled = opened or self.stable_s >= cfg.gripper_stall_confirm_s
+            _prior_hold_ok = bool(gw_at_grasp >= empty_width and width >= empty_width)
+            settled, _ = _check_jaw_settled(
+                ph.gripper, width, self.jaw_start_width, self.stable_s, cfg,
+                prior_hold_ok=_prior_hold_ok, env=env,
+            )
             if self.jaw_s >= cfg.gripper_min_settle_s and settled:
-                if cfg.enable_watchdog and closed and ph.expect_holding is not False and width < empty_width:
+                _expect_hold_jaw = (ph.expect_holding is True) or (ph.expect_holding is None and name == "grasp")
+                if cfg.enable_watchdog and ph.gripper <= 0.15 and _expect_hold_jaw and width < empty_width:
                     return "EARLY_STOP_EMPTY_GRASP"
+                # #933 B3 + #945 B2: Enforce exact admission pose-and-contact envelope at jaw completion!
+                _xy_j_obs = float(np.linalg.norm(delta[:2]))
+                _dz_j_obs = abs(float(delta[2]))
+                if not closed:
+                    _z_lim_3c = float(cfg.touchdown_max_rem_m) if self.jaw_vertical_slack_allowed else 0.015
+                    _env_ok_3c = (_xy_j_obs <= 0.015) and (_dz_j_obs <= _z_lim_3c) and (_rot_err_obs <= 0.25)
+                else:
+                    _env_ok_3c = (remaining <= 0.015) and (_rot_err_obs <= 0.22)
+                if not _env_ok_3c:
+                    self.short_stop = True
+                    return "EARLY_STOP_OFF_TARGET_JAW"
                 return "OK"
             if self.jaw_s >= cfg.gripper_timeout_s:
                 return "EARLY_STOP_TIMEOUT"
         elif not ph.commit_lock:
+            if self.init_width_m is None:
+                self.init_width_m = prev_width
+            if self.init_grip_cmd is None and prev_grip_cmd is not None:
+                self.init_grip_cmd = float(prev_grip_cmd)
+            _nj_stable = abs(width - prev_width) / dt < cfg.gripper_stall_vel_mps
+            self.stable_s = self.stable_s + dt if _nj_stable else 0.
+            # #825 B1: Require positive measured contact force (>=5.0N) for early descend touchdown beyond pos_tol.
             touch = (name == "descend" and closed and remaining <= cfg.touchdown_max_rem_m
-                     and np.linalg.norm(delta[:2]) <= 0.03)
-            mech = (name in ("push", "slide", "close", "pull", "actuate")
-                    or (name == "move" and closed and not carrying)) and force >= 12 and remaining <= 0.08
-            self.touch_s = self.touch_s + dt if touch and speed * dt < 0.002 else 0.
-            self.mechanical_s = self.mechanical_s + dt if mech and slow else 0.
-            if self.mechanical_s >= 0.35:
-                self.short_stop = bool(remaining > SHORT_STOP_THRESHOLD_M)
-                return "MECHANICAL_STOP"
+                     and np.linalg.norm(delta[:2]) <= 0.03 and force >= 5.0)
+            # #886 B3: Reserve MECHANICAL_STOP strictly for explicit contact actuation primitives (never free-space 'move').
             pos_tol = 0.015 if ph.speed == "fast" else (0.008 if ph.speed == "precise" else 0.012)
+            mech = (name in ("push", "slide", "close", "pull", "actuate")) and (12.0 <= force < otg.config.safety.force_limit_n) and remaining <= 0.08
+            self.touch_s = self.touch_s + dt if touch and speed * dt < 0.002 and _rot_disp_obs < 0.020 else 0.
+            self.mechanical_s = self.mechanical_s + dt if mech and slow and _rot_disp_obs < 0.020 else 0.
             rot_tol = 0.14 if ph.speed == "fast" else 0.09
             vel_tol = 0.18 if ph.speed == "fast" else 0.10
             is_rot_phase = name in ("align", "rotate")
@@ -3029,72 +4987,115 @@ class _PhaseProgress:
                 rot_err = float(np.linalg.norm(rotmat_to_rotvec(_r_cur.T @ _r_tgt)))
             except Exception:
                 rot_err = 0.0
+            # #825 B1 + #875(b): Require positive measured contact force ([5.0N, _stall_contact_thresh)) for unloaded descend settle beyond pos_tol.
             unloaded_descend = (
                 name == "descend" and (not closed)
                 and remaining <= cfg.touchdown_max_rem_m
                 and np.linalg.norm(delta[:2]) <= 0.030
-                and force < 15.0
+                and (5.0 <= force < _stall_contact_thresh)
             )
             self.unloaded_touch_s = (
-                self.unloaded_touch_s + dt if (unloaded_descend and slow and speed * dt < 0.002) else 0.
+                self.unloaded_touch_s + dt if (unloaded_descend and slow and speed * dt < 0.002 and _rot_disp_obs < 0.020) else 0.
             )
+            _ok_or_drop = "EARLY_STOP_OBJECT_DROPPED" if (cfg.enable_watchdog and carrying and width < empty_width) else "OK"
+            _nj_jaw_ok_3c = _nonjaw_aperture_settled(
+                ph.gripper, self.init_grip_cmd, width, self.init_width_m, self.stable_s, cfg,
+                prior_hold_ok=bool(gw_at_grasp >= empty_width and width >= empty_width), env=env,
+            )
+            if self.mechanical_s >= 0.35:
+                # #825 B2 + #886 B3 + #971 B2: Mechanical stop also requires settled aperture!
+                if _nj_jaw_ok_3c:
+                    self.short_stop = bool(name == "push" or remaining > pos_tol or _rot_err_obs > 0.25)
+                    return "MECHANICAL_STOP"
+                self.nonjaw_hold_s += dt
+                if self.nonjaw_hold_s >= cfg.gripper_timeout_s:
+                    self.short_stop = True
+                    return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                return None
             if self.unloaded_touch_s >= 0.35:
-                self.short_stop = bool(remaining > SHORT_STOP_THRESHOLD_M)
-                return "OK"
+                # #971 B2: Unloaded descend contact-settle requires settled aperture!
+                if _nj_jaw_ok_3c:
+                    self.short_stop = bool(remaining > pos_tol or rot_err > 0.25)
+                    return _ok_or_drop
+                self.nonjaw_hold_s += dt
+                if self.nonjaw_hold_s >= cfg.gripper_timeout_s:
+                    self.short_stop = True
+                    return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                return None
+            if _nj_jaw_ok_3c and self.elapsed >= 2 * dt and otg.is_at_target(
+                snap.target_tcp, measured_tcp=tcp, pos_tol_m=pos_tol,
+                rot_tol_rad=rot_tol, vel_tol_mps=vel_tol,
+                symmetric_jaw=bool((not carrying) and (not (closed and gw_at_grasp >= empty_width))),
+            ):
+                return _ok_or_drop
+            if touch and self.touch_s >= cfg.touchdown_confirm_s:
+                # #971 B2: Loaded descend touch-down requires settled aperture!
+                if _nj_jaw_ok_3c:
+                    self.short_stop = bool(remaining > pos_tol or rot_err > rot_tol)
+                    return _ok_or_drop
+                self.nonjaw_hold_s += dt
+                if self.nonjaw_hold_s >= cfg.gripper_timeout_s:
+                    self.short_stop = True
+                    return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                return None
             settled_close = (
                 (not is_rot_phase) and remaining <= 0.025
-                and slow and speed * dt < 0.002
+                and slow and speed * dt < 0.002 and _rot_disp_obs < 0.020
             )
             self.pos_settle_s = self.pos_settle_s + dt if settled_close else 0.
-            if (touch and self.touch_s >= cfg.touchdown_confirm_s) or (
-                    self.pos_settle_s >= 0.35) or (
-                    self.elapsed >= 2 * dt and otg.is_at_target(
-                        snap.target_tcp, measured_tcp=tcp, pos_tol_m=pos_tol,
-                        rot_tol_rad=rot_tol, vel_tol_mps=vel_tol)):
-                return "OK"
-        stuck = (slow and not self.jaw_s and not self.touch_s
-                 and max(remaining, _get_step_attr(state, "pos_error", 0.)) > cfg.tracking_err_max)
+            if self.pos_settle_s >= 0.35:
+                _settle_pos_tol_3c = max(
+                    pos_tol, 0.018 if name in ("approach", "move", "lift", "retract") else 0.015
+                )
+                if remaining <= _settle_pos_tol_3c and rot_err <= rot_tol:
+                    if _nj_jaw_ok_3c:
+                        self.short_stop = bool(remaining > pos_tol)
+                        return _ok_or_drop
+                    # #971 B5: TCP pose is within tolerance and only aperture is still moving ->
+                    # hold guarded until aperture settles or gripper_timeout_s expires (never KINEMATIC_LIMIT)!
+                    self.nonjaw_hold_s += dt
+                    if self.nonjaw_hold_s >= cfg.gripper_timeout_s:
+                        self.short_stop = True
+                        return "EARLY_STOP_TIMEOUT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+                    return None
+                # #874 B1 + #898: Free-space settle outside settle envelope or rot_tol MUST NOT complete as OK!
+                self.short_stop = True
+                return "EARLY_STOP_KINEMATIC_LIMIT" if cfg.enable_watchdog else "EARLY_STOP_NOT_CONVERGED"
+            self.nonjaw_hold_s = 0.0
+        pos_tol_fb = 0.015 if ph.speed == "fast" else (0.008 if ph.speed == "precise" else 0.012)
+        rot_tol_fb = 0.14 if ph.speed == "fast" else 0.09
+        _step_small = (speed * dt < 0.0018 and _rot_disp_obs < 0.020)
+        _rem_stuck_thresh = (
+            0.025
+            if ph.commit_lock
+            else max(pos_tol_fb, 0.018 if name in ("approach", "move", "lift", "retract") else 0.015)
+        )
+        _rot_stuck = (not ph.commit_lock) and (_rot_err_obs > rot_tol_fb)
+        stuck = (
+            slow and _step_small
+            and not self.jaw_s and not self.touch_s and not self.unloaded_touch_s and not self.nonjaw_hold_s
+            and (remaining > _rem_stuck_thresh or _rot_stuck or _get_step_attr(state, "pos_error", 0.) > cfg.tracking_err_max)
+        )
         self.stall_s = self.stall_s + dt if stuck else 0.
         if cfg.enable_watchdog and self.stall_s >= cfg.stall_confirm_s:
-            if force >= 15:
+            if force >= _stall_contact_thresh:
+                # #825 B2: Sub-limit (< force_limit_n) compliant push stop within <=35mm & <=0.25 rad; ALWAYS short_stop!
+                if (
+                    (not otg.safety_latched)
+                    and math.isfinite(force)
+                    and force < otg.config.safety.force_limit_n
+                    and name == "push"
+                    and remaining <= 0.035
+                    and _rot_err_obs <= 0.25
+                ):
+                    self.short_stop = True
+                    return "MECHANICAL_STOP"
                 return "EARLY_STOP_COLLISION"
-            if remaining <= 0.08 and not ph.commit_lock:
-                self.short_stop = bool(remaining > SHORT_STOP_THRESHOLD_M)
-                return "OK"
+            # #790 B3: Low-force kinematic stall beyond pos_tol NEVER silently completes as OK!
             return "EARLY_STOP_KINEMATIC_LIMIT"
         if self.elapsed >= cfg.otg_phase_timeout_s:
-            if not ph.commit_lock and name not in ("align", "rotate") and remaining <= 0.065 and force < 15.0:
-                self.short_stop = bool(remaining > SHORT_STOP_THRESHOLD_M)
-                return "OK"
             return "EARLY_STOP_TIMEOUT"
         return None
-
-
-def _run_post_release_gravity_settle(
-    env: Any,
-    cur_tcp: Sequence[float],
-    dt_s: float,
-    *,
-    settle_s: float = 0.35,
-    clear_z_m: float = 0.03,
-) -> int:
-    """Allow a newly released payload to finish gravity free-fall & bounce damping (0.35s) with +3cm open clearance."""
-    step_fn = getattr(env, "step_controller", None)
-    if not callable(step_fn):
-        return 0
-    dt = max(float(dt_s), 1e-3)
-    n_steps = max(1, int(round(max(0.05, float(settle_s)) / dt)))
-    base = [float(v) for v in cur_tcp[:6]]
-    while len(base) < 6:
-        base.append(0.0)
-    steps_done = 0
-    for i in range(1, n_steps + 1):
-        frac = min(1.0, i / float(n_steps))
-        cmd = list(base)
-        cmd[2] = base[2] + float(clear_z_m) * frac
-        step_fn(cmd, 1.0)
-        steps_done += 1
-    return steps_done
 
 
 class _ThreeClockEpisode:
@@ -3107,24 +5108,28 @@ class _ThreeClockEpisode:
 
         self.start = time.perf_counter()
         self.env, self.perception, self.client = env, perception, client
+        self._step_caps = _inspect_env_plan_caps(env)
         self.original = self.instruction = instruction
         self.cfg, self.hud = cfg, hud
-        self.dt = 1. / float(getattr(env, "control_freq", 1. / cfg.otg_dt))
-        self.floor = cfg.z_table_safe if cfg.z_table_safe is not None else getattr(
-            env, "z_table_safe", DEFAULT_Z_TABLE_SAFE)
+        self.dt = 1. / float(_safe_getattr(env, "control_freq", 1. / cfg.otg_dt))
+        _require_horizon_if_enforced(env, cfg)
+        self.floor = _resolve_calibrated_z_floor(env, cfg)
+        self.explicit_finish: bool = False
+        self.horizon_hit: bool = False
         self.empty = cfg.empty_grasp_width if cfg.empty_grasp_width is not None else getattr(
             env, "empty_grasp_width", DEFAULT_EMPTY_GRASP_WIDTH)
         obs = _get_planning_obs(env, render_wrist=False, render_depth=cfg.enable_active_3d)
         self.tcp = _get_robot_tcp(obs, env)
         self.width = _get_gripper_width(obs, env)
         self.grip = float(self.width > 0.04)
-        self.gw_at_grasp = self.width if not self.grip and self.width >= 0.006 else 0.
+        self.gw_at_grasp = 0.0
         self.otg = SmoothHotSwapOTG(OTGConfig(
             v_max=cfg.otg_v_max, a_max=cfg.otg_a_max, j_max=cfg.otg_j_max,
             max_plant_lead_m=cfg.otg_max_plant_lead_m,
             safety=_build_safety_envelope(obs, env, self.floor)))
         self.otg.reset(self.tcp, initial_gripper=self.grip)
-        roi = cfg.enable_active_3d and cfg.async_enable_medium_roi and callable(
+        # #703: Match streaming_v4 鈥?only run Medium-Clock ROI target shifts when enable_midflight_hotswap=True!
+        roi = cfg.enable_active_3d and cfg.enable_midflight_hotswap and cfg.async_enable_medium_roi and callable(
             getattr(perception, "track_anchor_roi", None))
         self.rt = ThreeClockRuntime(
             self.tcp, otg=self.otg, perception=perception if roi else None,
@@ -3138,22 +5143,28 @@ class _ThreeClockEpisode:
         self.last_target_xyz = None
         self.ctrl = self.rt.ctrl_state
         self.calls: List[_SlowCall] = []
-        self.tools = tools
+        self.tools = _filter_tools_for_config(tools, cfg)
         self.consecutive_queries = 0
+        self.queried_points_buf: List[Dict[str, Any]] = []
         self.call_limit = (min(cfg.async_max_vlm_calls, cfg.max_turns)
                            if cfg.max_turns > 0 else cfg.async_max_vlm_calls)
         self.regular_calls = 0
         self.last_completed: Optional[TurnTelemetry] = None
         self.active: Optional[_SlowCall] = None
         self.owners: Dict[int, TurnTelemetry] = {}
+        self.phase_obs_epoch: Dict[int, int] = {}
+        self.phase_yaw_shift: Dict[int, float] = {}
+        self.grasp_yaw_delta: float = 0.0
         self.events: List[Dict[str, Any]] = []
         self.abort_times: List[float] = []
         self.progress = _PhaseProgress()
         self.pending_finish = None
+        self.pending_finish_turn: Optional[int] = None
         self.superseded_jaw = None
         self.receipt = {"status": "INIT"}
         self.needs_confirmation = False
-        self.had_any_watchdog = False
+        self.watchdog_turns: set[int] = set()
+        self.short_stop_turns: set[int] = set()
         self.consec_failures = 0
         self.last_phase_sig = ()
         self.repeat_sig_count = 0
@@ -3163,7 +5174,12 @@ class _ThreeClockEpisode:
         self.ghost_arc = self.ghost_target = self.hud_info = None
         self.guards = self.overrides = self.steps = 0
         self.gripper_epoch = 0
+        self.motion_epoch = 0
         self.servo_active_s = 0.0
+
+    @property
+    def had_any_watchdog(self) -> bool:
+        return bool(self.watchdog_turns)
 
     def ms(self):
         return (time.perf_counter() - self.start) * 1000
@@ -3186,7 +5202,7 @@ class _ThreeClockEpisode:
         cfg = self.cfg
         rec = TurnTelemetry(len(self.calls) + 1, reasoning_effort=self._select_effort(cruise=cruise, override=override),
                             t_obs_ms=self.ms(), lookahead_triggered=cruise and not override)
-        self.active = call = _SlowCall(rec, snapshot_gripper_epoch=self.gripper_epoch, is_override=bool(override))
+        self.active = call = _SlowCall(rec, snapshot_gripper_epoch=self.gripper_epoch, is_override=bool(override), req_tcp=list(self.tcp), obs_epoch=self.motion_epoch, obs_step_count=self.steps)
         self.calls.append(call)
         limit = cfg.async_cruise_max_tokens if cruise else cfg.max_tokens
         kwargs = dict(task_instruction=self.instruction, turn=rec.turn, step=self.steps,
@@ -3195,21 +5211,45 @@ class _ThreeClockEpisode:
                       cruise_mode=cruise, in_flight_cruise=cruise, user_intent_override=override,
                       tcp_velocity_mps=self.speed, queue_horizon_s=self.horizon())
         tools = self.tools
-        if self.consecutive_queries >= self.max_consecutive_queries:
+        if getattr(self, "total_queries", 0) >= 4 or self.consecutive_queries >= self.max_consecutive_queries:
             from prompts import build_tools
             tools = [t for t in (tools or build_tools(cfg.max_phases_per_turn))
                      if t.get("function", t).get("name") != "query_3d_point"]
         if tools is not None:
             kwargs["tools"] = tools
         kwargs["receipt"].update(
-            holding_object=bool(self.gw_at_grasp >= 0.006 and self.width >= self.empty),
+            holding_object=bool(self.gw_at_grasp >= self.empty and self.width >= self.empty),
             gripper_width_m=round(float(self.width), 4))
+        if cfg.enable_proprio_stream_feed:
+            _p_rows = self.rt.proprio_buffer.export_compact(
+                max_samples=cfg.proprio_stream_samples,
+                window_s=cfg.proprio_stream_window_s,
+            )
+            if _p_rows:
+                kwargs["receipt"]["proprio_stream"] = _p_rows
+                rec.proprio_samples_sent = len(_p_rows)
+        if cfg.enable_rtc_handover and cruise:
+            from streaming_otg import predict_handover_state
+            _snap_rtc = self.ctrl.snapshot()
+            _d_est = self.rt.delay_estimator.delay_s
+            kwargs["receipt"]["rtc_handover"] = predict_handover_state(
+                _snap_rtc.active_phase,
+                _snap_rtc.phase_queue,
+                self.tcp,
+                delay_s=_d_est,
+                v_nom_mps=cfg.otg_v_max,
+            )
+            rec.rtc_handover_used = True
+            rec.rtc_pred_delay_ms = round(_d_est * 1000.0, 1)
         if self.needs_confirmation:
             kwargs["receipt"]["had_short_stop_settle"] = True
             if not self.ctrl.active_phase:
                 self.needs_confirmation = False
         obs = _get_planning_obs(self.env, render_wrist=cfg.enable_active_3d,
                                 render_depth=cfg.enable_active_3d)
+        self.floor = _resolve_calibrated_z_floor(self.env, self.cfg)
+        _sync_otg_safety_envelope(self.otg, obs, self.env, self.floor)
+        _attach_ready_pose_tcp(kwargs["receipt"], obs)
         frame = self.rt.ring_buffer.publish(obs, self.tcp, self.width)
         if cfg.enable_before_after_diff and rec.turn >= 2 and self.init_av_rgb is not None and isinstance(obs, dict) and obs.get("agentview_rgb") is not None:
             try:
@@ -3246,6 +5286,8 @@ class _ThreeClockEpisode:
             call.task.cancel()
         rec.receipt_status = reason
         rec.lookahead_cancelled = rec.lookahead_triggered
+        if reason in ("STALE_MOTION_EPOCH", "STALE_GRIPPER_EPOCH"):
+            self._purge_record_phases(rec)
         call.finish_timing(self.start)
 
     def redirect(self, instruction):
@@ -3261,6 +5303,7 @@ class _ThreeClockEpisode:
             self.perception.task_instruction = instruction
         self.overrides += 1
         self.pending_finish = None
+        self.pending_finish_turn = None
         self.receipt = {"status": "INTENT_OVERRIDE"}
         # While awaiting the splice, keep flying but never start an obsolete jaw action.
         if snap.active_phase and snap.active_phase.commit_lock and not self.progress.jaw_s:
@@ -3269,56 +5312,244 @@ class _ThreeClockEpisode:
         if snap.phase_queue:
             keep = [] if self.ctrl.is_contact_commit_active() else [snap.active_phase]
             self.ctrl.overwrite_plan(keep, current_tcp=self.tcp)
+            if not keep:
+                _cancel_env_active_plan(self.env, caps=self._step_caps)
             if snap.active_phase.phase_id == self.superseded_jaw:
                 self.ctrl.exit_contact_commit()
         if snap.active_phase and self.speed > 0 and not self.ctrl.is_contact_commit_active():
             self.curve_until = math.inf
         self.launch(True, instruction)
 
-    def accept(self, raw):
+    def _purge_record_phases(self, rec: TurnTelemetry) -> None:
+        """Immediately remove any active/queued phases admitted by a rejected/aborted stream call."""
+        snap = self.ctrl.snapshot()
+        act = snap.active_phase
+        q = list(snap.phase_queue)
+        act_is_bad = act is not None and self.owners.get(act.phase_id) is rec
+        bad_in_q = any(self.owners.get(qp.phase_id) is rec for qp in q)
+        if not act_is_bad and not bad_in_q:
+            return
+        if act_is_bad:
+            self.ctrl.overwrite_plan([], current_tcp=self.tcp, force_preempt_commit=True)
+            self.otg.reset(self.tcp, initial_gripper=self.grip)
+            _cancel_env_active_plan(self.env, caps=self._step_caps)
+        else:
+            keep = ([act] if act is not None else []) + [qp for qp in q if self.owners.get(qp.phase_id) is not rec]
+            self.ctrl.overwrite_plan(keep, current_tcp=self.tcp)
+
+    def _purge_stale_motion_phases(self) -> None:
+        """#850 B3: Purge all queued phases observed before the current motion_epoch (decode-order independent!)."""
+        snap = self.ctrl.snapshot()
+        q = list(snap.phase_queue)
+        if not q:
+            return
+        fresh_q = [qp for qp in q if self.phase_obs_epoch.get(qp.phase_id, -1) >= self.motion_epoch]
+        if len(fresh_q) == len(q):
+            return
+        act = snap.active_phase
+        keep = ([act] if act is not None else []) + fresh_q
+        self.ctrl.overwrite_plan(keep, current_tcp=self.tcp)
+
+    def _can_rtc_prune_candidate(self, cand: Mapping[str, Any], successor: Optional[Mapping[str, Any]], call: Any) -> bool:
+        """Delegate directly to shared streaming_otg.can_rtc_prune_phase for exact batch/incremental parity (#971 B4)."""
+        if not self.cfg.enable_rtc_handover or call.req_tcp is None:
+            return False
+        from streaming_otg import can_rtc_prune_phase
+        return can_rtc_prune_phase(
+            cand,
+            successor,
+            req_tcp=call.req_tcp,
+            current_tcp=self.tcp,
+            current_gripper=self.grip,
+            current_speed_mps=self.speed,
+            current_gripper_width_m=self.width,
+            empty_grasp_width_m=self.empty,
+            gripper_open_width_m=_env_open_width_m(self.cfg, self.env),
+            gripper_open_tol_m=self.cfg.gripper_open_tol_m,
+            expected_unloaded_width_fn=(lambda g: _env_expected_aperture_m(g, self.cfg, self.env)),
+            gripper_epoch_changed=(self.gripper_epoch != call.snapshot_gripper_epoch),
+            commit_guard_active=self.ctrl.is_contact_commit_active(),
+        )
+
+    def accept(self, raw, *, allow_rtc_prune: bool = True, count_streamed: bool = True):
         call = self.active
         if call is None:
             return
         if (not call.is_override) and (self.gripper_epoch > call.snapshot_gripper_epoch):
             self.abort("STALE_GRIPPER_EPOCH")
             return
+        # #837 B2: Reject pre-short-stop speculative calls before admitting any streamed phase!
+        if (not call.is_override) and (call.obs_epoch < self.motion_epoch):
+            self.abort("STALE_MOTION_EPOCH")
+            return
         rec = call.record
+        if count_streamed:
+            call.handled_phase_count += 1
+            call.streamed_phases.append(_snapshot_raw_phase(raw))
         first = not rec.phases
         if first:
             rec.t_first_phase_ms = self.ms()
+            # #962 B2: Before discarding any previously deferred staging candidate, re-validate BOTH
+            # live (tcp, speed, grip, width) AND successor compatibility (no gripper/jaw transition!).
+            if call.deferred_rtc_prune is not None:
+                _prev_def = call.deferred_rtc_prune
+                call.deferred_rtc_prune = None
+                if allow_rtc_prune and self._can_rtc_prune_candidate(_prev_def, raw, call):
+                    rec.rtc_prefix_pruned += 1
+                else:
+                    # Re-enqueue preserved staging waypoint FIRST before admitting successor raw!
+                    self.accept(_prev_def, allow_rtc_prune=False, count_streamed=False)
+                    if not self.active:
+                        return
+                    first = not rec.phases
+            # Opt-in RTC SSE prefix reconciliation: buffer one prune candidate until a successor arrives
+            # so a 1-phase near plan (or all-near stream) NEVER prunes its final phase into PARSE_ERROR!
+            if first and allow_rtc_prune and self._can_rtc_prune_candidate(raw, None, call):
+                call.deferred_rtc_prune = _snapshot_raw_phase(raw)
+                return
         rec.num_phases_planned += 1
         if first:
             self.consecutive_queries = 0
-        _clamp_phase_z(raw, self.floor)
+        snap = self.ctrl.snapshot()
+        # #678 B3 + #703: Scope live_anchor inheritance strictly to SAME scan (rec) when enable_midflight_hotswap=True!
+        same_scan_anchor = (
+            snap.active_anchor
+            if (
+                self.cfg.enable_midflight_hotswap
+                and snap.active_anchor is not None
+                and snap.active_phase is not None
+                and self.owners.get(snap.active_phase.phase_id) is rec
+            )
+            else None
+        )
+        prev = (snap.phase_queue[-1].tcp_pose if snap.phase_queue else snap.target_tcp)
+        prev_g_cmd = (
+            float(snap.phase_queue[-1].gripper)
+            if (not first and snap.phase_queue)
+            else (
+                float(snap.active_phase.gripper)
+                if (not first and snap.active_phase is not None)
+                else float(self.grip)
+            )
+        )
+        # #689 B3 + #702 B2: Single anchor-offset shift + detect gripper command transitions across 0.5!
+        ph_pre = _bound_phase(
+            raw, call.scene, len(self.owners), self.tcp if first else prev,
+            self.cfg.otg_v_max, live_anchor=same_scan_anchor, prev_gripper=prev_g_cmd,
+        )
+        raw_exec = dict(raw)
+        if same_scan_anchor is not None and ph_pre.anchor_binding is not None:
+            raw_exec["tcp_pose"] = list(ph_pre.tcp_pose)
+        # #877 + #875(a): Track projected holding state across active/queued phases so queued carry phases
+        # NEVER receive allow_jaw_symmetry=True before an earlier queued grasp executes!
+        _h_proj_3c = bool(self.gw_at_grasp >= self.empty and self.width >= self.empty)
+        if not first:
+            _queued_prior = []
+            if snap.active_phase is not None:
+                _queued_prior.append(snap.active_phase)
+            if snap.phase_queue:
+                _queued_prior.extend(snap.phase_queue)
+            for _qp in _queued_prior:
+                _qg = float(getattr(_qp, "gripper", 1.0))
+                _qexp = getattr(_qp, "expect_holding", None)
+                _qname = str(getattr(_qp, "name", "")).lower()
+                if _qg <= 0.15 and (_qexp is True or (_qexp is None and _qname == "grasp")):
+                    _h_proj_3c = True
+                elif _qg > 0.5:
+                    _h_proj_3c = False
+        _g_req_3c = float(raw_exec.get("gripper", self.grip))
+        _pname_3c = str(raw_exec.get("name", "")).lower()
+        # #890/#892: Unloaded open transit AND pre-hold grasp (not holding yet) allow 180-deg parallel-jaw
+        # symmetry so descend -> grasp stays on the same branch; ONLY post-grasp held phases forbid symmetry!
+        _allow_sym_3c = bool((not _h_proj_3c) and (_pname_3c != "rotate"))
+        _raw_yaw_3c = (
+            float(raw_exec["tcp_pose"][5])
+            if isinstance(raw_exec.get("tcp_pose"), (list, tuple)) and len(raw_exec["tcp_pose"]) >= 6
+            else None
+        )
+        if first:
+            call.yaw_shift_pi = float(self.grasp_yaw_delta) if _h_proj_3c else 0.0
+        _res_fn_3c = _safe_getattr(self.env, "resolve_reachable_pose", None)
+        if callable(_res_fn_3c) and isinstance(raw_exec.get("tcp_pose"), (list, tuple)) and len(raw_exec["tcp_pose"]) >= 6:
+            _r_pose_3c = _resolve_pose_preserving_grasp_yaw(
+                _res_fn_3c,
+                raw_exec["tcp_pose"],
+                _g_req_3c,
+                allow_jaw_symmetry=_allow_sym_3c,
+                holding_now=_h_proj_3c,
+                grasp_yaw_delta=call.yaw_shift_pi,
+            )
+            if _r_pose_3c is not None:
+                raw_exec["tcp_pose"] = _r_pose_3c
+            if (not _h_proj_3c) and _g_req_3c <= 0.15 and _raw_yaw_3c is not None:
+                _dy_3c = _wrap_angle_pi(float(raw_exec["tcp_pose"][5]) - _raw_yaw_3c)
+                call.yaw_shift_pi = math.pi if abs(abs(_dy_3c) - math.pi) < 0.35 else 0.0
+            elif _h_proj_3c and (_g_req_3c > 0.5 or _pname_3c == "release"):
+                call.yaw_shift_pi = 0.0
+        elif isinstance(raw_exec.get("tcp_pose"), (list, tuple)) and len(raw_exec["tcp_pose"]) >= 6:
+            call.yaw_shift_pi = _unwrap_parallel_jaw_phase_yaw(
+                raw_exec,
+                self.tcp if first else prev,
+                holding_now=_h_proj_3c,
+                carry_yaw_shift_pi=call.yaw_shift_pi,
+            )
+        live_floor = _resolve_calibrated_z_floor(self.env, self.cfg)
+        self.floor = live_floor
         error = None
-        if rec.num_phases_planned > self.cfg.max_phases_per_turn:
-            error = "Phase limit exceeded"
-        elif self.cfg.enable_preview:
-            error, cost = _run_gateway_preview(self.env, [raw], self.floor, self.cfg.max_phases_per_turn)
-            rec.preview_ms += cost
+        if live_floor is None:
+            error = "Support plane floor unavailable (uncalibrated_support_plane)"
+        else:
+            _clamp_phase_z(raw_exec, live_floor)
+            if rec.num_phases_planned > self.cfg.max_phases_per_turn:
+                error = "Phase limit exceeded"
+            elif self.cfg.enable_preview:
+                error, cost = _run_gateway_preview(self.env, [raw_exec], live_floor, self.cfg.max_phases_per_turn)
+                rec.preview_ms += cost
         if error:
             rec.receipt_reason = error
-            self.had_any_watchdog = True
+            self.watchdog_turns.add(rec.turn)
             self.consec_failures += 1
             self.receipt = {"status": "PREVIEW_REJECTED", "reason": error}
             self.abort("PREVIEW_REJECTED")
-            if not first:
-                self.ctrl.overwrite_plan([], current_tcp=self.tcp)
+            self._purge_record_phases(rec)
+            if self.ctrl.snapshot().active_phase is None:
+                _cancel_env_active_plan(self.env, caps=self._step_caps)
             return
-        snap = self.ctrl.snapshot()
-        prev = (snap.phase_queue[-1].tcp_pose if snap.phase_queue else snap.target_tcp)
-        ph = _bound_phase(raw, call.scene, len(self.owners), self.tcp if first else prev,
-                          self.cfg.otg_v_max)
+        # Reuse the exact single-shifted anchor_binding from ph_pre with previewed/clamped tcp_pose (zero 2x shift!)
+        import dataclasses as _dc
+        _final_pose = tuple(float(x) for x in raw_exec["tcp_pose"][:6])
+        _ab = ph_pre.anchor_binding
+        if _ab is not None:
+            _ab = _dc.replace(
+                _ab,
+                local_offset_xyz=tuple(_final_pose[i] - _ab.anchor_xyz[i] for i in range(3)),
+                local_rpy=_final_pose[3:6],
+            )
+        ph = _dc.replace(
+            ph_pre,
+            tcp_pose=_final_pose,
+            anchor_binding=_ab,
+            plan_id=raw_exec.get("_plan_id"),
+            adapter_phase_id=raw_exec.get("_phase_id"),
+        )
+        raw = raw_exec
         self.owners[ph.phase_id] = rec
+        self.phase_obs_epoch[ph.phase_id] = int(call.obs_epoch)
+        self.phase_yaw_shift[ph.phase_id] = float(call.yaw_shift_pi)
         rec.phases.append(dict(raw))
         rec.receipt_status = ""
         rec.tool = "execute_trajectory"
         opts = dict(current_tcp=self.tcp, v_nom_mps=self.cfg.otg_v_max,
                     commit_duration_s=self.cfg.async_commit_guard_s)
         if first:
+            if self.cfg.enable_rtc_handover and rec.t_vlm_req_ms > 0.0 and rec.t_first_phase_ms >= rec.t_vlm_req_ms:
+                self.rt.delay_estimator.update((rec.t_first_phase_ms - rec.t_vlm_req_ms) / 1000.0)
             if self.otg.safety_latched:
                 self.otg.reset_safety_latch(self.tcp)
             _, frozen = self.ctrl.overwrite_plan([ph], **opts)
+            if self.cfg.enable_rtc_handover and snap.active_phase is not None and not frozen and self.speed > 0.02:
+                self.otg.start_rtc_blend(snap.target_tcp, blend_duration_s=self.cfg.rtc_blend_s)
+                rec.rtc_blend_used = True
             rec.lookahead_used = rec.lookahead_triggered and snap.active_phase is not None
             if rec.lookahead_used:
                 rec.lookahead_motion_tail_ms = self.ms() - rec.t_obs_ms
@@ -3343,26 +5574,72 @@ class _ThreeClockEpisode:
         if not call:
             return
         rec = call.record
+        # #790 B5: Immediately reject faulted incremental stream before admitting any queued phase.
+        if call.handle is not None and bool(getattr(call.handle, "faulted", False)):
+            err_msg = str(getattr(call.handle, "fault_reason", "") or "Incremental stream parser faulted.")
+            rec.receipt_reason = err_msg
+            rec.receipt_status = "PARSE_ERROR"
+            self.pending_finish = None
+            self.pending_finish_turn = None
+            self.watchdog_turns.add(rec.turn)
+            self._purge_record_phases(rec)
+            self.receipt = {"status": "PARSE_ERROR", "reason": err_msg}
+            try:
+                call.handle.abort(reason="stream_parser_faulted")
+            except Exception:
+                pass
+            self.active = None
+            return
+        _fp_handle = getattr(call.handle, "final_plan", None) if call.handle is not None else None
+
+        def _producer_done() -> bool:
+            if _fp_handle is not None and _fp_handle.done():
+                return True
+            return bool(call.task is not None and call.task.done())
+
+        # #743 B2: Check handle.final_plan.done() OR task.done() FIRST before admitting ANY buffered SSE phase!
+        if not _producer_done():
+            if call.handle is not None:
+                queue = call.handle.phase_queue
+                while not queue.empty():
+                    if _producer_done():
+                        break
+                    event = queue.get_nowait()
+                    if event is None:
+                        break
+                    self.accept(getattr(event, "phase", event))
+                    if not self.active:
+                        return
+            if not _producer_done():
+                return
+        buffered_raw: List[Dict[str, Any]] = []
         if call.handle is not None:
             queue = call.handle.phase_queue
             while not queue.empty():
                 event = queue.get_nowait()
                 if event is None:
                     break
-                self.accept(getattr(event, "phase", event))
-                if not self.active:
-                    return
-        if not call.task.done():
-            return
+                buffered_raw.append(_snapshot_raw_phase(getattr(event, "phase", event)))
         self.rt.slow_coord.record_stream_complete()
         call.finish_timing(self.start)
         try:
-            plan = call.task.result()
+            if _fp_handle is not None and _fp_handle.done():
+                plan = _fp_handle.result()
+            elif call.task is not None and call.task.done():
+                plan = call.task.result()
+            else:
+                plan = None
         except Exception as exc:
             rec.receipt_reason = str(exc)
             plan = None
+        if call.task is not None and not call.task.done():
+            call.task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
         if (not call.is_override) and (self.gripper_epoch > call.snapshot_gripper_epoch):
             self.abort("STALE_GRIPPER_EPOCH")
+            return
+        # #837 B2: Reject pre-short-stop speculative calls (both execute_trajectory and finish_task)!
+        if (not call.is_override) and (call.obs_epoch < self.motion_epoch):
+            self.abort("STALE_MOTION_EPOCH")
             return
         if plan is None or not getattr(plan, "parse_ok", True) or getattr(plan, "aborted", False):
             if getattr(plan, "aborted", False):
@@ -3371,6 +5648,10 @@ class _ThreeClockEpisode:
             err_msg = rec.receipt_reason or (str(getattr(plan, "args", {}).get("error", "")) if plan is not None else "no_plan")
             rec.receipt_reason = err_msg
             rec.receipt_status = "PARSE_ERROR"
+            self.pending_finish = None
+            self.pending_finish_turn = None
+            self.watchdog_turns.add(rec.turn)
+            self._purge_record_phases(rec)
             self.receipt = {"status": rec.receipt_status, "reason": err_msg}
             self.active = None
             return
@@ -3382,50 +5663,184 @@ class _ThreeClockEpisode:
         self.last_completed = rec
         rec.subgoal_summary = args.get("subgoal_summary", "")
         rec.belief = args.get("updated_belief", "")
-        for raw in args.get("phases", [])[len(rec.phases):]:
-            self.accept(raw)
+        all_phases = list(args.get("phases", []))
+        # #743 B3: Track admitted_count SEPARATELY from buffered_raw so validated buffered phases are ALWAYS admitted!
+        n_admitted = len(call.streamed_phases)
+        combined_streamed = list(call.streamed_phases) + buffered_raw
+        n_checked = len(combined_streamed)
+        if n_checked > 0:
+            prefix_ok = (
+                rec.tool == "execute_trajectory"
+                and len(all_phases) >= n_checked
+                and all(
+                    _phases_equivalent(combined_streamed[i], all_phases[i])
+                    for i in range(n_checked)
+                )
+            )
+            if not prefix_ok:
+                rec.receipt_status = "STREAM_PLAN_MISMATCH"
+                rec.receipt_reason = (
+                    f"Streamed prefix ({n_checked} phases) diverged from validated final plan "
+                    f"(tool={rec.tool}, phases={len(all_phases)})."
+                )
+                self.watchdog_turns.add(rec.turn)
+                self.pending_finish = None
+                self.pending_finish_turn = None
+                self._purge_record_phases(rec)
+                if self.ctrl.snapshot().active_phase is None:
+                    _cancel_env_active_plan(self.env, caps=self._step_caps)
+                self.receipt = {"status": "STREAM_PLAN_MISMATCH", "reason": rec.receipt_reason}
+                self.active = None
+                return
+        already_handled = min(len(all_phases), max(int(call.handled_phase_count), n_admitted, len(rec.phases)))
+        rem_phases = all_phases[already_handled:]
+        _batch_pruned_already = False
+        if (
+            self.cfg.enable_rtc_handover
+            and already_handled == 0
+            and not rec.phases
+            and len(rem_phases) > 1
+            and call.req_tcp is not None
+        ):
+            from streaming_otg import prune_traversed_prefix
+            rem_phases, _n_pruned = prune_traversed_prefix(
+                rem_phases,
+                req_tcp=call.req_tcp,
+                current_tcp=self.tcp,
+                current_gripper=self.grip,
+                current_speed_mps=self.speed,
+                current_gripper_width_m=self.width,
+                empty_grasp_width_m=self.empty,
+                gripper_open_width_m=_env_open_width_m(self.cfg, self.env),
+                gripper_open_tol_m=self.cfg.gripper_open_tol_m,
+                expected_unloaded_width_fn=(lambda g: _env_expected_aperture_m(g, self.cfg, self.env)),
+                gripper_epoch_changed=(self.gripper_epoch != call.snapshot_gripper_epoch),
+                commit_guard_active=self.ctrl.is_contact_commit_active(),
+            )
+            rec.rtc_prefix_pruned += _n_pruned
+            _batch_pruned_already = True
+        for raw in rem_phases:
+            self.accept(raw, allow_rtc_prune=(not _batch_pruned_already))
+            if not self.active:
+                return
+        # B6: Never let a 1-phase near plan (or all-near stream) prune its final phase into PARSE_ERROR!
+        if call.deferred_rtc_prune is not None and not rec.phases:
+            _last_cand = call.deferred_rtc_prune
+            call.deferred_rtc_prune = None
+            self.accept(_last_cand, allow_rtc_prune=False, count_streamed=False)
             if not self.active:
                 return
         self.active = None
-        if rec.phases and len(rec.completed_phases) == len(rec.phases):
+        if rec.phases and len(rec.completed_phases) == len(rec.phases) and rec.turn not in self.short_stop_turns:
             self.belief = rec.belief or self.belief
         if rec.tool == "finish_task":
             status = str(args.get("status", "")).lower()
             if status in ("success", "failure", "unrecoverable"):
+                # #689 B4 + #780 B4: Reject cruise finish_task whenever motion stepped or active phases remain after observation!
+                if call.obs_epoch < self.motion_epoch or call.obs_step_count != self.steps or self.ctrl.active_phase is not None:
+                    rec.receipt_status = "STALE_PRE_STOP_FINISH"
+                    rec.receipt_reason = "Observation predated actuator motion; requesting fresh post-motion verification."
+                    self.receipt = {"status": "STALE_PRE_STOP_FINISH", "reason": rec.receipt_reason}
+                    return
                 self.pending_finish = status, args.get("reason", "")
+                self.explicit_finish = True
                 rec.receipt_status = "FINISH_TASK"
+                self.ctrl.overwrite_plan([], current_tcp=self.tcp)
+                self.abort("FINISH_TASK")
                 return
         if rec.tool == "query_3d_point":
+            if not self.cfg.enable_active_3d:
+                rec.receipt_status = "QUERY_ERROR"
+                self.receipt = {
+                    "status": "QUERY_ERROR",
+                    "reason": "query_3d_point is disabled when enable_active_3d=False (RGB-only ablation).",
+                }
+                return
+            if getattr(self, "total_queries", 0) >= 4:
+                rec.receipt_status = "QUERY_LIMIT_REACHED"
+                self.receipt = {
+                    "status": "QUERY_LIMIT_REACHED",
+                    "reason": "query_3d_point cap (4/episode) reached; emit execute_trajectory directly.",
+                }
+                return
             self.consecutive_queries += 1
-            u = float(args.get("u", 0.5))
-            v = float(args.get("v", 0.5))
-            q_fn = getattr(self.perception, "query_3d_point", None)
+            self.total_queries = getattr(self, "total_queries", 0) + 1
+            if self.total_queries <= 4 and self.regular_calls > 0:
+                self.regular_calls -= 1
             frame_q = self.rt.ring_buffer.latest()
-            q_res = q_fn(frame_q.obs, u, v) if callable(q_fn) and frame_q is not None else {"error": "query_3d_point_unavailable"}
-            rec.receipt_status = "QUERY_3D_OK"
-            self.receipt = {"status": "QUERY_3D_OK", "query_result": q_res}
+            q_rec, live_z_q = _execute_query_3d_point(
+                self.perception,
+                args,
+                self.env,
+                self.cfg,
+                self.queried_points_buf,
+                self.consecutive_queries,
+                obs=(frame_q.obs if frame_q is not None else None),
+            )
+            if live_z_q is not None:
+                self.floor = live_z_q
+            rec.receipt_status = str(q_rec["status"])
+            if rec.receipt_status != "QUERY_OK":
+                rec.receipt_reason = str(q_rec.get("reason", ""))
+            self.receipt = q_rec
             return
         if not rec.phases:
             rec.receipt_status = "PARSE_ERROR"
             self.receipt = {"status": rec.receipt_status}
-        elif (args.get("end_after_macro") or args.get("finish_if_clean")) and not self.had_any_watchdog:
+        elif (
+            (args.get("end_after_macro") is True)
+            and (rec.turn not in self.watchdog_turns)
+            and str(rec.phases[-1].get("name", "")).lower() != "release"
+        ):
             self.pending_finish = "end_after_macro", "Final macro completed cleanly."
+            self.pending_finish_turn = rec.turn
 
     def update_guard(self):
         ph = self.ctrl.active_phase
         if not ph:
             return
         if self.progress.phase_id != ph.phase_id:
-            self.progress = _PhaseProgress(ph.phase_id)
+            # #850 B2: Preserve cumulative empty-jaw drop_s across consecutive closed-carry phases!
+            _carry_drop_s = (
+                self.progress.drop_s
+                if (ph.gripper <= 0.15 and (not ph.commit_lock) and ph.name.lower() not in ("grasp", "push", "pull", "rotate"))
+                else 0.0
+            )
+            self.progress = _PhaseProgress(ph.phase_id, drop_s=_carry_drop_s, init_grip_cmd=float(self.grip), init_width_m=float(self.width))
         if not ph.commit_lock:
             return
         # Queue activation arms a provisional lock. Keep the previous grip
         # during travel, then freeze the contact prefix until measured settle.
-        g_pos_tol = self.cfg.touchdown_max_rem_m if ph.gripper > 0.5 else 0.025
-        g_rot_tol = 0.25 if ph.gripper > 0.5 else 0.20
-        g_vel_tol = 0.25 if ph.gripper > 0.5 else 0.20
-        arrived = self.otg.is_at_target(self.ctrl.target_tcp, measured_tcp=self.tcp,
-                                        pos_tol_m=g_pos_tol, rot_tol_rad=g_rot_tol, vel_tol_mps=g_vel_tol)
+        _holding_3c = bool(self.gw_at_grasp >= self.empty and self.width >= self.empty)
+        _rel_contact_3c = bool(self.progress.pos_settle_s >= 0.25 or self.force >= 8.0)
+        _arr_3c, _rem_3c, _xy_3c, _rot_tol_3c = _check_gripper_tcp_arrived(
+            self.otg,
+            self.ctrl.target_tcp,
+            self.tcp,
+            ph.gripper,
+            self.cfg.touchdown_max_rem_m,
+            symmetric_jaw=bool(not _holding_3c),
+            vertical_slack_allowed=_rel_contact_3c,
+        )
+        if _arr_3c and ph.gripper > 0.5 and _rem_3c > 0.015:
+            self.progress.short_stop = True
+        _settle_ok_3c = self.progress.pos_settle_s >= 0.35
+        if _settle_ok_3c:
+            _dz_3c = abs(float(self.tcp[2]) - float(self.ctrl.target_tcp[2]))
+            _rot_err_3c = 0.0
+            try:
+                from streaming_otg import euler_xyz_to_mat, rotmat_to_rotvec
+                _rot_err_3c = float(np.linalg.norm(rotmat_to_rotvec(
+                    euler_xyz_to_mat(self.tcp[3:6]).T @ euler_xyz_to_mat(self.ctrl.target_tcp[3:6])
+                )))
+            except Exception:
+                pass
+            if ph.gripper > 0.5:
+                _settle_ok_3c = (_xy_3c <= 0.015) and (_dz_3c <= float(self.cfg.touchdown_max_rem_m)) and (_rot_err_3c <= _rot_tol_3c)
+            else:
+                # #780 B2: Closing grasp requires measured <=15mm pos AND <=0.22 rad rot!
+                _settle_ok_3c = (_rem_3c <= 0.015) and (_rot_err_3c <= _rot_tol_3c)
+        arrived = bool(_arr_3c or _settle_ok_3c)
         if ph.phase_id == self.superseded_jaw or (not arrived and not self.progress.jaw_s):
             if self.ctrl.snapshot().commit_guard_active:
                 self.ctrl.exit_contact_commit()
@@ -3433,6 +5848,7 @@ class _ThreeClockEpisode:
               self.ctrl.snapshot().commit_guard_until_s <= time.perf_counter() + self.dt):
             self.ctrl.enter_contact_commit(duration_s=self.cfg.async_commit_guard_s)
             if not self.progress.jaw_s:
+                self.progress.jaw_vertical_slack_allowed = bool(_rel_contact_3c)
                 self.guards += 1
 
     def finish_phase(self, rec, ph, status):
@@ -3440,10 +5856,28 @@ class _ThreeClockEpisode:
             self.ctrl.exit_contact_commit()
         rec.t_turn_end_ms = self.ms()
         if status in ("OK", "MECHANICAL_STOP"):
-            self.needs_confirmation |= self.progress.short_stop
+            if self.progress.short_stop:
+                self.needs_confirmation = True
+                self.motion_epoch += 1
+                self.short_stop_turns.add(rec.turn)
+                # #837 B2 + #850 B3: Cancel any in-flight pre-short-stop call AND purge all queued phases
+                # observed before self.motion_epoch (independent of whether decoding finished earlier!).
+                if self.active is not None and (not self.active.is_override) and (self.active.obs_epoch < self.motion_epoch):
+                    self.abort("STALE_MOTION_EPOCH")
+                self._purge_stale_motion_phases()
             rec.completed_phases.append(ph.name)
-            if ph.commit_lock:
-                self.gw_at_grasp = self.width if ph.gripper < 0.5 else 0.
+            if ph.commit_lock or ((ph.gripper < 0.5) != (self.grip < 0.5)):
+                _ph_name_l = ph.name.lower()
+                _is_grasp_latch = (
+                    ph.gripper <= 0.15
+                    and (ph.expect_holding is True or (ph.expect_holding is None and _ph_name_l == "grasp"))
+                )
+                if ph.gripper > 0.5:
+                    self.gw_at_grasp = 0.
+                    self.grasp_yaw_delta = 0.0
+                elif _is_grasp_latch:
+                    self.gw_at_grasp = self.width
+                    self.grasp_yaw_delta = float(self.phase_yaw_shift.get(ph.phase_id, 0.0))
                 self.gripper_epoch += 1
                 if self.active is not None:
                     if rec is self.active.record:
@@ -3453,11 +5887,16 @@ class _ThreeClockEpisode:
             self.receipt = dict(status="OK", completed_phases=list(rec.completed_phases))
             if status == "MECHANICAL_STOP":
                 self.receipt["mechanical_stop"] = True
+            if rec.turn in self.short_stop_turns:
+                self.receipt["had_short_stop_settle"] = True
             self.ctrl.pop_next_phase(current_tcp=self.tcp, v_nom_mps=self.cfg.otg_v_max,
                                      commit_duration_s=self.cfg.async_commit_guard_s)
+            if self.progress.short_stop and self.ctrl.snapshot().active_phase is None:
+                _cancel_env_active_plan(self.env, caps=self._step_caps)
             if len(rec.completed_phases) == len(rec.phases) and not rec.receipt_status:
                 rec.receipt_status = "OK"
-                self.belief = rec.belief or self.belief
+                if rec.turn not in self.short_stop_turns:
+                    self.belief = rec.belief or self.belief
                 self.consec_failures = 0
                 sig = tuple(rec.completed_phases)
                 if sig and sig == self.last_phase_sig:
@@ -3467,7 +5906,8 @@ class _ThreeClockEpisode:
                     self.repeat_sig_count = 0
             return
         self.pending_finish = self.curve_until = None
-        self.had_any_watchdog = True
+        self.pending_finish_turn = None
+        self.watchdog_turns.add(rec.turn)
         self.consec_failures += 1
         self.abort("WATCHDOG_ABORT")
         rec.aborted_phase = ph.name
@@ -3481,8 +5921,12 @@ class _ThreeClockEpisode:
         )
         self.events.append(dict(event=status, turn=rec.turn, phase=ph.name, wall_ms=self.ms()))
         self.ctrl.overwrite_plan([], force_preempt_commit=True)
+        _cancel_env_active_plan(self.env, caps=self._step_caps)
         self.otg.reset(self.tcp, initial_gripper=self.grip)
-        self.force = self.gw_at_grasp = 0.
+        self.force = 0.
+        if self.grip > 0.5 or self.width < self.empty:
+            self.gw_at_grasp = 0.
+            self.grasp_yaw_delta = 0.0
         self.launch()
 
     def render(self, obs, snap, rec, hud_state):
@@ -3515,7 +5959,7 @@ class _ThreeClockEpisode:
             otg_arc_3d=self.otg.preview_arc(snap.target_tcp, dt=self.dt, speed_scale=snap.speed_scale),
             sim_step=self.steps, elapsed_wall_s=max(0.0, (t - self.start) - self.hud_s), gateway_status=snap.phase_name)
         self.hud.add_frame(*_extract_camera_views(obs), hud_state,
-                           project_fn=getattr(self.env, "project_3d_to_agentview", None))
+                           project_fn=_safe_getattr(self.env, "project_3d_to_agentview", None))
         self.hud_s += time.perf_counter() - t
 
     async def step(self, callback):
@@ -3535,15 +5979,56 @@ class _ThreeClockEpisode:
             result = callback(**_filter_vlm_kwargs(callback, args))
             if inspect.isawaitable(result):
                 await result
+        _safety = getattr(getattr(self.otg, "cfg", None), "safety", None)
+        _raw_zs = _safe_getattr(self.env, "z_table_safe", None)
+        try:
+            _zs_ok = (_raw_zs is not None) and math.isfinite(float(_raw_zs))
+        except Exception:
+            _zs_ok = False
+        _cal_ok = (
+            _safe_getattr(self.env, "support_plane_valid", False) is True
+            and _zs_ok
+            and (_safety is not None and getattr(_safety, "support_plane_valid", False) is True)
+            and math.isfinite(float(_safety.z_min))
+        )
+        if not _cal_ok:
+            self.finish_phase(rec, ph, "EARLY_STOP_UNCALIBRATED")
+            self.servo_active_s += max(0.0, (time.perf_counter() - t_servo_0) - (self.hud_s - hud_before))
+            await asyncio.sleep(0)
+            return
+        if _is_horizon_exhausted(self.env, self.steps, self.cfg):
+            self.horizon_hit = True
+            self.ctrl.overwrite_plan([], current_tcp=self.tcp)
+            _cancel_env_active_plan(self.env, caps=self._step_caps)
+            self.abort("HORIZON_REACHED")
+            rec.receipt_status = "EARLY_STOP_HORIZON"
+            rec.aborted_phase = ph.name
+            self.servo_active_s += max(0.0, (time.perf_counter() - t_servo_0) - (self.hud_s - hud_before))
+            await asyncio.sleep(0)
+            return
         cmd, grip = self.otg.step_shared_state(self.ctrl, current_tcp=self.tcp, dt=self.dt,
                                                cur_force_n=self.force, z_min=self.floor)
+        prev_grip_step = self.grip
         if ph.phase_id != self.superseded_jaw and (not ph.commit_lock or snap.commit_guard_active):
             self.grip = grip
         if rec.t_first_cmd_ms is None:
             rec.t_first_cmd_ms = self.ms()
             rec.ttfa_ms = max(0., rec.t_first_cmd_ms - rec.t_vlm_req_ms)
             rec.otg_servo_used = True
-        state = self.env.step_controller(cmd, self.grip)
+        try:
+            state = _call_step_controller(
+                self.env, cmd, self.grip,
+                plan_id=ph.plan_id, phase_id=ph.adapter_phase_id, caps=self._step_caps,
+            )
+        except ValueError as exc:
+            # #870: Fail-closed safety-veto recovery (never execute rejected cmd; stop & force re-observation!).
+            self.grip = prev_grip_step
+            rec.receipt_reason = str(exc)
+            self.finish_phase(rec, ph, "EARLY_STOP_COLLISION")
+            self.receipt["reason"] = str(exc)
+            self.servo_active_s += max(0.0, (time.perf_counter() - t_servo_0) - (self.hud_s - hud_before))
+            await asyncio.sleep(0)
+            return
         self.steps += 1
         rec.sim_steps += 1
         self.force = float(_get_step_attr(state, "max_contact_force_n", 0.))
@@ -3554,7 +6039,7 @@ class _ThreeClockEpisode:
         self.width = float(width) if width is not None else _get_gripper_width(None, self.env)
         self.speed = float(np.linalg.norm(np.subtract(self.tcp[:3], prev[:3]))) / self.dt
         roi_stride = max(8, int(round((1.0 / self.dt) / min(max(self.cfg.async_medium_hz, 1.0), 3.0))))
-        need_roi = bool(self.cfg.enable_active_3d and self.cfg.async_enable_medium_roi
+        need_roi = bool(self.cfg.enable_active_3d and self.cfg.enable_midflight_hotswap and self.cfg.async_enable_medium_roi
                         and snap.active_anchor is not None
                         and ph.name in ("approach", "move", "transit", "carry")
                         and (self.steps % roi_stride == 0 or self.steps <= 2))
@@ -3568,14 +6053,15 @@ class _ThreeClockEpisode:
             self.hud_s += time.perf_counter() - t_hud_obs
         else:
             obs = None
-        self.rt.record_fast_tick(self.tcp, self.width, obs=obs, dt_s=self.dt)
+        self.rt.record_fast_tick(self.tcp, self.width, obs=(obs if need_roi else None), dt_s=self.dt, force_n=self.force, phase_name=ph.name)
         rec.exec_wall_ms = self.ms() - rec.t_first_cmd_ms
         if self.curve_until is not None and not snap.commit_guard_active:
             self.min_speed = self.speed if self.min_speed is None else min(self.min_speed, self.speed)
             if self.ms() >= self.curve_until:
                 self.curve_until = None
         status = progress.observe(self.cfg, self.dt, self.otg, snap, state, self.tcp, self.speed,
-                                  self.width, prev_w, self.gw_at_grasp, self.empty, self.force)
+                                  self.width, prev_w, self.gw_at_grasp, self.empty, self.force,
+                                  env=self.env, prev_grip_cmd=self.grip)
         if need_hud:
             self.render(obs, snap, rec, hud_state)
         if status:
@@ -3598,7 +6084,7 @@ class _ThreeClockEpisode:
                         gripper_width_m=self.width, queue_horizon_s=self.horizon(),
                         stream_active=bool(self.active), active_instruction=self.instruction,
                         intent_overrides=self.overrides,
-                        holding=bool(self.gw_at_grasp >= 0.006 and self.width >= self.empty),
+                        holding=bool(self.gw_at_grasp >= self.empty and self.width >= self.empty),
                         tcp_pos=[float(v) for v in self.tcp[:3]],
                         completed_phases=sum(len(c.record.completed_phases) for c in self.calls))
             text = callback(info)
@@ -3620,21 +6106,6 @@ class _ThreeClockEpisode:
                 rec.visible_pause_ms += delay
             self.wait_since = None
 
-    def _maybe_gravity_settle(self, pending):
-        if pending and pending[0] == "end_after_macro":
-            last_phase = ""
-            for c in reversed(self.calls):
-                if c.record.completed_phases:
-                    last_phase = str(c.record.completed_phases[-1]).lower()
-                    break
-            if last_phase == "release":
-                extra = _run_post_release_gravity_settle(self.env, self.tcp, self.dt)
-                self.steps += extra
-                if self.calls:
-                    self.calls[-1].record.sim_steps += extra
-                self.tcp = _get_robot_tcp(None, self.env)
-        return pending
-
     async def run(self, disturbance, override):
         cfg = self.cfg
         try:
@@ -3643,22 +6114,76 @@ class _ThreeClockEpisode:
             while (self.ms() / 1000.0 - self.hud_s) < cfg.async_max_episode_s:
                 self.update_guard()
                 self.poll_override(override)
-                # Discard speculative phases before drain can splice them into a finished plan.
-                if (not self.ctrl.active_phase and self.pending_finish and not self.needs_confirmation
+                # #768 B6: Evaluate unified end_after_macro safety identically before AND after drain()!
+                if (not self.ctrl.active_phase and self.pending_finish
                         and not self.rt.override_channel.has_pending()
                         and (not self.active or not self.active.is_override)):
-                    if self.active:
-                        self.abort("MACRO_COMPLETE")
-                    return self._maybe_gravity_settle(self.pending_finish)
+                    _holding_pre = bool(self.gw_at_grasp >= self.empty and self.width >= self.empty)
+                    _pf_rec_pre = next((c.record for c in reversed(self.calls) if c.record.turn == self.pending_finish_turn), None)
+                    _pf_phases_pre = (_pf_rec_pre.completed_phases if _pf_rec_pre and _pf_rec_pre.completed_phases else (_pf_rec_pre.phases if _pf_rec_pre else []))
+                    _pf_pre_ok = (
+                        self.pending_finish[0] in ("success", "failure", "unrecoverable")
+                        or (
+                            (not self.needs_confirmation)
+                            and (self.pending_finish_turn not in self.watchdog_turns)
+                            and _can_honor_end_after_macro(_holding_pre, _pf_phases_pre)
+                        )
+                    )
+                    if _pf_pre_ok:
+                        if self.active:
+                            self.abort("MACRO_COMPLETE")
+                        return self.pending_finish
+                    self.pending_finish = None
+                    self.pending_finish_turn = None
                 self.drain()
+                if self.explicit_finish and self.pending_finish:
+                    if self.active:
+                        self.abort("FINISH_TASK")
+                    self.ctrl.overwrite_plan([], current_tcp=self.tcp)
+                    return self.pending_finish
+                # #780 B5: Reconcile completed pending_finish after drain() BEFORE horizon check for decode-order parity!
+                if (not self.ctrl.active_phase and self.pending_finish
+                        and not self.rt.override_channel.has_pending()
+                        and (not self.active or not self.active.is_override)):
+                    _holding_mid = bool(self.gw_at_grasp >= self.empty and self.width >= self.empty)
+                    _pf_rec_mid = next((c.record for c in reversed(self.calls) if c.record.turn == self.pending_finish_turn), None)
+                    _pf_phases_mid = (_pf_rec_mid.completed_phases if _pf_rec_mid and _pf_rec_mid.completed_phases else (_pf_rec_mid.phases if _pf_rec_mid else []))
+                    _pf_mid_ok = (
+                        self.pending_finish[0] in ("success", "failure", "unrecoverable")
+                        or (
+                            (not self.needs_confirmation)
+                            and (self.pending_finish_turn not in self.watchdog_turns)
+                            and _can_honor_end_after_macro(_holding_mid, _pf_phases_mid)
+                        )
+                    )
+                    if _pf_mid_ok:
+                        if self.active:
+                            self.abort("MACRO_COMPLETE")
+                        return self.pending_finish
+                    self.pending_finish = None
+                    self.pending_finish_turn = None
+                if self.horizon_hit or _is_horizon_exhausted(self.env, self.steps, cfg):
+                    if self.active:
+                        self.abort("HORIZON_REACHED")
+                    self.ctrl.overwrite_plan([], current_tcp=self.tcp)
+                    return "horizon_reached", "Episode action-step horizon reached."
                 if not self.ctrl.active_phase:
                     if not self.active:
                         if self.rt.override_channel.has_pending():
                             continue
                         if self.pending_finish:
-                            if (not self.needs_confirmation and not self.had_any_watchdog) or self.pending_finish[0] in ("success", "failure", "unrecoverable"):
-                                return self._maybe_gravity_settle(self.pending_finish)
+                            _holding_end_3c = bool(self.gw_at_grasp >= self.empty and self.width >= self.empty)
+                            _pf_rec_post = next((c.record for c in reversed(self.calls) if c.record.turn == self.pending_finish_turn), None)
+                            _pf_phases_post = (_pf_rec_post.completed_phases if _pf_rec_post and _pf_rec_post.completed_phases else (_pf_rec_post.phases if _pf_rec_post else []))
+                            _pf_clean = (
+                                (not self.needs_confirmation)
+                                and (self.pending_finish_turn not in self.watchdog_turns)
+                                and _can_honor_end_after_macro(_holding_end_3c, _pf_phases_post)
+                            )
+                            if _pf_clean or self.pending_finish[0] in ("success", "failure", "unrecoverable"):
+                                return self.pending_finish
                             self.pending_finish = None
+                            self.pending_finish_turn = None
                         if self.regular_calls >= self.call_limit:
                             return "max_vlm_calls", "Slow clock call budget reached."
                         self.launch()
@@ -3708,13 +6233,16 @@ class _ThreeClockEpisode:
         summary = self.rt.telemetry_snapshot().to_dict()
         summary["queue_horizon_s"] = self.horizon()
         hits = sum(r.lookahead_used for r in records)
+        perception_mode, sim_oracle_allowed = _resolve_episode_provenance(
+            self.env, self.perception, self.cfg.enable_active_3d
+        )
         return EpisodeResult(
             task_instruction=self.original, config=asdict(self.cfg), turns=[r.to_dict() for r in records],
             events=self.events, agent_declared_success=status in ("success", "end_after_macro"),
             finish_status=status, finish_reason=reason, total_sim_steps=self.steps, total_turns=len(records),
             total_wall_s=wall, policy_wall_s=wall-self.hud_s, hud_overhead_s=self.hud_s,
             sim_motion_s=self.steps*self.dt, hud_info=self.hud_info,
-            perception_mode="visual_rgbd" if self.cfg.enable_active_3d else "raw_rgb",
+            perception_mode=perception_mode, sim_oracle_allowed=sim_oracle_allowed,
             **_turn_stats(records, hits),
             low_tier_turns=sum(r.reasoning_effort == "low" for r in records),
             high_tier_turns=sum(r.reasoning_effort in ("medium", "high") for r in records),

@@ -50,11 +50,17 @@ from streaming_otg import (
 
 
 def test_zero_simulator_dependencies() -> None:
+    import subprocess
     print("=== [0/4] Standalone Zero-Simulator-Dependency Check ===", flush=True)
-    assert "mujoco" not in sys.modules, "streaming_otg transitively imported mujoco!"
-    assert "robosuite" not in sys.modules, "streaming_otg transitively imported robosuite!"
-    assert "fast_controller" not in sys.modules, "streaming_otg imported fast_controller!"
-    print("  Standalone import PASS (zero mujoco/robosuite/fast_controller in sys.modules)", flush=True)
+    code = (
+        f"import sys; sys.path.insert(0, {str(SRC_DIR)!r}); "
+        "import streaming_otg; "
+        "bad = [m for m in ('mujoco', 'robosuite', 'fast_controller') if m in sys.modules]; "
+        "assert not bad, f'streaming_otg transitively imported: {bad}'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Standalone zero-sim check failed: {res.stdout} {res.stderr}"
+    print("  Standalone import PASS (zero mujoco/robosuite/fast_controller in fresh interpreter)", flush=True)
 
 
 def _check_emitted_continuity(pos_arr: np.ndarray, dt: float, j_max: float, label: str) -> tuple:
@@ -72,7 +78,7 @@ def _check_emitted_continuity(pos_arr: np.ndarray, dt: float, j_max: float, labe
 
 def test_adversarial_emitted_continuity() -> None:
     print("\n=== [1/4] Emitted-Trajectory Continuity Across 5 Adversarial Transitions ===", flush=True)
-    cfg = OTGConfig(v_max=0.45, a_max=2.60, j_max=35.0, w_max=1.40, alpha_max=8.50, j_rot_max=110.0)
+    cfg = OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True), v_max=0.45, a_max=2.60, j_max=35.0, w_max=1.40, alpha_max=8.50, j_rot_max=110.0)
 
     # 1a. 15cm lateral + 45 deg yaw hot-swap at 50 Hz & 20 Hz
     for freq_hz in (50, 20):
@@ -175,7 +181,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
 
     # 2a. Swept vertical & lateral fence braking safety: dive toward z=-0.10 with caller z_min=0.04
     # -> emitted z NEVER drops below caller floor AND preserves strict bounded emitted jerk!
-    otg = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015)))
+    otg = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg.reset([0.50, 0.0, 0.22, math.pi, 0.0, 0.0], initial_vel=[0.0, 0.0, -0.35, 0.0, 0.0, 0.0])
     state_dive = SharedControlState(target_tcp=[0.50, 0.0, -0.10, math.pi, 0.0, 0.0], target_gripper=1.0)
     dive_pts = []
@@ -188,7 +194,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     _check_emitted_continuity(dive_arr, 0.02, otg.cfg.j_max, "swept_floor_override")
 
     # 2a2. Sustained vs single-tick transient force tolerance when force_sustain_s > 0
-    otg_deb = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(force_limit_n=350.0, force_hard_limit_n=750.0, force_sustain_s=0.10)))
+    otg_deb = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, force_limit_n=350.0, force_hard_limit_n=750.0, force_sustain_s=0.10, support_plane_valid=True)))
     otg_deb.reset([0.45, 0.0, 0.20, math.pi, 0.0, 0.0])
     st_deb = SharedControlState(target_tcp=[0.65, 0.0, 0.20, math.pi, 0.0, 0.0], target_gripper=1.0)
     # 1-tick 450N bump -> must NOT trip sustained latch
@@ -202,7 +208,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     assert otg_deb.safety_latched and "force_overload" in otg_deb.safety_latch_reason
 
     # 2b. Latched force overload: brakes momentum to zero AND freezes gripper!
-    otg = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(force_limit_n=350.0)))
+    otg = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, force_limit_n=350.0, support_plane_valid=True)))
     otg.reset([0.40, 0.0, 0.20, math.pi, 0.0, 0.0], initial_vel=[0.35, 0.0, 0.0, 0.0, 0.0, 0.0], initial_gripper=1.0)
     st_ov = SharedControlState(target_tcp=[0.70, 0.0, 0.20, math.pi, 0.0, 0.0], target_gripper=1.0)
     # Trigger overload on tick 0, then request gripper close (0.0) & clear force on tick 1 -> MUST STAY LATCHED!
@@ -217,12 +223,12 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     assert not otg.safety_latched
 
     # 2c. Missing & stale force telemetry latch when required
-    otg_m = SmoothHotSwapOTG()
+    otg_m = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg_m.reset([0.45, 0.0, 0.20, math.pi, 0.0, 0.0])
     otg_m.step_shared_state(st_ov, cur_force_n=None, require_force_telemetry=True, dt=0.02)
     assert otg_m.safety_latched and otg_m.safety_latch_reason == "missing_force_telemetry"
 
-    otg_s = SmoothHotSwapOTG()
+    otg_s = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg_s.reset([0.45, 0.0, 0.20, math.pi, 0.0, 0.0])
     otg_s.step_shared_state(st_ov, cur_force_n=5.0, force_timestamp_s=time.perf_counter() - 1.0, dt=0.02)
     assert otg_s.safety_latched and "stale_force_telemetry" in otg_s.safety_latch_reason
@@ -231,6 +237,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     pedestal_obs = {
         "coordinate_frame": "worktable_pedestal",
         "shoulder_pos_frame": [0.05, -0.02, 0.78],
+        "support_plane_valid": True,
         "z_table_safe": 0.025,
         "workspace_bounds": {
             "x": [0.10, 1.05],
@@ -264,7 +271,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     }
     env_low = SafetyEnvelope.from_observation(low_ceil_obs)
     assert abs(env_low.z_max - 0.45) < 1e-9, f"Explicit operator Z ceiling was raised: {env_low.z_max}"
-    otg_sync = SmoothHotSwapOTG()
+    otg_sync = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg_sync.update_safety_envelope(env_low)
     assert otg_sync.cfg.safety is env_low and otg_sync.config.safety is env_low
     otg_sync.reset([0.45, 0.0, 0.30, math.pi, 0.0, 0.0])
@@ -275,8 +282,15 @@ def test_immutable_snapshot_and_latched_safety() -> None:
     env_def = SafetyEnvelope()
     assert env_def.x_bounds == (-0.96, 0.96) and env_def.y_bounds == (-0.96, 0.96)
     assert abs(env_def.z_max - (0.333 + 0.96)) < 1e-6
-    # Side-table pose at negative X (-0.40, 0.40, 0.30) is NOT clipped by a frontal box!
-    side_pose = clamp_safety_envelope([-0.40, 0.40, 0.30, math.pi, 0.0, 0.0], envelope=env_def)
+    # Uncalibrated default SafetyEnvelope fails closed in clamp_safety_envelope (#504)
+    try:
+        clamp_safety_envelope([-0.40, 0.40, 0.30, math.pi, 0.0, 0.0], envelope=env_def)
+        assert False, "Expected ValueError on uncalibrated SafetyEnvelope"
+    except ValueError as exc:
+        assert "support_plane_uncalibrated" in str(exc)
+    # Side-table pose at negative X (-0.40, 0.40, 0.30) is NOT clipped by a frontal box when calibrated!
+    env_cal_def = SafetyEnvelope(z_min=0.015, support_plane_valid=True)
+    side_pose = clamp_safety_envelope([-0.40, 0.40, 0.30, math.pi, 0.0, 0.0], envelope=env_cal_def)
     assert abs(float(side_pose[0]) - (-0.40)) < 1e-9
     # Uncalibrated support plane fails closed when no explicit z_min override is provided
     otg_uncal = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope.from_observation({"support_plane_valid": False})))
@@ -289,7 +303,7 @@ def test_immutable_snapshot_and_latched_safety() -> None:
 
 def test_preview_arc_latency() -> None:
     print("\n=== [3/4] Side-Effect-Free AR Preview Arc Rollout ===", flush=True)
-    otg = SmoothHotSwapOTG()
+    otg = SmoothHotSwapOTG(OTGConfig(safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg.reset([0.35, 0.0, 0.25, math.pi, 0.0, 0.0], initial_vel=[0.30, 0.0, 0.0, 0.0, 0.0, 0.0])
     tgt = [0.60, -0.15, 0.18, math.pi, 0.0, 0.5]
     p0, v0 = otg.pos.copy(), otg.vel.copy()
@@ -303,6 +317,9 @@ def test_preview_arc_latency() -> None:
 
 
 def test_live_mujoco_15cm_midflight_chase() -> None:
+    if os.getenv("RUN_LIVE_MUJOCO") != "1":
+        import pytest
+        pytest.skip("requires live MuJoCo + SAM3 vision server (set RUN_LIVE_MUJOCO=1)")
     print("\n=== [4/4] LIVE MuJoCo 500Hz Pure Visual RGB-D + SAM3 15cm Mid-Flight Chase (Poisoned check_success!) ===", flush=True)
     from eval_disturbance import EvaluatorDisturbanceHandle
     from libero_env import DEFAULT_TOP_DOWN_RPY, LiberoHarnessEnv

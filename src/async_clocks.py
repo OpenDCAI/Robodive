@@ -512,6 +512,132 @@ class SlowClockCoordinator:
 # ---------------------------------------------------------------------------
 # Unified ThreeClockRuntime Facade (Zero-Boilerplate Integration for harness_loop & HUD)
 # ---------------------------------------------------------------------------
+
+_PHASE_SHORT_CODES: Dict[str, str] = {
+    "approach": "a", "descend": "d", "grasp": "g", "lift": "l",
+    "move": "m", "release": "r", "push": "p", "align": "x",
+}
+
+
+@dataclass(frozen=True)
+class ProprioSample:
+    """Strictly proprioceptive robot telemetry sample (zero sim oracle)."""
+
+    t_s: float
+    tcp_xyz: Tuple[float, float, float]
+    speed_mps: float
+    grip_mm: float
+    effort_n: float
+    phase: str
+
+
+class ProprioTelemetryRingBuffer:
+    """Thread-safe 50Hz -> ~5-8Hz decimated ring buffer for continuous proprioceptive feed."""
+
+    def __init__(self, window_s: float = 2.0, maxlen: int = 160) -> None:
+        self._window_s = max(0.5, float(window_s))
+        self._samples: Deque[ProprioSample] = deque(maxlen=max(16, int(maxlen)))
+        self._lock = threading.Lock()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._samples.clear()
+
+    def record(
+        self,
+        *,
+        t_s: Optional[float] = None,
+        tcp_xyz: Sequence[float],
+        speed_mps: float,
+        grip_mm: float,
+        effort_n: float = 0.0,
+        phase: str = "",
+    ) -> None:
+        now = time.perf_counter() if t_s is None else float(t_s)
+        sample = ProprioSample(
+            t_s=now,
+            tcp_xyz=(float(tcp_xyz[0]), float(tcp_xyz[1]), float(tcp_xyz[2])),
+            speed_mps=float(speed_mps),
+            grip_mm=float(grip_mm),
+            effort_n=float(effort_n),
+            phase=str(phase or ""),
+        )
+        with self._lock:
+            self._samples.append(sample)
+            cutoff = now - self._window_s - 0.25
+            while len(self._samples) > 1 and self._samples[0].t_s < cutoff:
+                self._samples.popleft()
+
+    def export_compact(self, max_samples: int = 7, window_s: float = 1.8) -> List[List[Any]]:
+        """Decimate recent window into 6-8 compact time-ordered rows for dynamic user turn."""
+        with self._lock:
+            if not self._samples:
+                return []
+            latest_t = self._samples[-1].t_s
+            cutoff = latest_t - max(0.2, float(window_s))
+            win = [s for s in self._samples if s.t_s >= cutoff]
+            if not win:
+                win = [self._samples[-1]]
+
+        k = max(2, min(int(max_samples), len(win)))
+        if len(win) <= k:
+            picked = win
+        else:
+            idxs = [int(round(i * (len(win) - 1) / (k - 1))) for i in range(k)]
+            picked = [win[i] for i in idxs]
+
+        rows: List[List[Any]] = []
+        for s in picked:
+            dt_ms = int(round((s.t_s - latest_t) * 1000.0))
+            pcode = _PHASE_SHORT_CODES.get(s.phase.lower(), s.phase[:1].lower() or "i")
+            rows.append([
+                dt_ms,
+                [round(s.tcp_xyz[0], 3), round(s.tcp_xyz[1], 3), round(s.tcp_xyz[2], 3)],
+                round(s.speed_mps, 2),
+                int(round(s.grip_mm)),
+                round(s.effort_n, 1),
+                pcode,
+            ])
+        return rows
+
+
+class InferenceDelayEstimator:
+    """Rolling EWMA estimator for slow-clock VLM TTFA / handover delay (RTC-style)."""
+
+    def __init__(
+        self,
+        initial_s: float = 1.2,
+        *,
+        alpha: float = 0.35,
+        min_s: float = 0.15,
+        max_s: float = 4.0,
+    ) -> None:
+        self._min_s = float(min_s)
+        self._max_s = float(max_s)
+        self._alpha = max(0.05, min(1.0, float(alpha)))
+        self._delay_s = max(self._min_s, min(self._max_s, float(initial_s)))
+        self._count = 0
+        self._lock = threading.Lock()
+
+    @property
+    def delay_s(self) -> float:
+        with self._lock:
+            return self._delay_s
+
+    def update(self, observed_s: float) -> float:
+        val = float(observed_s)
+        if not math.isfinite(val) or val <= 0.0:
+            return self.delay_s
+        clamped = max(self._min_s, min(self._max_s, val))
+        with self._lock:
+            if self._count == 0:
+                self._delay_s = 0.5 * self._delay_s + 0.5 * clamped
+            else:
+                self._delay_s = (1.0 - self._alpha) * self._delay_s + self._alpha * clamped
+            self._count += 1
+            return self._delay_s
+
+
 class ThreeClockRuntime:
     """Unified 3-Clock async runtime bundling Fast/Medium/Slow clocks & lock-free telemetry."""
 
@@ -535,6 +661,8 @@ class ThreeClockRuntime:
             self.otg = SmoothHotSwapOTG(cfg)
             self.otg.reset(initial_tcp)
         self.ring_buffer = RGBDRingBuffer(maxlen=4)
+        self.proprio_buffer = ProprioTelemetryRingBuffer(window_s=2.0, maxlen=160)
+        self.delay_estimator = InferenceDelayEstimator(initial_s=1.2)
         self.override_channel = IntentOverrideChannel()
         self.fast_rate = ClockRateMeter(window_s=1.5)
         self.medium_servo = (
@@ -569,6 +697,8 @@ class ThreeClockRuntime:
         *,
         obs: Optional[Mapping[str, Any]] = None,
         dt_s: Optional[float] = None,
+        force_n: float = 0.0,
+        phase_name: str = "",
     ) -> None:
         """Record one Fast-Clock step (and optionally snapshot RGB-D into ring buffer)."""
         now = time.perf_counter()
@@ -584,6 +714,14 @@ class ThreeClockRuntime:
             self._v_tcp_mps = disp / dt
         self._prev_tcp_xyz = (cx, cy, cz)
         self._prev_tcp_ts = now
+        self.proprio_buffer.record(
+            t_s=now,
+            tcp_xyz=(cx, cy, cz),
+            speed_mps=self._v_tcp_mps,
+            grip_mm=float(gripper_width_m) * 1000.0,
+            effort_n=float(force_n),
+            phase=phase_name,
+        )
         if obs is not None:
             self.ring_buffer.publish(obs, tcp_pose, gripper_width_m, timestamp_s=now)
 

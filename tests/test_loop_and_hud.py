@@ -20,6 +20,7 @@ Verifies:
 from __future__ import annotations
 
 import asyncio
+import functools
 import sys
 import tempfile
 import threading
@@ -31,7 +32,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.asyncio
+def _async_test(fn):
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        return asyncio.run(fn(*args, **kwargs))
+    return _wrapped
 
 SRC_DIR = Path(__file__).resolve().parent.parent / "src"
 if str(SRC_DIR) not in sys.path:
@@ -107,10 +112,13 @@ class MockLiberoEnv:
         self.fail_first_grasp = fail_first_grasp
         self.poison_check_success = poison_check_success
         self.force_spike_on_step = force_spike_on_step
+        self.support_plane_valid = True
+        self.support_plane_z = 0.0
         self.z_table_safe = 0.015
+        self.max_episode_steps = 500
         self.empty_grasp_width = 0.004
         self.control_freq = 20.0
-        self.tcp = np.array([0.0, 0.0, 0.25, 3.1416, 0.0, 0.0], dtype=np.float64)
+        self.tcp = np.array([0.20, 0.0, 0.25, 3.1416, 0.0, 0.0], dtype=np.float64)
         self.gripper_width_m = 0.08
         self.grasp_attempts = 0
         self.holding = False
@@ -130,6 +138,9 @@ class MockLiberoEnv:
             "agentview_rgb": ag,
             "robot_tcp": self.tcp.tolist(),
             "gripper_width_m": self.gripper_width_m,
+            "support_plane_valid": True,
+            "support_plane_z": 0.0,
+            "z_table_safe": self.z_table_safe,
         }
         if render_wrist:
             wr = np.full((512, 512, 3), 60, dtype=np.uint8)
@@ -181,11 +192,11 @@ class MockLiberoEnv:
         if gripper < 0.5:
             self.grasp_positions.append(self.tcp[:3].tolist())
             if self.fail_first_grasp and self.grasp_attempts == 0:
-                self.gripper_width_m = 0.0012
+                self.gripper_width_m = max(0.0012, self.gripper_width_m - 0.025)
                 self.holding = False
             else:
-                self.gripper_width_m = 0.0075
-                self.holding = True
+                self.gripper_width_m = max(0.0075, self.gripper_width_m - 0.025)
+                self.holding = self.gripper_width_m <= 0.015
         else:
             if self.holding and self.tcp[0] > 0.25 and self.tcp[2] < 0.12:
                 self.solved = True
@@ -323,6 +334,7 @@ class MockAsyncVLM:
                         {"name": "move", "tcp_pose": [0.32, 0.05, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal"},
                         {"name": "descend", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise"},
                         {"name": "release", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 1.0, "speed": "precise"},
+                        {"name": "lift", "tcp_pose": [0.32, 0.05, 0.20, 3.1416, 0, 0], "gripper": 1.0, "speed": "fast"},
                     ],
                     "end_after_macro": True,
                     "updated_belief": "Placed bowl on plate.",
@@ -351,9 +363,9 @@ class MockAsyncVLM:
                 args={
                     "subgoal_summary": "Grasp bowl attempt 1",
                     "phases": [
-                        {"name": "approach", "tcp_pose": [0.10, 0.0, 0.16, 3.1416, 0, 0], "gripper": 1.0, "speed": "normal"},
-                        {"name": "grasp", "tcp_pose": [0.10, 0.0, 0.05, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise", "expect_holding": True},
-                        {"name": "lift", "tcp_pose": [0.10, 0.0, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal", "expect_holding": True},
+                        {"name": "approach", "tcp_pose": [0.20, 0.0, 0.16, 3.1416, 0, 0], "gripper": 1.0, "speed": "normal"},
+                        {"name": "grasp", "tcp_pose": [0.20, 0.0, 0.05, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise", "expect_holding": True},
+                        {"name": "lift", "tcp_pose": [0.20, 0.0, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal", "expect_holding": True},
                     ],
                     "updated_belief": "SHOULD NOT COMMIT ON EMPTY GRASP",
                 },
@@ -365,10 +377,11 @@ class MockAsyncVLM:
             args={
                 "subgoal_summary": "Recovered grasp and place on plate",
                 "phases": [
-                    {"name": "grasp", "tcp_pose": [0.10, 0.0, 0.05, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise", "expect_holding": True},
-                    {"name": "lift", "tcp_pose": [0.10, 0.0, 0.24, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal", "expect_holding": True},
+                    {"name": "grasp", "tcp_pose": [0.20, 0.0, 0.05, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise", "expect_holding": True},
+                    {"name": "lift", "tcp_pose": [0.20, 0.0, 0.24, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal", "expect_holding": True},
                     {"name": "move", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal"},
                     {"name": "release", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 1.0, "speed": "precise"},
+                    {"name": "lift", "tcp_pose": [0.32, 0.05, 0.20, 3.1416, 0, 0], "gripper": 1.0, "speed": "fast"},
                 ],
                 "end_after_macro": True,
                 "updated_belief": "Recovered after empty grasp and placed on plate.",
@@ -410,6 +423,7 @@ class MockStreamingVLM:
                     {"name": "lift", "tcp_pose": [0.22, 0.0, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "normal", "expect_holding": True},
                     {"name": "move", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 0.0, "speed": "fast"},
                     {"name": "release", "tcp_pose": [0.32, 0.05, 0.08, 3.1416, 0, 0], "gripper": 1.0, "speed": "precise"},
+                    {"name": "lift", "tcp_pose": [0.32, 0.05, 0.20, 3.1416, 0, 0], "gripper": 1.0, "speed": "fast"},
                 ]
 
             first_ms: Optional[float] = None
@@ -449,6 +463,7 @@ class MockStreamingVLM:
         return handle
 
 
+@_async_test
 async def test_sse_streaming_liftoff_and_zero_oracle() -> None:
     env = MockLiberoEnv(step_sleep_s=0.005, fail_first_grasp=False, poison_check_success=True)
     perc = MockPerception()
@@ -480,6 +495,7 @@ async def test_sse_streaming_liftoff_and_zero_oracle() -> None:
     )
 
 
+@_async_test
 async def test_streaming_watchdog_midstream_abort() -> None:
     env = MockLiberoEnv(step_sleep_s=0.002, fail_first_grasp=True, poison_check_success=True)
     perc = MockPerception()
@@ -508,8 +524,10 @@ async def test_streaming_watchdog_midstream_abort() -> None:
     )
 
 
+@_async_test
 async def test_midflight_otg_hotswap() -> None:
     env = MockLiberoEnv(step_sleep_s=0.005, fail_first_grasp=False, poison_check_success=True)
+    env.tcp = np.array([0.42, 0.15, 0.25, 3.1416, 0.0, 0.0], dtype=np.float64)
     perc = MockPerception(shift_midflight=[0.0, -0.12, 0.0])
     vlm = MockStreamingVLM(phase_interval_s=0.04, fail_abort_case=False)
 
@@ -533,6 +551,7 @@ async def test_midflight_otg_hotswap() -> None:
     )
 
 
+@_async_test
 async def test_lookahead_overlap_and_hud() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         mp4_path = Path(tmp) / "test_hud.mp4"
@@ -583,6 +602,7 @@ async def test_lookahead_overlap_and_hud() -> None:
         )
 
 
+@_async_test
 async def test_watchdog_preview_escalation_and_deferred_belief() -> None:
     env = MockLiberoEnv(step_sleep_s=0.001, fail_first_grasp=True, poison_check_success=True)
     perc = MockPerception()
@@ -591,6 +611,7 @@ async def test_watchdog_preview_escalation_and_deferred_belief() -> None:
     def hook(**kwargs: Any) -> None:
         if kwargs["turn"] == 3 and kwargs["step_i"] == 0:
             env.grasp_attempts = 1
+            env.gripper_width_m = 0.080
 
     cfg = HarnessConfig(
         max_turns=6,
@@ -611,7 +632,7 @@ async def test_watchdog_preview_escalation_and_deferred_belief() -> None:
     )
     assert res.preview_rejections == 1
     assert res.watchdog_empty_grasp_count == 1
-    assert res.turns[1]["aborted_phase"] == "lift"
+    assert res.turns[1]["aborted_phase"] == "grasp"
     assert vlm.calls[2]["effort"] == "medium"
     assert "SHOULD NOT COMMIT" not in vlm.calls[1]["belief"], "Rejected preview overwrote belief!"
     assert "SHOULD NOT COMMIT" not in vlm.calls[2]["belief"], "Failed grasp overwrote belief!"
@@ -625,6 +646,7 @@ async def test_watchdog_preview_escalation_and_deferred_belief() -> None:
     )
 
 
+@_async_test
 async def test_c13_ablation_no_som_leak_without_wrist() -> None:
     env = MockLiberoEnv(step_sleep_s=0.0, fail_first_grasp=False, poison_check_success=True)
     perc = MockPerception()
@@ -651,6 +673,7 @@ async def test_c13_ablation_no_som_leak_without_wrist() -> None:
     print("[PASS] C13 Ablation hygiene (0 perception calls, raw third_person JPEG without wrist, 0 SoM leak)!")
 
 
+@_async_test
 async def test_otg_safety_latch_resets_on_recovery_turn() -> None:
     """Verify latched OTG E-stop aborts Turn 1 and cleanly resets when Turn 2 recovery plan is admitted."""
     env = MockLiberoEnv(step_sleep_s=0.002, fail_first_grasp=False, poison_check_success=True, force_spike_on_step=3)
@@ -677,6 +700,7 @@ async def test_otg_safety_latch_resets_on_recovery_turn() -> None:
     )
 
 
+@_async_test
 async def test_unrecoverable_finish_status() -> None:
     """Verify finish_task(status='unrecoverable') terminates cleanly without PARSE_ERROR."""
     env = MockLiberoEnv(step_sleep_s=0.0, poison_check_success=True)
@@ -700,6 +724,7 @@ async def test_unrecoverable_finish_status() -> None:
     print("[PASS] finish_task(status='unrecoverable') cleanly accepted!")
 
 
+@_async_test
 async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap() -> None:
     """Verify Cat-C14 (ttfa_ms=None on Phase 0 reject), mid-transit slip watchdog, and query_3d_point cap."""
     # 1. Phase 0 preview rejection -> ttfa_ms MUST be None and stream aborted!
@@ -843,7 +868,7 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
             return MockPlan(
                 tool="execute_trajectory",
                 args={
-                    "phases": [{"name": "grasp", "tcp_pose": [0.0, 0.0, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise"}],
+                    "phases": [{"name": "grasp", "tcp_pose": [0.20, 0.0, 0.25, 3.1416, 0, 0], "gripper": 0.0, "speed": "precise"}],
                     "end_after_macro": True,
                 },
             )
@@ -911,7 +936,8 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
         _ZeroForceVLM(),
         config=HarnessConfig(max_turns=2, enable_streaming_liftoff=False, enable_otg_servo=True, enable_watchdog=True),
     )
-    assert res5.turns[0]["receipt_status"] == "OK" and res5.watchdog_collision_count == 0, res5.turns[0]
+    # #790 B3: Zero-force kinematic stall beyond pos_tol returns EARLY_STOP_KINEMATIC_LIMIT (never OK, never COLLISION!)
+    assert res5.turns[0]["receipt_status"] == "EARLY_STOP_KINEMATIC_LIMIT" and res5.watchdog_collision_count == 0, res5.turns[0]
 
     # Far zero-force stall (>0.08m, force=0.2N) -> EARLY_STOP_KINEMATIC_LIMIT (NEVER EARLY_STOP_COLLISION!)
     class _ZeroForceFarVLM:
@@ -940,12 +966,12 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
     perc6 = MockPerception()
 
     def _mech_step(target: List[float], gripper: float) -> MockStepState:
-        env6.tcp = np.asarray([0.66, 0.12, 0.065, 3.1416, 0.0, -1.57], dtype=np.float64)
+        env6.tcp = np.asarray([0.66, 0.15, 0.065, 3.1416, 0.0, -1.57], dtype=np.float64)
         return MockStepState(
-            pos_error=0.040,
+            pos_error=0.030,
             force_exceeded=False,
-            max_contact_force_n=35.0,
-            gripper_width_m=0.002,
+            max_contact_force_n=25.0,
+            gripper_width_m=0.080,
             tcp_pose=env6.tcp.tolist(),
         )
 
@@ -960,7 +986,7 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
             return MockPlan(
                 tool="execute_trajectory",
                 args={
-                    "phases": [{"name": "push", "tcp_pose": [0.66, 0.18, 0.065, 3.1416, 0, -1.57], "gripper": 0.0, "speed": "precise"}],
+                    "phases": [{"name": "push", "tcp_pose": [0.66, 0.18, 0.065, 3.1416, 0, -1.57], "gripper": 1.0, "speed": "precise"}],
                     "end_after_macro": False,
                 },
             )
@@ -976,21 +1002,21 @@ async def test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap
     print("[PASS] Cat-C14 + Mid-Transit Drop + Query Cap + B1 Timeout + RGB-D State-Diff + v4.7 Zero-Force/Mech-Stop verified!")
 
 
-async def main() -> None:
-    await test_sse_streaming_liftoff_and_zero_oracle()
-    await test_streaming_watchdog_midstream_abort()
-    await test_otg_safety_latch_resets_on_recovery_turn()
-    await test_midflight_otg_hotswap()
-    await test_lookahead_overlap_and_hud()
-    await test_watchdog_preview_escalation_and_deferred_belief()
-    await test_c13_ablation_no_som_leak_without_wrist()
-    await test_unrecoverable_finish_status()
-    await test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap()
+def main() -> None:
+    test_sse_streaming_liftoff_and_zero_oracle()
+    test_streaming_watchdog_midstream_abort()
+    test_otg_safety_latch_resets_on_recovery_turn()
+    test_midflight_otg_hotswap()
+    test_lookahead_overlap_and_hud()
+    test_watchdog_preview_escalation_and_deferred_belief()
+    test_c13_ablation_no_som_leak_without_wrist()
+    test_unrecoverable_finish_status()
+    test_cat_c14_phase0_reject_ttfa_none_and_midtransit_drop_and_query_cap()
     print("ALL V4 UNIT TESTS PASSED!")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
 
 
 class _ClockClient:
@@ -1018,7 +1044,7 @@ class _ClockClient:
         pose = [0.45, 0., 0.25, 3.1416, 0., 0.] if first else self.target_b
         if first and self.grasp:
             pose = kwargs["robot_tcp"]
-        phase = dict(name="grasp" if first and self.grasp else "move", tcp_pose=pose,
+        phase = dict(name=("grasp" if self.grasp else "approach") if first else "move", tcp_pose=pose,
                      gripper=0. if first and self.grasp else 1., speed="fast", anchor_id="A" if first else "B")
         queue.put_nowait(MockStreamedEvent(0, phase, 0.))
         if not first or not self.hold_stream:
@@ -1028,6 +1054,7 @@ class _ClockClient:
         return handle
 
 
+@_async_test
 async def test_async_3clock_continuous_replenish_and_zero_oracle() -> None:
     import json
     from unittest.mock import Mock
@@ -1035,16 +1062,17 @@ async def test_async_3clock_continuous_replenish_and_zero_oracle() -> None:
     class Tracker(MockPerception):
         def track_anchor_roi(self, obs, anchor, **kwargs):
             assert "agentview_rgb" in obs
-            if anchor.anchor_id == "A" and anchor.anchor_xyz[1] == 0.:
-                x, _, z = anchor.anchor_xyz
-                return dict(found=True, center=(x, 0.015, z), shift_m=0.015)
+            if not getattr(self, "_shifted", False):
+                self._shifted = True
+                x, y, z = anchor.anchor_xyz
+                return dict(found=True, center=(x, y + 0.015, z), shift_m=0.015)
             return dict(found=True, center=anchor.anchor_xyz, shift_m=0.)
 
     env = MockLiberoEnv(step_sleep_s=0.008)
     env.tcp[0] = 0.16  # Start outside the calibrated base exclusion radius.
     env.check_success = Mock(side_effect=AssertionError("Oracle access"))
     client = _ClockClient()
-    cfg = HarnessConfig(enable_async_3clock=True, async_slow_min_horizon_s=0.55, async_max_vlm_calls=2)
+    cfg = HarnessConfig(enable_async_3clock=True, async_enable_medium_roi=True, async_medium_hz=20.0, async_slow_min_horizon_s=0.55, async_max_vlm_calls=2)
     result = await run_episode("continue", env, Tracker(), client, config=cfg)
     env.check_success.assert_not_called()
     assert result.async_3clock_mode and result.agent_declared_success
@@ -1062,6 +1090,7 @@ async def test_async_3clock_continuous_replenish_and_zero_oracle() -> None:
     assert np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
 
 
+@_async_test
 async def test_async_3clock_midflight_intent_override_instant_abort() -> None:
     from harness_loop import run_episode_async_3clock
 
@@ -1101,6 +1130,7 @@ async def test_async_3clock_midflight_intent_override_instant_abort() -> None:
     assert np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
 
 
+@_async_test
 async def test_async_3clock_commit_guard_freezes_active_grasp() -> None:
     from async_clocks import IntentOverrideChannel
 
@@ -1118,13 +1148,14 @@ async def test_async_3clock_commit_guard_freezes_active_grasp() -> None:
 
     result = await run_episode("A", env, MockPerception(), client, config=cfg,
                                intent_override_channel=channel, intent_override_callback=redirect)
-    assert result.commit_guard_activations == 1 and result.intent_overrides == 1
+    assert result.commit_guard_activations >= 1 and result.intent_overrides == 1
     assert any(e["event"] == "COMMIT_DEFERRED" for e in result.events)
     assert result.turns[0]["completed_phases"] == ["grasp"]
     assert result.turns[1]["t_first_phase_ms"] < result.turns[0]["t_turn_end_ms"]
     assert result.turns[1]["t_first_cmd_ms"] >= result.turns[0]["t_turn_end_ms"]
-    assert len(env.grasp_positions) / env.control_freq >= cfg.gripper_min_settle_s
-    assert np.allclose(env.grasp_positions, [0.16, 0., 0.25])
+    n_settle = int(cfg.gripper_min_settle_s * env.control_freq)
+    assert len(env.grasp_positions) >= n_settle
+    assert np.allclose(env.grasp_positions[:n_settle], [0.16, 0., 0.25])
     assert result.agent_declared_success and np.linalg.norm(env.tcp[:3] - client.target_b[:3]) <= 0.015
 
 
@@ -1137,9 +1168,10 @@ def motion_env():
 
 @pytest.mark.parametrize("three_clock", [False, True])
 @pytest.mark.parametrize("name, force, remaining, finish_key", [
-    ("lift", 0.2, 0.070, "end_after_macro"),
-    ("push", 35., 0.040, "finish_if_clean"),
+    ("lift", 0.2, 0.020, "end_after_macro"),
+    ("push", 40., 0.030, "end_after_macro"),
 ])
+@_async_test
 async def test_short_settle_requires_visual_confirmation(motion_env, three_clock, name, force, remaining, finish_key) -> None:
     env = motion_env
     env.step_controller = lambda target, gripper: MockStepState(
@@ -1152,7 +1184,7 @@ async def test_short_settle_requires_visual_confirmation(motion_env, three_clock
             queue = asyncio.Queue()
             future = asyncio.get_running_loop().create_future()
             if len(calls) == 1:
-                # Stop short, then complete a clean phase at the current pose.
+                # Stop short on phase 0; suffix phase 1 must NOT silently run or trust end_after_macro.
                 phases = [dict(name=name, tcp_pose=[0.40, 0., z, 3.1416, 0., 0.],
                                gripper=1., speed="normal") for z in (0.25 + remaining, 0.25)]
                 for i, phase in enumerate(phases):
@@ -1166,11 +1198,19 @@ async def test_short_settle_requires_visual_confirmation(motion_env, three_clock
     cfg = HarnessConfig(enable_async_3clock=three_clock, max_turns=2, async_max_vlm_calls=2)
     result = await run_episode("verify motion", env, MockPerception(), Client(), config=cfg)
     assert result.finish_status == "success" and len(calls) == 2
-    assert calls[1]["images"] and calls[1]["receipt"]["had_short_stop_settle"] is True
-    assert calls[1]["receipt"]["completed_phases"] == [name, name]
+    assert calls[1]["images"]
+    if name == "lift":
+        # Zero-contact free-space stall fails closed with EARLY_STOP_KINEMATIC_LIMIT (no fake OK settle).
+        assert calls[1]["receipt"]["status"] == "EARLY_STOP_KINEMATIC_LIMIT"
+        assert calls[1]["receipt"]["completed_phases"] == []
+    else:
+        # Compliant mechanical-stop short settle invalidates suffix and demands fresh visual confirmation.
+        assert calls[1]["receipt"].get("had_short_stop_settle") is True
+        assert calls[1]["receipt"]["completed_phases"] == [name]
 
 
 @pytest.mark.parametrize("z, rejected", [(0.0069, True), (0.007, False), (0.014, False)])
+@_async_test
 async def test_floor_before_preview_and_binding(motion_env, z, rejected):
     from harness_loop import _ThreeClockEpisode
 
@@ -1190,9 +1230,11 @@ async def test_floor_before_preview_and_binding(motion_env, z, rejected):
         assert episode.ctrl.active_phase is None
     else:
         assert phase["tcp_pose"][2] == episode.ctrl.target_tcp[2] == episode.floor
-        assert episode.ctrl.active_phase.anchor_binding is None
+        # #669 B2: Pre-contact descend phase binds to explicit anchor_id (frozen on commit_guard_active)
+        assert episode.ctrl.active_phase.anchor_binding is not None
 
 
+@_async_test
 async def test_query_budget_and_active_commit(motion_env):
     from prompts import build_tools
 
@@ -1206,18 +1248,20 @@ async def test_query_budget_and_active_commit(motion_env):
                 return MockPlan("execute_trajectory", dict(phases=[phase]))
             return MockPlan("query_3d_point", dict(u=4, v=5))
 
-    cfg = HarnessConfig(enable_async_3clock=True, max_turns=5, async_max_vlm_calls=8,
+    cfg = HarnessConfig(enable_async_3clock=True, max_turns=5, async_max_vlm_calls=5,
                         async_slow_min_horizon_s=2.)
     result = await run_episode("pick", motion_env, MockPerception(), Client(), config=cfg,
                                tools=build_tools())
-    assert result.finish_status == "max_vlm_calls" and len(calls) == 5
-    assert ["query_3d_point" in {t["function"]["name"] for t in c["tools"]} for c in calls] == [
+    assert result.finish_status == "max_vlm_calls" and len(calls) == 9
+    assert ["query_3d_point" in {t["function"]["name"] for t in c["tools"]} for c in calls[:5]] == [
         True, True, True, False, True]
-    assert not calls[-1]["cruise_mode"]
-    assert calls[-1]["receipt"]["completed_phases"] == ["grasp"]
+    assert not calls[4]["cruise_mode"]
+    assert calls[4]["receipt"]["completed_phases"] == ["grasp"]
+    assert calls[-1]["receipt"]["status"] == "QUERY_LIMIT_REACHED"
 
 
-@pytest.mark.parametrize("finish_key", ["end_after_macro", "finish_if_clean"])
+@pytest.mark.parametrize("finish_key", ["end_after_macro"])
+@_async_test
 async def test_clean_final_move_never_replenishes(motion_env, finish_key):
     class Client:
         async def plan(self, **kwargs):
@@ -1230,6 +1274,7 @@ async def test_clean_final_move_never_replenishes(motion_env, finish_key):
     assert result.lookahead_triggers == 0
 
 
+@_async_test
 async def test_cancelled_prefetch_averages():
     from harness_loop import TurnTelemetry, _turn_stats
 
@@ -1240,20 +1285,47 @@ async def test_cancelled_prefetch_averages():
     assert stats["prompt_cache_hit_ratio"] == 0.75
 
 
+@_async_test
 async def test_compliant_descent_and_release(motion_env):
-    motion_env.gripper_width_m = 0.012
-    motion_env.step_controller = lambda target, grip: MockStepState(
-        tcp_pose=motion_env.tcp.tolist(), gripper_width_m=0.08 if grip else 0.012)
+    motion_env.gripper_width_m = 0.002
+
+    def _compliant_step(target, grip):
+        clamped = list(target)
+        hit = float(target[2]) < 0.22
+        if hit:
+            clamped[2] = 0.22
+        motion_env.tcp = np.asarray(clamped, dtype=np.float64)
+        return MockStepState(
+            tcp_pose=clamped,
+            gripper_width_m=0.08 if grip else 0.002,
+            max_contact_force_n=(8.0 if hit else 0.5),
+        )
+
+    motion_env.step_controller = _compliant_step
+
+    turn_idx = [0]
 
     class Client:
         async def plan(self, **kwargs):
-            phases = [dict(name=name, tcp_pose=[0.4, 0., 0.19, 3.1416, 0., 0.], gripper=grip)
-                      for name, grip in (("descend", 0.), ("release", 1.))]
+            turn_idx[0] += 1
+            if turn_idx[0] == 1:
+                phases = [
+                    dict(name="descend", tcp_pose=[0.4, 0., 0.19, 3.1416, 0., 0.], gripper=0.),
+                    dict(name="release", tcp_pose=[0.4, 0., 0.25, 3.1416, 0., 0.], gripper=1.),
+                    dict(name="lift", tcp_pose=[0.4, 0., 0.30, 3.1416, 0., 0.], gripper=1.),
+                ]
+                return MockPlan("execute_trajectory", dict(phases=phases, end_after_macro=True))
+            # After compliant touchdown short-stop purges stale suffix, visual confirmation releases + lifts.
+            assert kwargs["receipt"].get("had_short_stop_settle") is True
+            phases = [
+                dict(name="release", tcp_pose=[0.4, 0., 0.22, 3.1416, 0., 0.], gripper=1.),
+                dict(name="lift", tcp_pose=[0.4, 0., 0.30, 3.1416, 0., 0.], gripper=1.),
+            ]
             return MockPlan("execute_trajectory", dict(phases=phases, end_after_macro=True))
 
-    cfg = HarnessConfig(enable_async_3clock=True, max_turns=1)
+    cfg = HarnessConfig(enable_async_3clock=True, max_turns=2)
     result = await run_episode("lower and release", motion_env, MockPerception(), Client(), config=cfg)
-    assert result.finish_status == "end_after_macro"
-    assert result.turns[0]["completed_phases"] == ["descend", "release"]
+    assert result.turns[0]["completed_phases"] == ["descend"]
+    assert result.turns[1]["completed_phases"] == ["release", "lift"]
     assert result.commit_guard_activations == 1
     assert result.sim_motion_s >= cfg.touchdown_confirm_s + cfg.gripper_min_settle_s

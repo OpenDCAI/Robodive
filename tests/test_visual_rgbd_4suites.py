@@ -27,6 +27,10 @@ SRC_DIR = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+if __name__ != "__main__" and os.getenv("SKYDIVE_LIVE_SIM_TESTS") != "1":
+    import pytest
+    pytest.skip("Live LIBERO/SAM3 integration script (set SKYDIVE_LIVE_SIM_TESTS=1 or run directly)", allow_module_level=True)
+
 from libero_env import DEFAULT_TOP_DOWN_RPY, Z_TABLE_SAFE, LiberoHarnessEnv
 from visual_perception import VisualRGBDPerception
 

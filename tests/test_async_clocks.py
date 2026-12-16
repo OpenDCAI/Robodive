@@ -29,13 +29,17 @@ if str(SRC) not in sys.path:
 
 
 def test_0_standalone_zero_sim_imports() -> None:
+    import subprocess
     print("=== [0/5] Standalone Zero-Simulator Dependency Check ===", flush=True)
-    import async_clocks  # noqa: F401
-    import streaming_otg  # noqa: F401
-
-    for forbidden in ("mujoco", "robosuite", "libero", "fast_controller"):
-        assert forbidden not in sys.modules, f"Forbidden simulator import leaked: {forbidden}"
-    print("  Standalone import PASS (zero mujoco/robosuite/libero in sys.modules)", flush=True)
+    code = (
+        f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / 'src')!r}); "
+        "import async_clocks, streaming_otg; "
+        "bad = [m for m in ('mujoco', 'robosuite', 'libero', 'fast_controller') if m in sys.modules]; "
+        "assert not bad, f'Forbidden simulator import leaked: {bad}'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, f"Standalone zero-sim check failed: {res.stdout} {res.stderr}"
+    print("  Standalone import PASS (zero mujoco/robosuite/libero in fresh interpreter)", flush=True)
 
 
 def test_1_rtc_contact_commit_guard() -> None:
@@ -93,14 +97,14 @@ def test_1_rtc_contact_commit_guard() -> None:
 def test_2_midair_c2_overwrite_arc_zero_stop() -> None:
     print("\n=== [2/5] Mid-Air revision+=1 Overwrite -> C^2 Continuous Arc (ZERO Stop!) ===", flush=True)
     from async_clocks import SharedControlState, SmoothHotSwapOTG
-    from streaming_otg import OTGConfig
+    from streaming_otg import OTGConfig, SafetyEnvelope
 
     p0 = np.array([0.40, 0.00, 0.22, math.pi, 0.0, 0.0], dtype=np.float64)
     tgt_a = np.array([0.65, -0.22, 0.22, math.pi, 0.0, 0.0], dtype=np.float64)
     tgt_b = np.array([0.65, +0.24, 0.22, math.pi, 0.0, 0.0], dtype=np.float64)
 
     state = SharedControlState(p0)
-    otg = SmoothHotSwapOTG(OTGConfig(v_max=0.45, a_max=2.6, j_max=35.0))
+    otg = SmoothHotSwapOTG(OTGConfig(v_max=0.45, a_max=2.6, j_max=35.0, safety=SafetyEnvelope(z_min=0.015, support_plane_valid=True)))
     otg.reset(p0)
     state.overwrite_plan([{"name": "move", "tcp_pose": tgt_a.tolist(), "gripper": 0.0, "speed": "fast"}])
 
@@ -151,7 +155,7 @@ def test_2_midair_c2_overwrite_arc_zero_stop() -> None:
     )
 
 
-async def test_3_three_clock_runtime_and_sub_ms_abort() -> None:
+async def _run_test_3_three_clock_runtime_and_sub_ms_abort() -> None:
     print("\n=== [3/5] 3-Clock Concurrent Runtime + IntentOverride + <1ms Abort ===", flush=True)
     from async_clocks import AnchorBinding, QueuedPhase, ThreeClockRuntime
 
@@ -218,7 +222,16 @@ async def test_3_three_clock_runtime_and_sub_ms_abort() -> None:
         await rt.stop()
 
 
+def test_3_three_clock_runtime_and_sub_ms_abort() -> None:
+    asyncio.run(_run_test_3_three_clock_runtime_and_sub_ms_abort())
+
+
 def test_4_pure_rgbd_roi_tracker() -> None:
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        import pytest
+        pytest.skip("requires scipy")
     print("\n=== [4/5] Pure RGB-D 160x160 ROI Anchor Tracker (Depth-Patch <10ms + /segment_roi Mock) ===", flush=True)
     from async_clocks import AnchorBinding
     from visual_perception import VisualRGBDPerception
@@ -249,6 +262,8 @@ def test_4_pure_rgbd_roi_tracker() -> None:
         "agentview_depth": depth,
         "cameras": {"third_person": {"K": K, "T_frame_cam": T_fc}},
         "support_plane_z": 0.0,
+        "support_plane_valid": True,
+        "z_table_safe": 0.015,
         "robot_tcp": [0.35, 0.0, 0.30, math.pi, 0.0, 0.0],
         "robot_link_positions": [[0.0, 0.0, 0.33], [0.35, 0.0, 0.30]],
     }
@@ -276,6 +291,9 @@ def test_4_pure_rgbd_roi_tracker() -> None:
 
 
 def test_5_live_mujoco_midflight_override_arc() -> None:
+    if os.getenv("RUN_LIVE_MUJOCO") != "1":
+        import pytest
+        pytest.skip("requires live MuJoCo + SAM3 vision server (set RUN_LIVE_MUJOCO=1)")
     if os.getenv("SKIP_LIVE_MUJOCO", "0") == "1":
         print("\n=== [5/5] Live MuJoCo Check SKIPPED (SKIP_LIVE_MUJOCO=1) ===", flush=True)
         return
@@ -334,7 +352,7 @@ def main() -> None:
     test_0_standalone_zero_sim_imports()
     test_1_rtc_contact_commit_guard()
     test_2_midair_c2_overwrite_arc_zero_stop()
-    asyncio.run(test_3_three_clock_runtime_and_sub_ms_abort())
+    test_3_three_clock_runtime_and_sub_ms_abort()
     test_4_pure_rgbd_roi_tracker()
     test_5_live_mujoco_midflight_override_arc()
     print("\n=== ALL SKYDIVE v5.0 3-CLOCK ASYNC & ROI TRACKER TESTS PASSED ===", flush=True)
@@ -355,8 +373,11 @@ def test_roi_deadband_and_freeze():
     frames, tracker = RGBDRingBuffer(), Mock()
     servo = MediumClockROIServo(ctrl, frames, tracker)
     raw = dict(tcp_pose=target, anchor_id="A")
-    for name in ("grasp", "release", "descend", "lift", "align"):
+    # #669 B2: Pre-contact approach/descend/grasp bind to anchor_id (frozen on commit_guard_active); release/lift/align do not.
+    for name in ("release", "lift", "align"):
         assert _bound_phase(dict(raw, name=name), [], 1, far, 0.3).anchor_binding is None
+    for name in ("approach", "descend", "grasp"):
+        assert _bound_phase(dict(raw, name=name), [], 1, far, 0.3).anchor_binding is not None
     phase = _bound_phase(dict(raw, name="approach"), [], 2, far, 0.3)
     ctrl.overwrite_plan([phase])
     ctrl.update_anchor = Mock(wraps=ctrl.update_anchor)

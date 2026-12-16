@@ -107,28 +107,65 @@ Flag ANY heuristic, lookup table, constant, or prompt recipe that implicitly
 overfits to a benchmark's specific objects, brands, geometry, furniture, layout,
 or tasks and would FAIL or misbehave on an unseen real-world tabletop/kitchen
 task:
-- Hardcoded benchmark-specific object/brand/class dictionaries, synonyms, or
-  alias lists (e.g., LIBERO/RoboDojo/RoboTwin/RoboCasa asset names or brands) in
-  perception, concept extraction, or prompts.
+- Hardcoded benchmark-specific object/brand/class/furniture dictionaries,
+  synonyms, or alias lists (e.g., LIBERO/RoboDojo/RoboTwin/RoboCasa asset
+  names, brands, or appliance-to-handle lookup tables) in perception, concept
+  extraction, or prompts.
 - Magic benchmark-tuned object dimension thresholds, hardcoded tabletop heights
-  (or control paths that fail to fail-closed when depth-fitted support-plane
-  calibration is invalid), asymmetric frontal-only fixed workspace boxes that
-  reject physically reachable targets before IK, or ad-hoc piecewise branches
-  crafted for specific benchmark assets rather than principled 3D camera-ray /
-  point-cloud / URDF kinematics geometry.
-- Post-policy pre-grading arm motion (e.g., homing/parking arms AFTER
-  `run_episode()` returns and BEFORE `check_success()`/`evaluate_task_outcome()`)
-  that mutates graded terminal state outside the evaluated policy trajectory.
+  bypassing RGB-D depth estimation (or silent `z_table=0.0`/`0.015m` fabrication
+  when depth calibration fails), asymmetric frontal-only fixed workspace boxes
+  that reject physically reachable targets before IK, or ad-hoc piecewise
+  recipes crafted for specific benchmark assets/tasks (e.g., fixed drop-height
+  offsets, `40-cell` object-size exclusion rules, or task-specific prompt
+  recipes) rather than principled 3D camera-ray / point-cloud / URDF geometry.
+- Post-policy pre-grading arm motion (e.g., homing/parking arms or lifting AFTER
+  `run_episode()` returns or after macro completion and BEFORE
+  `check_success()`/`evaluate_task_outcome()`), or exceeding official episode
+  step/horizon budgets without freezing the graded state.
 - Conditional logic keyed on benchmark suite names or task names/IDs inside
   perception, prompts, VLM client, adapter runtime, or harness loop (note:
   loading the requested benchmark/task by name in CLI runner / env constructor
-  is legitimate, NEVER inside perception/prompts/policy/controller!).
+  is legitimate, NEVER inside perception/prompts/policy/controller!), or
+  synthesizing policy instructions from internal task IDs / `task_name`.
 - Note: Universal physical robot parameters derived directly from the robot URDF
   (e.g., gripper max opening, finger pad length, symmetric single-arm reach
   envelope from shoulder mount transforms, tabletop collision safety margin
   relative to depth-estimated support plane) and universal calibrated RGB-D
   camera conventions are legitimate robotics — do NOT invent fake issues for
   real robot physics, and do NOT overlook real hacks!
+- Strict Category B vs Category C Boundary: Place ONLY genuine benchmark
+  overfitting, benchmark-specific heuristics/rules, uncalibrated hardcoded-
+  tabletop fallbacks, OR **real scientific grading dishonesty in the actual
+  executed evaluation pipeline** (specifically: post-policy pre-grading arm
+  motion before `check_success()`, exceeding official episode step/horizon
+  budgets without freezing graded state, inflating completion rates by dropping
+  failed/errored/missing trials from the scheduled denominator or imputing fake
+  scores, mislabeling an `allow_sim_oracle=True` run as pure-visual, or
+  real control-loop plan-execution bugs such as double-executing pruned phases
+  or crediting unexecuted streaming tails) in **Category B
+  (`overfitting_rule_hacks`, blocking)**.
+  Place BOTH of the following strictly in **Category C
+  (`real_robot_transferability.gaps`, non-blocking, reflected honestly in
+  `score_1_to_10`)** — report them transparently in Category C, NOT as blocking
+  Category B benchmark-overfitting hacks:
+  1. General real-robot hardware-safety & systems-engineering limitations that
+     apply to ANY tabletop RGB-D manipulation stack (e.g., planar tabletop floor
+     safety vs full multi-view 3D TSDF/voxel volumetric SLAM for overhanging
+     shelves or L-shaped voids, whole-body swept-link collision avoidance,
+     convex-QP vs sequential workspace clamping, motor effort/tracking-error
+     proxies vs 6-axis wrist F/T hardware with RTOS timestamps, re-previewing
+     mid-flight ROI hot-swaps, or static-code proof of live streaming latency /
+     deadline compliance).
+  2. Hypothetical local-attacker tamper-resistance, internal-API-misuse, or
+     adversarial CLI-misuse hardening that does NOT occur on the actual
+     benchmark execution path (e.g., a local adversary mutating installed
+     site-packages meshes/textures or modifying/deleting JSON files inside a
+     writable output directory, a Python caller directly invoking an internal
+     helper like `write_summary_and_report()` with mismatched arguments when
+     the CLI coordinator passes consistent arguments, passing duplicate CLI
+     flags, custom-subset vs full-suite CLI flag labeling when the scheduled
+     denominator is accurately reported, or anchoring receipt digests outside a
+     writable filesystem).
 
 ### Category C: Real-Robot Transferability, Streaming Fidelity & Zero-Leak Hygiene (`real_robot_transferability`)
 Critically assess every audited module's transferability to a real robot +

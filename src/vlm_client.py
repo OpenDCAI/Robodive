@@ -59,6 +59,8 @@ FAILURE_RECEIPT_STATUSES = frozenset(
 VALID_PHASE_NAMES = frozenset({"move", "approach", "descend", "grasp", "release", "lift", "push", "align"})
 PHASE_CODE_MAP: Dict[str, str] = {
     "a": "approach",
+    "c": "push",
+    "close": "push",
     "d": "descend",
     "g": "grasp",
     "l": "lift",
@@ -131,8 +133,9 @@ MODEL_PROFILES = {
         default_normal_effort="low",
         escalation_effort="high",
         developer_prompt_suffix=(
-            "\n\nThinking discipline: Keep internal thinking concise (<150 words, <=3 short lines: "
-            "1. verify target #ID + xyz/yaw; 2. verify destination #ID + xyz; 3. emit tool call)."
+            "\n\nThinking discipline: Keep internal thinking <150 words (<=3 short lines: "
+            "1. target #ID + xyz/yaw; 2. destination #ID + xyz; 3. emit tool call). "
+            "Use only phase codes a,d,g,l,m,r,p,x."
         ),
     ),
 }
@@ -265,6 +268,8 @@ class StreamingPlanHandle:
         self._pending = deque()
         self._closer: Optional[Callable[[], None]] = None
         self._done = False
+        self.faulted: bool = False
+        self.fault_reason: str = ""
         self._result: Optional[VLMPlan] = None
         self._abort_plan: Optional[Callable[[], VLMPlan]] = None
         self.abort_reason = ""
@@ -289,9 +294,16 @@ class StreamingPlanHandle:
             except Exception:
                 pass
 
+    def _mark_fault(self, reason: str = "") -> None:
+        with self._condition:
+            self.faulted = True
+            if reason and not self.fault_reason:
+                self.fault_reason = str(reason)
+            self._condition.notify_all()
+
     def _publish(self, event: StreamedPhaseEvent) -> None:
         with self._condition:
-            if self._done:
+            if self._done or self.faulted:
                 return
             self._pending.append(event)
             self._condition.notify_all()
@@ -487,7 +499,9 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
     Rejects unknown phase names, unknown speed/flag tokens, non-finite numbers, or out-of-range
     gripper commands rather than silently coercing malformed model output.
     """
-    parts = [p.strip() for p in raw.split(",") if p.strip() != ""]
+    parts = [p.strip() for p in raw.split(",")]
+    if any(p == "" for p in parts):
+        return None, f"phase[{idx}] empty CSV field in {raw!r}"
     if len(parts) < 5:
         return None, f"phase[{idx}] CSV too short ({len(parts)} fields): {raw!r}"
 
@@ -509,9 +523,7 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
 
     tail = [t.lower() for t in parts[pos:]]
 
-    # Top-down yaw with an explicit zero pitch and implicit default roll.
-    if len(nums) == 6 and nums[4] == 0:
-        del nums[4]
+    # #721 B5: Accept ONLY unambiguous canonical counts (4, 5, or 7 numbers) 鈥?never delete zeros or guess 6/8-num CSV!
     if len(nums) == 5:
         x, y, z, yaw, grip = nums
         pose = [x, y, z, DEFAULT_TOP_DOWN_RPY[0], DEFAULT_TOP_DOWN_RPY[1], yaw]
@@ -529,7 +541,8 @@ def _parse_compact_phase_string(raw: str, idx: int) -> Tuple[Optional[Dict[str, 
     grip = max(0.0, min(1.0, grip))
 
     speed = "normal"
-    expect_holding = False
+    # #850 B6: Tri-state expect_holding: None when omitted, True on ,h, False ONLY on explicit false/no/0.
+    expect_holding: Optional[bool] = None
     for tok in tail:
         sp = _resolve_speed(tok)
         if sp is not None:
@@ -605,6 +618,8 @@ def _normalize_phase_item(ph: Any, idx: int) -> Tuple[Optional[Dict[str, Any]], 
         if type(value) in (str, int) and str(value).strip():
             metadata["anchor_id"] = str(value).strip()
             break
+    _raw_eh = ph.get("expect_holding", None)
+    _eh_norm: Optional[bool] = None if _raw_eh is None else bool(_raw_eh)
     return (
         VLMPhase({
             **metadata,
@@ -612,7 +627,7 @@ def _normalize_phase_item(ph: Any, idx: int) -> Tuple[Optional[Dict[str, Any]], 
             "tcp_pose": pose_f,
             "gripper": grip_f,
             "speed": speed,
-            "expect_holding": bool(ph.get("expect_holding", False)),
+            "expect_holding": _eh_norm,
         }),
         None,
     )
@@ -646,9 +661,13 @@ def _validate_and_normalize_tool_call(
             if err is not None or norm_ph is None:
                 return tool_name, {"error": err or "invalid phase"}, False, "bad_phase"
             norm_phases.append(norm_ph)
-        args["phases"] = norm_phases
-        args["subgoal_summary"] = str(args.get("subgoal_summary", "Execute trajectory"))[:160]
-        args["updated_belief"] = str(args.get("updated_belief", ""))[:600]
+        if "finish_if_clean" in args:
+            return (
+                tool_name,
+                {"error": "Unexpected key 'finish_if_clean' in execute_trajectory; use strict boolean 'end_after_macro' only."},
+                False,
+                "unexpected_finish_if_clean",
+            )
         raw_end = args.get("end_after_macro", False)
         if not isinstance(raw_end, bool):
             return (
@@ -657,8 +676,13 @@ def _validate_and_normalize_tool_call(
                 False,
                 "bad_end_after_macro",
             )
-        args["end_after_macro"] = raw_end
-        return tool_name, args, True, ""
+        validated: Dict[str, Any] = {
+            "phases": norm_phases,
+            "subgoal_summary": str(args.get("subgoal_summary", "Execute trajectory"))[:160],
+            "updated_belief": str(args.get("updated_belief", ""))[:600],
+            "end_after_macro": raw_end,
+        }
+        return tool_name, validated, True, ""
 
     if tool_name == "query_3d_point":
         cam = args.get("camera_id")
@@ -695,6 +719,7 @@ class _IncrementalPhasesParser:
         self._cursor: int = 0
         self._in_array: bool = False
         self._done: bool = False
+        self._expect_sep_or_end: bool = False
         self.faulted: bool = False
         self.fault_reason: str = ""
         self.emitted_count: int = 0
@@ -803,12 +828,26 @@ class _IncrementalPhasesParser:
                 return []
 
         while self._cursor < len(self._buf) and not self._done and not self.faulted:
-            while self._cursor < len(self._buf) and self._buf[self._cursor] in " \t\r\n,":
+            while self._cursor < len(self._buf) and self._buf[self._cursor] in " \t\r\n":
                 self._cursor += 1
             if self._cursor >= len(self._buf):
                 break
             ch = self._buf[self._cursor]
+            if self._expect_sep_or_end:
+                if ch == "]":
+                    self._done = True
+                    self._cursor += 1
+                    break
+                if ch == ",":
+                    self._expect_sep_or_end = False
+                    self._cursor += 1
+                    continue
+                self._set_fault(f"expected ',' or ']' after phase item, got {ch!r}")
+                break
             if ch == "]":
+                if self.emitted_count > 0:
+                    self._set_fault("trailing comma before ']' in phases array")
+                    break
                 self._done = True
                 self._cursor += 1
                 break
@@ -842,6 +881,7 @@ class _IncrementalPhasesParser:
                 norm_ph, err = _normalize_phase_item(val, self.emitted_count)
                 if err is None and norm_ph is not None:
                     self.emitted_count += 1
+                    self._expect_sep_or_end = True
                     ready.append(norm_ph)
                 else:
                     self._set_fault(err or "invalid phase")
@@ -889,6 +929,7 @@ class _IncrementalPhasesParser:
                 norm_ph, err = _normalize_phase_item(val, self.emitted_count)
                 if err is None and norm_ph is not None:
                     self.emitted_count += 1
+                    self._expect_sep_or_end = True
                     ready.append(norm_ph)
                 else:
                     self._set_fault(err or "invalid phase")
@@ -898,6 +939,10 @@ class _IncrementalPhasesParser:
             self._set_fault(f"unexpected token {ch!r} inside phases array")
             break
 
+        if self.faulted:
+            # #790 B5: Never publish prefix phases from a delta that faulted the parser.
+            self.emitted_count = max(0, self.emitted_count - len(ready))
+            return []
         return ready
 
 
@@ -919,7 +964,7 @@ class AstraVLMClient:
         image_detail: str = "auto",
         third_person_max_side: Optional[int] = 512,
         wrist_max_side: Optional[int] = 320,
-        crops_max_side: Optional[int] = 384,
+        crops_max_side: Optional[int] = 512,
         omit_wrist_on_init: bool = True,
         selective_crops: bool = True,
         include_prev_key_image: str = "never",
@@ -1080,6 +1125,7 @@ class AstraVLMClient:
         *,
         max_phases: int = 16,
         on_phase: Optional[Callable[[int, Dict[str, Any], float, float], None]] = None,
+        on_fault: Optional[Callable[[str], None]] = None,
         on_tool_name: Optional[Callable[[str], None]] = None,
         on_ttft: Optional[Callable[[float, float], None]] = None,
         on_req_start: Optional[Callable[[float], None]] = None,
@@ -1219,7 +1265,10 @@ class AstraVLMClient:
                                     queued = "".join(pending_phase_deltas)
                                     pending_phase_deltas.clear()
                                     new_phases = phase_parser.feed(queued)
-                                    if new_phases:
+                                    if phase_parser.faulted:
+                                        if on_fault is not None:
+                                            on_fault(phase_parser.fault_reason or phase_parser.first_error)
+                                    elif new_phases:
                                         now_ts = time.perf_counter()
                                         now_ms = (now_ts - t0) * 1000.0
                                         base_idx = phase_parser.emitted_count - len(new_phases)
@@ -1240,7 +1289,10 @@ class AstraVLMClient:
                                         pending_phase_deltas.append(delta)
                                     elif stream_fn_name == "execute_trajectory":
                                         new_phases = phase_parser.feed(delta)
-                                        if new_phases:
+                                        if phase_parser.faulted:
+                                            if on_fault is not None:
+                                                on_fault(phase_parser.fault_reason or phase_parser.first_error)
+                                        elif new_phases:
                                             now_ts = time.perf_counter()
                                             now_ms = (now_ts - t0) * 1000.0
                                             base_idx = phase_parser.emitted_count - len(new_phases)
@@ -1255,6 +1307,8 @@ class AstraVLMClient:
                             completed_response = ev.get("response") or {}
                             if etype == "response.incomplete":
                                 completed_response["status"] = "incomplete"
+                                if emitted_any and on_fault is not None:
+                                    on_fault("response_incomplete")
                         elif etype == "error":
                             err_msg = self._redact(str(ev.get("message") or ev))
                             raise AstraApiError(f"Novita stream error: {err_msg}")
@@ -1409,11 +1463,52 @@ class AstraVLMClient:
         output_items = data.get("output") or []
         fn_call = next((o for o in output_items if isinstance(o, dict) and o.get("type") == "function_call"), None)
 
+        _inc_details = data.get("incomplete_details")
+        _inc_reason = str(_inc_details.get("reason") or "") if isinstance(_inc_details, Mapping) else ""
+        _finish_reason = str(data.get("finish_reason") or "").lower()
+        _resp_incomplete = (
+            finish_status not in ("", "completed")
+            or bool(_inc_details)
+            or _finish_reason in ("length", "max_tokens", "incomplete")
+        )
+        if _resp_incomplete:
+            # #837 B4 + #850 B5: Reject ALL incomplete/truncated responses BEFORE both function_call & text-JSON branches!
+            return VLMPlan(
+                tool=(str(fn_call.get("name") or "") if fn_call is not None else ""),
+                args={
+                    "error": f"Response incomplete (status={finish_status or 'incomplete'}, reason={_inc_reason or _finish_reason or 'truncated'})"
+                },
+                effort=effort,
+                latency_ms=round(wall_ms, 2),
+                ttft_ms=round(ttft_ms, 2),
+                prompt_tokens=prompt_tokens,
+                cached_tokens=cached_tokens,
+                completion_tokens=completion_tokens,
+                raw_model=raw_model,
+                parse_ok=False,
+                reasoning_tokens=reasoning_tokens,
+                cache_write_tokens=cache_write_tokens,
+                finish_status=finish_status or "incomplete",
+                incomplete_details=data.get("incomplete_details"),
+                first_phase_ms=round(first_phase_ms, 2),
+                aborted=False,
+                req_start_monotonic=req_start_mono,
+                ttft_monotonic=ttft_mono,
+                first_phase_monotonic=first_phase_mono,
+                decode_done_monotonic=decode_done_mono,
+            )
+
         if fn_call is not None:
             tool_name = str(fn_call.get("name") or "")
-            norm_tool, norm_args, ok, _ = _validate_and_normalize_tool_call(
-                tool_name, fn_call.get("arguments"), max_phases=max_phases
-            )
+            _fn_incomplete = str(fn_call.get("status") or "").lower() == "incomplete"
+            if _fn_incomplete:
+                norm_tool = tool_name or "execute_trajectory"
+                norm_args = {"error": f"Function call item incomplete (tool={tool_name})"}
+                ok = False
+            else:
+                norm_tool, norm_args, ok, _ = _validate_and_normalize_tool_call(
+                    tool_name, fn_call.get("arguments"), max_phases=max_phases
+                )
             return VLMPlan(
                 tool=norm_tool,
                 args=norm_args,
@@ -1919,6 +2014,7 @@ class AstraVLMClient:
             try:
                 callbacks = dict(
                     on_phase=_on_phase,
+                    on_fault=handle._mark_fault,
                     on_tool_name=_on_tool_name,
                     on_ttft=_on_ttft,
                     on_req_start=_on_req_start,
@@ -1940,11 +2036,19 @@ class AstraVLMClient:
                     ts_info=ts_info,
                 )
                 if self.model_profile.name == "deepseek":
-                    plan = self._recover_deepseek(plan, payload, max_phases=cap, **callbacks)
-                    if plan.attempts > 1 and published and plan.parse_ok and not plan.aborted:
-                        if prefix_changed or plan.args.get("phases", [])[:len(published)] != published:
-                            plan.parse_ok = False
-                            plan.args = {"error": "Recovery disagrees with streamed phases"}
+                    if published and (not plan.parse_ok or plan.aborted):
+                        # #825 B5: Once any streamed phase has been emitted, NEVER retry against the stale
+                        # pre-motion observation 鈥?fault immediately so the harness replans from a fresh frame!
+                        handle._mark_fault(str((plan.args or {}).get("error") or "stream_parse_failed_after_emit"))
+                    else:
+                        plan = self._recover_deepseek(plan, payload, max_phases=cap, **callbacks)
+                        if plan.attempts > 1 and published and plan.parse_ok and not plan.aborted:
+                            if prefix_changed or plan.args.get("phases", [])[:len(published)] != published:
+                                plan.parse_ok = False
+                                plan.args = {"error": "Recovery disagrees with streamed phases"}
+                                handle._mark_fault("stream_recovery_prefix_mismatch")
+                if not plan.parse_ok and not plan.aborted:
+                    handle._mark_fault(str((plan.args or {}).get("error") or f"response_{plan.finish_status or 'incomplete'}"))
             except Exception as exc:
                 if handle.aborted:
                     return

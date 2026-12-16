@@ -1,0 +1,18 @@
+{
+  "benchmark": "Base LIBERO (libero_spatial)",
+  "title": "Mid-Air Human Intent Override (3-Clock Full-Duplex Async)",
+  "allow_sim_oracle": false,
+  "initial_instruction": "pick up the black bowl between the plate and the ramekin and place it on the wooden cabinet",
+  "override_instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+  "env_success": true,
+  "fast_hz_avg": 40.35,
+  "medium_hz_avg": 0.94,
+  "queue_revisions": 47,
+  "intent_overrides": 1,
+  "stream_abort_ms": [
+    1.248
+  ],
+  "min_turn_speed_mps": 0.0728,
+  "inter_turn_speed_zero_stop": false,
+  "preview_gif": "outputs/demos/demo_intent_override.gif"
+}

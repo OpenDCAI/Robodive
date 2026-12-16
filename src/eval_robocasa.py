@@ -32,6 +32,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -59,10 +60,18 @@ _POLICY_ALLOWED_ATTRS = frozenset({
     "frame_id",
     "control_freq",
     "control_dt",
+    "horizon",
+    "horizon_reached",
     "z_table_safe",
+    "countertop_z_safe",
+    "workspace_z_min",
+    "mobile_base_active",
     "empty_grasp_width",
+    "max_gripper_width",
+    "max_gripper_width_m",
     "shoulder_pos_frame",
     "max_arm_reach_m",
+    "max_reach_m",
     "effective_reach_m",
     "min_base_radius_m",
     "workspace_x_bounds",
@@ -76,6 +85,7 @@ _POLICY_ALLOWED_ATTRS = frozenset({
     "support_plane_xy_extent_m",
     "task_instruction",
     "tcp_pose",
+    "ready_pose_tcp",
     "agentview_w",
     "agentview_h",
     "wrist_w",
@@ -97,11 +107,19 @@ _POLICY_ALLOWED_METHODS = frozenset({
     "get_robot_link_positions",
     "get_safety_envelope",
     "check_ik_reachable",
+    "resolve_reachable_pose",
     "gateway_preview",
     "interpolate_40hz",
     "step_controller",
 })
 
+
+_POLICY_THREAD_SAFE_READONLY_METHODS = frozenset({
+    "check_ik_reachable",
+    "project_3d_to_agentview",
+    "get_camera_matrices",
+    "get_robot_link_positions",
+})
 
 _POLICY_FORBIDDEN_ATTRS = frozenset({
     "check_success",
@@ -117,40 +135,124 @@ _POLICY_FORBIDDEN_ATTRS = frozenset({
 })
 
 
-class _PolicyEnvFacade:
-    """Strict allowlist sensor/actuator facade encapsulating the underlying env inside a closure.
+import weakref
 
-    All exposed methods are thin plain closure functions (no raw bound methods exposing `.__self__`)
-    and NumPy array attributes are returned as defensive copies so zero live `env` references leak.
+_FACADE_REVOKERS: "weakref.WeakKeyDictionary[Any, Callable[[float], None]]" = weakref.WeakKeyDictionary()
+
+
+class _PolicyEnvFacade:
+    """Cooperative in-process Python API allowlist facade restricting policy access to sensor/actuator methods.
+
+    Exposes only allowlisted sensor/actuator wrappers and defensive copies of NumPy array attributes while
+    blocking grader/backend attributes (`check_success`, `_backend`, `sim`, etc.) from normal attribute
+    lookup. Revoked immediately via `revoke_policy_facade()` upon `run_episode()` return so no post-return
+    actuation can occur before external grading. This is an in-process API boundary rather than OS-process
+    memory isolation against `__closure__` introspection.
     """
 
-    __slots__ = ("_dispatch",)
+    __slots__ = ("_dispatch", "__weakref__")
 
     def __init__(self, env: Any) -> None:
+        owner_thread = threading.main_thread()
+        state_lock = threading.Lock()
+        call_lock = threading.RLock()
+        revoked = [False]
+        in_flight = [0]
         wrapped_methods: Dict[str, Callable[..., Any]] = {}
         for mname in _POLICY_ALLOWED_METHODS:
-            def _make_wrapper(attr_name: str) -> Callable[..., Any]:
+            allow_bg = mname in _POLICY_THREAD_SAFE_READONLY_METHODS
+
+            def _make_wrapper(attr_name: str, bg_ok: bool) -> Callable[..., Any]:
                 def _wrapped(*args: Any, **kwargs: Any) -> Any:
-                    return getattr(env, attr_name)(*args, **kwargs)
+                    if not bg_ok and threading.current_thread() is not owner_thread:
+                        raise RuntimeError(
+                            f"env_access_from_non_main_thread: '{attr_name}' is restricted to the main thread."
+                        )
+                    with state_lock:
+                        if revoked[0]:
+                            raise RuntimeError(
+                                f"_PolicyEnvFacade has been revoked after policy return (blocked '{attr_name}')."
+                            )
+                        in_flight[0] += 1
+                    try:
+                        with call_lock:
+                            with state_lock:
+                                if revoked[0]:
+                                    raise RuntimeError(
+                                        f"_PolicyEnvFacade has been revoked after policy return (blocked '{attr_name}')."
+                                    )
+                            return getattr(env, attr_name)(*args, **kwargs)
+                    finally:
+                        with state_lock:
+                            in_flight[0] -= 1
+
                 _wrapped.__name__ = attr_name
                 return _wrapped
-            wrapped_methods[mname] = _make_wrapper(mname)
+
+            wrapped_methods[mname] = _make_wrapper(mname, allow_bg)
 
         def _dispatch(name: str) -> Any:
+            with state_lock:
+                if revoked[0]:
+                    raise RuntimeError(
+                        f"_PolicyEnvFacade has been revoked after policy return (blocked '{name}')."
+                    )
             if name in wrapped_methods:
                 return wrapped_methods[name]
             if name in _POLICY_ALLOWED_ATTRS:
-                val = getattr(env, name)
+                with call_lock:
+                    with state_lock:
+                        if revoked[0]:
+                            raise RuntimeError(
+                                f"_PolicyEnvFacade has been revoked after policy return (blocked '{name}')."
+                            )
+                    val = getattr(env, name)
                 if hasattr(val, "copy") and callable(val.copy):
                     return val.copy()
                 return val
-            if name in _POLICY_FORBIDDEN_ATTRS or name.startswith("_") or hasattr(env, name):
+            if name in _POLICY_FORBIDDEN_ATTRS or name.startswith("_"):
                 raise PermissionError(
                     f"Policy access to '{name}' is forbidden by _PolicyEnvFacade (strict zero-oracle boundary)."
                 )
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
 
+        def _revoke(drain_timeout_s: float = 0.0) -> None:
+            steps_before = getattr(env, "_sim_steps_total", None)
+            with state_lock:
+                revoked[0] = True
+                active = in_flight[0]
+            if active > 0 and float(drain_timeout_s) > 0.0:
+                deadline = time.monotonic() + float(drain_timeout_s)
+                while time.monotonic() < deadline:
+                    with state_lock:
+                        active = in_flight[0]
+                    if active == 0:
+                        break
+                    time.sleep(0.015)
+            if active > 0:
+                raise RuntimeError(
+                    f"_PolicyEnvFacade revoked with {active} in-flight env call(s); failing episode closed."
+                )
+            if not call_lock.acquire(blocking=False):
+                raise RuntimeError(
+                    "_PolicyEnvFacade call lock still held at revocation; failing episode closed."
+                )
+            try:
+                with state_lock:
+                    if in_flight[0] > 0:
+                        raise RuntimeError(
+                            f"_PolicyEnvFacade detected {in_flight[0]} in-flight env call(s) after revocation."
+                        )
+                steps_after = getattr(env, "_sim_steps_total", None)
+                if steps_before is not None and steps_after != steps_before:
+                    raise RuntimeError(
+                        f"_PolicyEnvFacade detected simulator mutation during revocation drain ({steps_before} -> {steps_after})."
+                    )
+            finally:
+                call_lock.release()
+
         object.__setattr__(self, "_dispatch", _dispatch)
+        _FACADE_REVOKERS[self] = _revoke
 
     def __getattr__(self, name: str) -> Any:
         dispatch: Callable[[str], Any] = object.__getattribute__(self, "_dispatch")
@@ -158,6 +260,18 @@ class _PolicyEnvFacade:
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise PermissionError("_PolicyEnvFacade is read-only.")
+
+
+def revoke_policy_facade(facade: _PolicyEnvFacade, drain_timeout_s: float = 0.0) -> None:
+    """Immediately revoke a `_PolicyEnvFacade` so no further sensor/actuator calls succeed post-return.
+
+    When `drain_timeout_s > 0`, blocks new calls immediately (`revoked=True`) and allows up to
+    `drain_timeout_s` for an already-cancelled read-only worker thread to exit cleanly, still
+    failing closed if any call remains active, holds the call lock, or mutates simulator steps.
+    """
+    rev = _FACADE_REVOKERS.pop(facade, None)
+    if rev is not None:
+        rev(float(max(0.0, drain_timeout_s)))
 
 
 # ---------------------------------------------------------------------------
@@ -181,49 +295,321 @@ def sanitize_artifact_text(text: str, max_len: int = 240) -> str:
     return out[:max_len]
 
 
+def _installed_pkg_version(pkg_name: str) -> str:
+    try:
+        import importlib.metadata as _im
+
+        return str(_im.version(pkg_name))
+    except Exception:
+        return "unavailable"
+
+
+_EXTERNAL_HASH_EXTENSIONS = frozenset({".py", ".yaml", ".yml", ".json", ".xml"})
+_EXTERNAL_HASH_PRUNE_DIRS = frozenset({"__pycache__", ".git"})
+
+
+def _hash_external_repo_checkout(pkg_name: str) -> str:
+    """Walk and SHA-256 hash ALL *.py, *.yaml, *.yml, *.json, *.xml files under installed `pkg_name`."""
+    from concurrent.futures import ThreadPoolExecutor
+    import importlib.util
+
+    h = hashlib.sha256()
+    h.update(pkg_name.encode("utf-8"))
+    h.update(_installed_pkg_version(pkg_name).encode("utf-8"))
+    spec = importlib.util.find_spec(pkg_name)
+    if spec is None or not spec.origin:
+        h.update(b":NO_SPEC")
+        return h.hexdigest()[:16]
+    pkg_dir = Path(spec.origin).resolve().parent
+    repo_root = pkg_dir.parent
+    git_dir = repo_root / ".git"
+    head_file = git_dir / "HEAD"
+    if head_file.is_file():
+        head_txt = head_file.read_text(encoding="utf-8", errors="replace").strip()
+        h.update(b":GIT_HEAD:")
+        h.update(head_txt.encode("utf-8"))
+        if head_txt.startswith("ref:"):
+            ref_path = git_dir / head_txt.split(":", 1)[1].strip()
+            if ref_path.is_file():
+                h.update(b":GIT_REF:")
+                h.update(ref_path.read_bytes())
+    entries: List[Tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(pkg_dir):
+        dirnames[:] = sorted(d for d in dirnames if d not in _EXTERNAL_HASH_PRUNE_DIRS)
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in _EXTERNAL_HASH_EXTENSIONS:
+                continue
+            fpath = cur / fname
+            rel = fpath.relative_to(pkg_dir).as_posix()
+            entries.append((rel, fpath))
+    entries.sort(key=lambda item: item[0])
+    paths_only = [p for _, p in entries]
+    if len(paths_only) > 64:
+        with ThreadPoolExecutor(max_workers=32) as pool:
+            blobs = list(pool.map(Path.read_bytes, paths_only))
+    else:
+        blobs = [p.read_bytes() for p in paths_only]
+    for (rel, _), data in zip(entries, blobs):
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(data)
+    h.update(f":COUNT={len(entries)}".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+_VISION_IDENTITY_KEYS = (
+    "status",
+    "ok",
+    "ready",
+    "model",
+    "model_name",
+    "model_id",
+    "checkpoint",
+    "weights_sha256",
+    "config_sha256",
+    "server_code_sha256",
+    "version",
+    "backend",
+    "dtype",
+    "roi_input_size",
+    "roi_cuda_graph",
+    "vision_model",
+    "service",
+)
+
+_VISION_REQUIRED_ATTESTATION_KEYS = (
+    "model",
+    "dtype",
+    "roi_input_size",
+    "roi_cuda_graph",
+    "weights_sha256",
+    "config_sha256",
+    "server_code_sha256",
+)
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def compute_local_vision_server_sha256() -> str:
+    """Compute exact 64-hex SHA-256 of the repository's `src/vision_server.py`."""
+    vs_path = ROOT_DIR / "src" / "vision_server.py"
+    if not vs_path.is_file():
+        raise FileNotFoundError(
+            "Repository src/vision_server.py is missing; cannot verify vision server_code_sha256."
+        )
+    return hashlib.sha256(vs_path.read_bytes()).hexdigest()
+
+
+def probe_vision_health_identity(
+    url: str,
+    timeout_s: float = 4.0,
+    expected_server_code_sha256: Optional[str] = None,
+    expected_weights_sha256: Optional[str] = None,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Probe vision `/health`, verify strict 64-hex digests & repo `vision_server.py` match, and raw-hash `identity_sha256`.
+
+    Requires HTTP 200, JSON object, `ok is True`, `ready is True`, strict types on all 7 required
+    fields (`model`/`dtype`: non-empty str; `roi_input_size`: positive non-bool int; `roi_cuda_graph`:
+    bool; `weights_sha256`/`config_sha256`/`server_code_sha256`: 64-hex SHA-256), and exact match of
+    `server_code_sha256` against the local repository `src/vision_server.py` (plus optional weight pin).
+    Computes `identity_sha256` from RAW unredacted fields before sanitizing persisted strings.
+    """
+    import urllib.request
+
+    exp_code_sha = (
+        str(expected_server_code_sha256).strip().lower()
+        if expected_server_code_sha256 is not None
+        else compute_local_vision_server_sha256().lower()
+    )
+    if not _SHA256_HEX_RE.fullmatch(exp_code_sha):
+        return False, {"status": "invalid_expected_server_code_sha256"}
+    exp_weights_sha = str(expected_weights_sha256 or "").strip().lower()
+    if exp_weights_sha and not _SHA256_HEX_RE.fullmatch(exp_weights_sha):
+        return False, {"status": "invalid_expected_weights_sha256"}
+
+    health_url = url.rstrip("/") + "/health"
+    try:
+        req = urllib.request.Request(health_url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if int(resp.status) != 200:
+                return False, {"status": f"http_{int(resp.status)}"}
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except Exception:
+                return False, {"status": "invalid_health_payload"}
+            if not isinstance(data, dict):
+                return False, {"status": "invalid_health_payload"}
+            if data.get("ok") is not True or data.get("ready") is not True:
+                return False, {"status": "not_ready"}
+            invalid_keys: List[str] = []
+            for k in _VISION_REQUIRED_ATTESTATION_KEYS:
+                if k not in data or data[k] is None:
+                    invalid_keys.append(k)
+                    continue
+                val = data[k]
+                if k == "roi_input_size":
+                    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                        invalid_keys.append(k)
+                elif k == "roi_cuda_graph":
+                    if not isinstance(val, bool):
+                        invalid_keys.append(k)
+                elif k in ("weights_sha256", "config_sha256", "server_code_sha256"):
+                    if not isinstance(val, str) or not _SHA256_HEX_RE.fullmatch(val.strip()):
+                        invalid_keys.append(k)
+                else:
+                    if not isinstance(val, str) or val.strip() == "":
+                        invalid_keys.append(k)
+            if invalid_keys:
+                return False, {"status": "missing_or_invalid_vision_identity", "missing_keys": invalid_keys}
+
+            if str(data["server_code_sha256"]).strip().lower() != exp_code_sha:
+                return False, {"status": "server_code_sha256_mismatch"}
+            if exp_weights_sha and str(data["weights_sha256"]).strip().lower() != exp_weights_sha:
+                return False, {"status": "weights_sha256_mismatch"}
+
+            raw_canonical: Dict[str, Any] = {}
+            sanitized_ident: Dict[str, Any] = {}
+            for k in _VISION_IDENTITY_KEYS:
+                if k in data and data[k] is not None:
+                    val = data[k]
+                    raw_canonical[k] = val
+                    sanitized_ident[k] = (
+                        sanitize_artifact_text(str(val), max_len=120) if isinstance(val, str) else val
+                    )
+            identity_sha256 = hashlib.sha256(
+                json.dumps(raw_canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            sanitized_ident["identity_sha256"] = identity_sha256
+            sanitized_ident["attestation_level"] = (
+                "server_code_verified_weights_pinned"
+                if exp_weights_sha
+                else "server_code_verified_self_reported_weights"
+            )
+            sanitized_ident.setdefault("status", "ok")
+            return True, sanitized_ident
+    except Exception:
+        return False, {"status": "unreachable"}
+
+
+_CORE_RUNTIME_FILES = (
+    "src/robocasa_env.py",
+    "src/eval_robocasa.py",
+    "src/harness_loop.py",
+    "src/streaming_otg.py",
+    "src/fast_controller.py",
+    "src/async_clocks.py",
+    "src/prompts.py",
+    "src/visual_perception.py",
+    "src/vlm_client.py",
+    "src/vision_server.py",
+    "src/vlm_tools.json",
+    "src/hud_renderer.py",
+)
+
+
 def compute_run_fingerprint(run_meta: Dict[str, Any]) -> str:
-    """Deterministic SHA-256 fingerprint of effective benchmark configuration & core adapter files."""
+    """Deterministic SHA-256 fingerprint of config, vision attestation, FULL external trees & ALL core files."""
     h = hashlib.sha256()
     stable_keys = (
         "benchmark",
+        "mode",
+        "diagnostic_only",
+        "conditions",
+        "effective_loop_modes",
+        "scheduled_jobs",
         "loop_mode",
+        "perception_mode",
         "model",
         "robots",
         "env_split",
+        "task_split",
+        "schedule_scope",
+        "seed_base",
         "obj_registries",
         "generative_textures",
         "primary_camera",
         "secondary_camera",
         "wrist_camera",
         "enable_mobile_base",
+        "disable_midflight_hotswap",
         "max_turns",
         "max_tokens",
+        "max_episode_s",
         "otg_v_max",
         "otg_a_max",
         "otg_j_max",
+        "record_videos",
+        "expected_vision_weights_sha256",
+        "vision_identity_sha256",
+        "vision_identity",
     )
     payload = {k: run_meta.get(k) for k in stable_keys}
+    payload["mujoco_version"] = _installed_pkg_version("mujoco")
+    payload["robocasa_version"] = _installed_pkg_version("robocasa")
+    payload["robosuite_version"] = _installed_pkg_version("robosuite")
+    payload["external_robocasa_sha"] = _hash_external_repo_checkout("robocasa")
+    payload["external_robosuite_sha"] = _hash_external_repo_checkout("robosuite")
     h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
-    for rel in ("src/robocasa_env.py", "src/eval_robocasa.py"):
+    for rel in _CORE_RUNTIME_FILES:
         fpath = ROOT_DIR / rel
+        h.update(rel.encode("utf-8"))
         if fpath.is_file():
+            h.update(b":PRESENT:")
             h.update(fpath.read_bytes())
+        else:
+            h.update(b":ABSENT:")
     return h.hexdigest()[:16]
 
 
 # ---------------------------------------------------------------------------
-# Harness Config Builder (100% Unified Skydive Core)
+# Harness Config Builder (100% Unified Skydive Core · Strict Condition Allowlist)
 # ---------------------------------------------------------------------------
+_KNOWN_CONDITIONS = frozenset({
+    "A0_single_move_legacy",
+    "A0_baseline_single_move",
+    "A1_multimove_4phase",
+    "A1_multimove_3d",
+    "A2_skydive_rua_full",
+    "B1_skydive_v4_streaming",
+    "B2_skydive_v5_async",
+})
+
+
+def resolve_effective_loop_mode(condition: str, requested_loop_mode: str = "streaming_v4") -> str:
+    """Bind each evaluation condition to an explicit, unambiguous effective loop mode."""
+    name = str(condition).strip()
+    if name not in _KNOWN_CONDITIONS:
+        raise ValueError(
+            f"Unknown RoboCasa evaluation condition {condition!r}; "
+            f"expected one of {sorted(_KNOWN_CONDITIONS)}."
+        )
+    if name == "B2_skydive_v5_async":
+        return "async_3clock"
+    if name in (
+        "A0_single_move_legacy",
+        "A0_baseline_single_move",
+        "A1_multimove_4phase",
+        "A1_multimove_3d",
+        "B1_skydive_v4_streaming",
+    ):
+        return "streaming_v4"
+    req = str(requested_loop_mode).strip().lower()
+    return "async_3clock" if req in ("async_3clock", "3clock", "v5_async_3clock") else "streaming_v4"
+
+
 def _make_harness_config(**kwargs: Any) -> Any:
     from harness_loop import HarnessConfig
 
     valid = set(inspect.signature(HarnessConfig).parameters.keys())
-    required_caps = ("enable_streaming_liftoff", "enable_otg_servo", "enable_preview", "enable_watchdog")
-    for cap in required_caps:
-        if cap in kwargs and kwargs[cap] and cap not in valid:
-            raise RuntimeError(f"Unified HarnessConfig missing required capability '{cap}'.")
-    filtered = {k: v for k, v in kwargs.items() if k in valid}
-    return HarnessConfig(**filtered)
+    unsupported = sorted(k for k in kwargs if k not in valid)
+    if unsupported:
+        raise TypeError(
+            f"Unified HarnessConfig does not support required parameter(s): {unsupported}; "
+            "refusing to silently drop configuration fields."
+        )
+    return HarnessConfig(**kwargs)
 
 
 def build_robocasa_harness_config(
@@ -237,16 +623,29 @@ def build_robocasa_harness_config(
     otg_v_max: float = 0.45,
     otg_a_max: float = 2.60,
     otg_j_max: float = 38.0,
+    max_sim_steps: Optional[int] = None,
+    max_episode_s: float = 240.0,
 ) -> Any:
-    """Build unified `HarnessConfig` bound to the backend's actual control period `control_dt_s`."""
+    """Build unified `HarnessConfig` bound to condition's effective loop mode and official `max_sim_steps`."""
     name = str(condition).strip()
-    use_async_3clock = str(loop_mode).strip().lower() in ("async_3clock", "3clock", "v5_async_3clock")
+    eff_loop = resolve_effective_loop_mode(name, loop_mode)
+    use_async_3clock = eff_loop == "async_3clock"
+    horizon_kwargs: Dict[str, Any] = {}
+    if max_sim_steps is not None:
+        if isinstance(max_sim_steps, bool) or int(max_sim_steps) <= 0:
+            raise ValueError(f"max_sim_steps must be a positive integer, got {max_sim_steps!r}.")
+        horizon_kwargs["max_sim_steps"] = int(max_sim_steps)
+        horizon_kwargs["enforce_horizon"] = True
+    async_kwargs: Dict[str, Any] = {}
+    if use_async_3clock:
+        async_kwargs["async_max_episode_s"] = float(max(30.0, float(max_episode_s)))
+        async_kwargs["async_max_vlm_calls"] = int(max(1, int(max_turns)))
 
     if name in ("A0_single_move_legacy", "A0_baseline_single_move"):
         return _make_harness_config(
             max_turns=max_turns,
-            enable_preview=True,  # hardware admission stays active across all ablations
-            enable_watchdog=True,  # protective watchdog stays active across all ablations
+            enable_preview=True,
+            enable_watchdog=True,
             enable_escalation=False,
             enable_lookahead=False,
             enable_active_3d=False,
@@ -259,6 +658,7 @@ def build_robocasa_harness_config(
             otg_dt=float(control_dt_s),
             force_effort="low",
             verbose=verbose,
+            **horizon_kwargs,
         )
 
     if name in ("A1_multimove_4phase", "A1_multimove_3d"):
@@ -278,6 +678,7 @@ def build_robocasa_harness_config(
             otg_dt=float(control_dt_s),
             force_effort="low",
             verbose=verbose,
+            **horizon_kwargs,
         )
 
     return _make_harness_config(
@@ -300,6 +701,8 @@ def build_robocasa_harness_config(
         otg_phase_timeout_s=5.0,
         force_effort=None,
         verbose=verbose,
+        **horizon_kwargs,
+        **async_kwargs,
     )
 
 
@@ -396,15 +799,8 @@ def resolve_vision_endpoint_for_slot(gpu_slot: int, base_port: int, override_url
 
 
 def check_vision_url(url: str, timeout_s: float = 4.0) -> bool:
-    import urllib.request
-
-    health_url = url.rstrip("/") + "/health"
-    try:
-        req = urllib.request.Request(health_url, method="GET")
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            return int(resp.status) == 200
-    except Exception:
-        return False
+    ok, _ = probe_vision_health_identity(url, timeout_s=timeout_s)
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -430,11 +826,19 @@ def resolve_task_episodes(
     task_split: str,
     trials: int,
     seed_base: int,
+    split_registry: Optional[Sequence[str]] = None,
 ) -> List[Tuple[str, int]]:
-    """Resolve `(env_name, trial_seed)` episode schedule dynamically from RoboCasa registry."""
+    """Resolve `(env_name, trial_seed)` episode schedule dynamically and validate against declared `task_split`."""
     raw = str(tasks_spec or "auto").strip()
+    split_key = str(task_split or "atomic_target").strip().lower()
     if raw.lower() in ("auto", "all"):
-        available = list_robocasa_tasks(split=task_split)
+        if split_key == "custom":
+            raise ValueError("--task-split custom requires explicit comma-separated --tasks.")
+        available = (
+            list(split_registry)
+            if split_registry is not None
+            else list_robocasa_tasks(split=split_key)
+        )
         if not available:
             raise RuntimeError(
                 f"No RoboCasa tasks discovered for split='{task_split}'. "
@@ -448,19 +852,321 @@ def resolve_task_episodes(
             selected = available
     else:
         selected = [t.strip() for t in raw.split(",") if t.strip()]
+        if len(selected) != len(set(selected)):
+            raise ValueError(f"Duplicate task names in --tasks specification: {selected!r}.")
+        if split_key != "custom":
+            available = (
+                list(split_registry)
+                if split_registry is not None
+                else list_robocasa_tasks(split=split_key)
+            )
+            if available:
+                avail_set = set(available)
+                outside = [t for t in selected if t not in avail_set]
+                if outside:
+                    raise ValueError(
+                        f"Explicit --tasks {outside!r} are outside declared --task-split '{task_split}'; "
+                        "use a matching --task-split or --task-split custom."
+                    )
+    if not selected:
+        raise ValueError("Empty RoboCasa task schedule; at least one task is required.")
 
     ntrials = max(1, int(trials))
     episodes: List[Tuple[str, int]] = []
+    seen_ep: set[Tuple[str, int]] = set()
     for tname in selected:
         for t_idx in range(ntrials):
-            episodes.append((tname, int(seed_base) + t_idx))
+            ep_key = (tname, int(seed_base) + t_idx)
+            if ep_key in seen_ep:
+                raise ValueError(f"Duplicate scheduled episode key: {ep_key!r}.")
+            seen_ep.add(ep_key)
+            episodes.append(ep_key)
     return episodes
+
+
+def classify_schedule_scope(
+    mode: str,
+    tasks_spec: str,
+    task_split: str,
+    selected_tasks: Sequence[str],
+    split_registry: Optional[Sequence[str]] = None,
+) -> str:
+    """Classify scheduled task scope honestly as `'full_split'`, `'subset'`, or `'custom'`."""
+    split_key = str(task_split or "atomic_target").strip().lower()
+    if split_key == "custom":
+        return "custom"
+    raw = str(tasks_spec or "auto").strip().lower()
+    available = (
+        list(split_registry)
+        if split_registry is not None
+        else list_robocasa_tasks(split=split_key)
+    )
+    if raw in ("auto", "all"):
+        if str(mode).strip().lower() == "benchmark":
+            return "full_split"
+        if available and set(selected_tasks) == set(available):
+            return "full_split"
+        return "subset"
+    if available and set(selected_tasks) == set(available):
+        return "full_split"
+    return "subset"
 
 
 def episode_json_path(out_dir: Path, condition: str, env_name: str, trial_seed: int) -> Path:
     safe_cond = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(condition))
     safe_task = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(env_name))
     return out_dir / "episodes" / safe_cond / f"{safe_task}_seed{int(trial_seed)}.json"
+
+
+def _trial_claim_lock_path(out_dir: Path, condition: str, env_name: str, trial_seed: int) -> Path:
+    safe_cond = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(condition))
+    safe_task = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(env_name))
+    return out_dir / ".claims" / f"{safe_cond}__{safe_task}_seed{int(trial_seed)}.lock"
+
+
+def _acquire_trial_claim_lock(out_dir: Path, condition: str, env_name: str, trial_seed: int) -> Path:
+    """Acquire exclusive per-trial O_CREAT|O_EXCL claim lock preventing duplicate worker overwrites."""
+    lock_path = _trial_claim_lock_path(out_dir, condition, env_name, trial_seed)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    return lock_path
+
+
+def _acquire_coordinator_lock(out_dir: Path) -> Tuple[Path, int]:
+    """Acquire exclusive full-lifecycle coordinator lock (`out_dir/.coordinator.lock`) via O_CREAT|O_EXCL + flock."""
+    lock_path = out_dir / ".coordinator.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except ImportError:
+            pass
+        os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return lock_path, fd
+
+
+def _release_coordinator_lock(handle: Optional[Tuple[Path, int]]) -> None:
+    if handle is None:
+        return
+    lock_path, fd = handle
+    try:
+        try:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+    except Exception:
+        pass
+    try:
+        lock_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _episode_key_str(condition: str, task_name: str, trial_seed: int) -> str:
+    return f"{condition}|{task_name}|{int(trial_seed)}"
+
+
+def _finalization_payload_hash(body: Dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+_MANIFEST_HASH_KEYS = (
+    "run_id",
+    "run_fingerprint",
+    "diagnostic_only",
+    "scored_eligible",
+    "vision_identity_sha256",
+    "conditions",
+    "scheduled_count",
+    "scheduled_jobs",
+    "run_meta",
+)
+
+
+def compute_manifest_sha256(manifest: Dict[str, Any]) -> str:
+    """Compute canonical 64-hex SHA-256 over the authoritative `run_manifest.json` payload."""
+    canonical = {k: manifest.get(k) for k in _MANIFEST_HASH_KEYS}
+    return hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+
+def write_run_finalization(
+    out_dir: Path,
+    *,
+    run_id: str,
+    run_fingerprint: str,
+    manifest_sha256: str,
+    vision_identity_sha256: str,
+    diagnostic_only: bool,
+    failed_gpus: Sequence[int],
+    attempts: Sequence[Dict[str, Any]],
+    n_scheduled: int,
+    n_errors: int,
+    n_grading_errors: int,
+    n_missing: int,
+    integrity: Dict[str, int],
+    episode_digests: Dict[str, Optional[str]],
+    sys_start: Optional[Dict[str, Any]] = None,
+    sys_end: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Persist tamper-evident `run_finalization.json` bound to `(manifest_sha256, run_fingerprint, run_id, episode_digests)`."""
+    n_invalid = sum(int(v) for v in integrity.values())
+    integ_ok = n_invalid == 0
+    complete = int(n_missing) == 0 and len(failed_gpus) == 0
+    scored_eligible = not bool(diagnostic_only)
+    benchmark_eligible = bool(
+        scored_eligible
+        and complete
+        and integ_ok
+        and int(n_errors) == 0
+        and int(n_grading_errors) == 0
+    )
+    body: Dict[str, Any] = {
+        "run_id": str(run_id),
+        "run_fingerprint": str(run_fingerprint),
+        "manifest_sha256": str(manifest_sha256).strip().lower(),
+        "vision_identity_sha256": str(vision_identity_sha256),
+        "diagnostic_only": bool(diagnostic_only),
+        "scored_eligible": scored_eligible,
+        "complete": complete,
+        "integrity_ok": integ_ok,
+        "n_invalid_records": int(n_invalid),
+        "benchmark_eligible": benchmark_eligible,
+        "failed_gpus": [int(g) for g in failed_gpus],
+        "attempts": list(attempts),
+        "n_scheduled": int(n_scheduled),
+        "n_errors": int(n_errors),
+        "n_grading_errors": int(n_grading_errors),
+        "n_missing": int(n_missing),
+        "integrity": {str(k): int(v) for k, v in integrity.items()},
+        "episode_digests": {
+            str(k): (None if v is None else str(v).strip().lower())
+            for k, v in sorted(episode_digests.items())
+        },
+        "sys_start": sys_start or {},
+        "sys_end": sys_end or {},
+    }
+    payload = dict(body)
+    payload["finalization_sha256"] = _finalization_payload_hash(body)
+    _atomic_write_json(out_dir / "run_finalization.json", payload)
+    return payload
+
+
+def load_verified_run_finalization(
+    out_dir: Path,
+    *,
+    expected_fp: str,
+    expected_run_id: str,
+    expected_vision_sha: str,
+    expected_manifest_sha: Optional[str] = None,
+    actual_episode_digests: Optional[Dict[str, Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Load and cryptographically verify `run_finalization.json`, manifest binding, and on-disk episode JSON digests."""
+    fin_path = out_dir / "run_finalization.json"
+    if not fin_path.is_file():
+        raise FileNotFoundError(
+            "Missing run_finalization.json; refusing unverified --recompute-report or no-work resume."
+        )
+    data = json.loads(fin_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Corrupt run_finalization.json (expected JSON object).")
+    saved_sha = str(data.get("finalization_sha256", "")).strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(saved_sha):
+        raise ValueError("Missing or malformed finalization_sha256 in run_finalization.json.")
+    body = {k: v for k, v in data.items() if k != "finalization_sha256"}
+    recomputed = _finalization_payload_hash(body)
+    if recomputed != saved_sha:
+        raise ValueError("Tampered run_finalization.json: finalization_sha256 mismatch.")
+    if str(data.get("run_fingerprint", "")) != str(expected_fp):
+        raise ValueError("run_finalization.json run_fingerprint does not match run_manifest.json.")
+    if str(data.get("run_id", "")) != str(expected_run_id):
+        raise ValueError("run_finalization.json run_id does not match run_manifest.json.")
+    if str(data.get("vision_identity_sha256", "")) != str(expected_vision_sha):
+        raise ValueError("run_finalization.json vision_identity_sha256 does not match run_manifest.json.")
+    saved_man_sha = str(data.get("manifest_sha256", "")).strip().lower()
+    if not _SHA256_HEX_RE.fullmatch(saved_man_sha):
+        raise ValueError("Missing or malformed manifest_sha256 in run_finalization.json.")
+    if expected_manifest_sha is not None and saved_man_sha != str(expected_manifest_sha).strip().lower():
+        raise ValueError(
+            "run_finalization.json manifest_sha256 does not match canonical run_manifest.json; "
+            "refusing --recompute-report or resume on modified manifest/schedule."
+        )
+    saved_digests = data.get("episode_digests")
+    if not isinstance(saved_digests, dict):
+        raise ValueError("Missing episode_digests in run_finalization.json.")
+    for ek, ev in saved_digests.items():
+        if not isinstance(ek, str):
+            raise ValueError(f"Invalid episode digest key in run_finalization.json: {ek!r}.")
+        if ev is not None and (not isinstance(ev, str) or not _SHA256_HEX_RE.fullmatch(ev.strip())):
+            raise ValueError(f"Invalid episode digest entry in run_finalization.json for {ek!r}.")
+    if actual_episode_digests is not None and actual_episode_digests != saved_digests:
+        raise ValueError(
+            "On-disk episode JSON digests do not match run_finalization.json; "
+            "refusing --recompute-report or no-work resume on modified, missing, or unexplained episode files."
+        )
+    return data
+
+
+def _verify_recomputed_matches_finalization(
+    fin: Dict[str, Any],
+    agg: Dict[str, Any],
+    integ: Dict[str, int],
+    eff_failed_gpus: Sequence[int],
+    diagnostic_only: bool,
+) -> None:
+    """Assert exact agreement between in-memory recomputed metrics/eligibility and verified `run_finalization.json`."""
+    n_invalid = sum(int(v) for v in integ.values())
+    integrity_ok = n_invalid == 0
+    n_sched = int(agg.get("n_scheduled_total", -1))
+    n_missing = int(agg.get("n_missing_total", -1))
+    n_errors = int(agg.get("n_errors_total", -1))
+    n_grading_err = int(agg.get("n_grading_errors_total", -1))
+    complete = n_missing == 0 and len(eff_failed_gpus) == 0
+    bench_elig = bool(
+        (not diagnostic_only)
+        and complete
+        and integrity_ok
+        and n_errors == 0
+        and n_grading_err == 0
+    )
+    saved_integ = {str(k): int(v) for k, v in (fin.get("integrity") or {}).items()}
+    saved_invalid = int(fin.get("n_invalid_records", sum(saved_integ.values())))
+    if (
+        n_sched != int(fin.get("n_scheduled", -2))
+        or n_missing != int(fin.get("n_missing", -2))
+        or n_errors != int(fin.get("n_errors", -2))
+        or n_grading_err != int(fin.get("n_grading_errors", -2))
+        or n_invalid != saved_invalid
+        or {str(k): int(v) for k, v in integ.items()} != saved_integ
+        or bench_elig != bool(fin.get("benchmark_eligible"))
+    ):
+        raise ValueError(
+            "Recomputed metrics, integrity counts, or benchmark_eligible disagree with verified run_finalization.json; "
+            "refusing to write inconsistent summary.json/report.md."
+        )
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -491,10 +1197,17 @@ def _construct_perception(
     if "concepts" in params and concepts is not None:
         kwargs["concepts"] = concepts
     if vision_server_url:
+        bound_url = False
         for k in ("server_url", "vision_server_url", "endpoint", "url"):
             if k in params:
                 kwargs[k] = vision_server_url
+                bound_url = True
                 break
+        if not bound_url:
+            raise TypeError(
+                "VisualRGBDPerception.__init__ does not accept any vision_server_url parameter; "
+                "refusing silent drop of explicit vision endpoint."
+            )
     perc = VisualRGBDPerception(**kwargs)
     if hasattr(perc, "set_task_instruction"):
         perc.set_task_instruction(task_instruction)
@@ -509,10 +1222,15 @@ def _construct_vlm_client(model_name: str) -> Any:
     sig = inspect.signature(AstraVLMClient.__init__)
     params = sig.parameters
     kwargs: Dict[str, Any] = {}
-    if "model" in params and model_name:
-        kwargs["model"] = model_name
-    elif "model_name" in params and model_name:
-        kwargs["model_name"] = model_name
+    if model_name:
+        if "model" in params:
+            kwargs["model"] = model_name
+        elif "model_name" in params:
+            kwargs["model_name"] = model_name
+        else:
+            raise TypeError(
+                "AstraVLMClient.__init__ does not accept model/model_name; refusing silent drop of explicit model."
+            )
     return AstraVLMClient(**kwargs)
 
 
@@ -558,6 +1276,7 @@ def aggregate_records(
     all_conds = sorted(set(by_cond.keys()) | set(sched_by_cond.keys()))
     cond_summaries: Dict[str, Any] = {}
     total_missing = 0
+    total_grading_errors = 0
 
     for cond in all_conds:
         recs = by_cond.get(cond, [])
@@ -582,12 +1301,39 @@ def aggregate_records(
             missing_items = []
 
         total_missing += n_missing
-        n_succ = sum(1 for r in active_recs if bool(r.get("success")) and not r.get("grading_error"))
-        n_err = sum(1 for r in active_recs if r.get("error") or r.get("grading_error"))
-        wall_all = [float(r.get("wall_time_s", 0.0)) for r in active_recs if not r.get("error")]
-        wall_succ = [float(r.get("wall_time_s", 0.0)) for r in active_recs if bool(r.get("success"))]
-        turns_all = [float(r.get("n_turns", 0)) for r in active_recs if not r.get("error")]
-        steps_all = [float(r.get("n_sim_steps", 0)) for r in active_recs if not r.get("error")]
+        valid_succ_recs = [
+            r
+            for r in active_recs
+            if (r.get("success") is True)
+            and (r.get("grading_ok") is True)
+            and (r.get("allow_sim_oracle") is False)
+            and not r.get("grading_error")
+            and not r.get("error")
+        ]
+        n_succ = len(valid_succ_recs)
+        n_grading_err = sum(
+            1
+            for r in active_recs
+            if bool(r.get("grading_error")) or (r.get("grading_ok") is not True and not r.get("error"))
+        )
+        total_grading_errors += n_grading_err
+        n_err = sum(1 for r in active_recs if r.get("error") or r.get("grading_error") or r.get("grading_ok") is not True)
+        wall_all = [
+            float(r.get("wall_time_s", 0.0))
+            for r in active_recs
+            if (r.get("grading_ok") is True) and not r.get("error") and not r.get("grading_error")
+        ]
+        wall_succ = [float(r.get("wall_time_s", 0.0)) for r in valid_succ_recs]
+        turns_all = [
+            float(r.get("n_turns", 0))
+            for r in active_recs
+            if (r.get("grading_ok") is True) and not r.get("error") and not r.get("grading_error")
+        ]
+        steps_all = [
+            float(r.get("n_sim_steps", 0))
+            for r in active_recs
+            if (r.get("grading_ok") is True) and not r.get("error") and not r.get("grading_error")
+        ]
 
         by_task: Dict[str, List[Dict[str, Any]]] = {}
         for r in active_recs:
@@ -603,15 +1349,29 @@ def aggregate_records(
                 if sched_list is not None
                 else len(trecs)
             )
-            tsucc = sum(1 for r in trecs if bool(r.get("success")) and not r.get("grading_error"))
-            twall = [float(r.get("wall_time_s", 0.0)) for r in trecs if not r.get("error")]
-            tswall = [float(r.get("wall_time_s", 0.0)) for r in trecs if bool(r.get("success"))]
+            tvalid_succ = [
+                r
+                for r in trecs
+                if (r.get("success") is True)
+                and (r.get("grading_ok") is True)
+                and (r.get("allow_sim_oracle") is False)
+                and not r.get("grading_error")
+                and not r.get("error")
+            ]
+            tsucc = len(tvalid_succ)
+            twall = [
+                float(r.get("wall_time_s", 0.0))
+                for r in trecs
+                if (r.get("grading_ok") is True) and not r.get("error") and not r.get("grading_error")
+            ]
+            tswall = [float(r.get("wall_time_s", 0.0)) for r in tvalid_succ]
             task_table[tname] = {
                 "n_scheduled": t_sched,
                 "n_completed": len(trecs),
                 "n_missing": max(0, t_sched - len(trecs)),
                 "n_success": tsucc,
                 "completion_rate_pct": _pct(tsucc, t_sched),
+                "n_timed": len(twall),
                 "avg_wall_time_s": _mean(twall),
                 "avg_success_time_s": _mean(tswall),
             }
@@ -629,6 +1389,8 @@ def aggregate_records(
             "n_missing": n_missing,
             "n_success": n_succ,
             "n_errors": n_err,
+            "n_grading_errors": n_grading_err,
+            "n_timed": len(wall_all),
             "completion_rate_pct": _pct(n_succ, n_sched),
             "avg_wall_time_s": _mean(wall_all),
             "avg_success_time_s": _mean(wall_succ),
@@ -642,6 +1404,8 @@ def aggregate_records(
         "n_scheduled_total": sum(c["n_scheduled"] for c in cond_summaries.values()),
         "n_completed_total": sum(c["n_episodes"] for c in cond_summaries.values()),
         "n_missing_total": total_missing,
+        "n_errors_total": sum(c["n_errors"] for c in cond_summaries.values()),
+        "n_grading_errors_total": total_grading_errors,
         "conditions": cond_summaries,
     }
 
@@ -655,48 +1419,108 @@ def write_summary_and_report(
     sys_end: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     agg = aggregate_records(records, scheduled_jobs=scheduled_jobs)
+    diagnostic_only = bool(run_meta.get("diagnostic_only", False))
+    integ = run_meta.get("integrity") or {}
+    n_invalid_records = sum(int(v) for v in integ.values()) if isinstance(integ, dict) else 0
+    integrity_ok = n_invalid_records == 0
+    failed_gpus = [int(g) for g in (run_meta.get("failed_gpus") or [])]
+    n_errors_total = int(agg.get("n_errors_total", 0))
+    n_grading_errors_total = int(agg.get("n_grading_errors_total", 0))
+    complete = int(agg.get("n_missing_total", 0)) == 0 and len(failed_gpus) == 0
+    scored_eligible = not diagnostic_only
+    benchmark_eligible = bool(
+        scored_eligible
+        and complete
+        and integrity_ok
+        and n_errors_total == 0
+        and n_grading_errors_total == 0
+    )
+
+    schedule_scope = str(run_meta.get("schedule_scope") or "subset")
+    meta_out = dict(run_meta)
+    meta_out["schedule_scope"] = schedule_scope
+    meta_out["diagnostic_only"] = diagnostic_only
+    meta_out["scored_eligible"] = scored_eligible
+    meta_out["complete"] = complete
+    meta_out["integrity_ok"] = integrity_ok
+    meta_out["failed_gpus"] = failed_gpus
+    meta_out["n_errors_total"] = n_errors_total
+    meta_out["n_grading_errors_total"] = n_grading_errors_total
+    meta_out["benchmark_eligible"] = benchmark_eligible
+
     summary = {
-        "meta": run_meta,
+        "schedule_scope": schedule_scope,
+        "diagnostic_only": diagnostic_only,
+        "scored_eligible": scored_eligible,
+        "complete": complete,
+        "integrity_ok": integrity_ok,
+        "failed_gpus": failed_gpus,
+        "n_errors_total": n_errors_total,
+        "n_grading_errors_total": n_grading_errors_total,
+        "benchmark_eligible": benchmark_eligible,
+        "meta": meta_out,
         "aggregate": agg,
         "system_start": sys_start or {},
         "system_end": sys_end or {},
     }
     _atomic_write_json(out_dir / "summary.json", summary)
 
+    title_suffix = (
+        " [DIAGNOSTIC-ONLY — INELIGIBLE FOR BENCHMARK COMPARISON]"
+        if diagnostic_only
+        else ""
+    )
     lines: List[str] = [
-        "# Skydive-RUA RoboCasa Benchmark Report (Zero Sim-State Oracle)",
+        f"# Skydive-RUA RoboCasa Benchmark Report (Zero Sim-State Oracle){title_suffix}",
         "",
-        f"- **Model**: `{run_meta.get('model')}` | **Loop**: `{run_meta.get('loop_mode')}` | "
-        f"**Task Population**: `{run_meta.get('task_split')}` | **Instance Split**: `{run_meta.get('env_split')}` | "
-        f"**allow_sim_oracle**: `False`",
-        f"- **Cameras**: `{run_meta.get('primary_camera')}`, `{run_meta.get('secondary_camera')}`, "
-        f"`{run_meta.get('wrist_camera')}` | **Mobile Base**: `{run_meta.get('enable_mobile_base')}` | "
-        f"**Run Fingerprint**: `{run_meta.get('run_fingerprint', '')}`",
+    ]
+    if diagnostic_only or not scored_eligible:
+        lines.extend(
+            [
+                "> [!WARNING]",
+                "> **DIAGNOSTIC-ONLY (INELIGIBLE FOR BENCHMARK COMPARISON)** — "
+                "`diagnostic_only=True`, `scored_eligible=False`, `benchmark_eligible=False` "
+                "(`--skip-vision-health-check` used; results cannot be resumed, recomputed, or reported as scored benchmarks).",
+                "",
+            ]
+        )
+    lines.extend([
+        f"- **Model**: `{meta_out.get('model')}` | **Loop**: `{meta_out.get('loop_mode')}` | "
+        f"**Task Population**: `{meta_out.get('task_split')}` | **Schedule Scope**: `{schedule_scope}` | "
+        f"**Instance Split**: `{meta_out.get('env_split')}` | **allow_sim_oracle**: `False`",
+        f"- **Cameras**: `{meta_out.get('primary_camera')}`, `{meta_out.get('secondary_camera')}`, "
+        f"`{meta_out.get('wrist_camera')}` | **Mobile Base**: `{meta_out.get('enable_mobile_base')}` | "
+        f"**Run Fingerprint**: `{meta_out.get('run_fingerprint', '')}` | "
+        f"**Benchmark Eligible**: `{benchmark_eligible}` | "
+        f"**Grading Errors**: `{n_grading_errors_total}` | "
+        f"**Failed GPUs**: `{failed_gpus}` | "
+        f"**Vision Attestation**: `{(meta_out.get('vision_identity') or {}).get('attestation_level', 'unverified')}`",
         "",
         "## Overall Summary",
         "",
-        "| Condition | Scheduled | Completed | Missing | Success | Completion Rate | Avg Time (All) | Avg Time (Succ) | Avg Turns |",
+        "| Condition | Scheduled | Completed | Missing | Success | Completion Rate | Avg Time (All, n_timed) | Avg Time (Succ) | Avg Turns |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    ])
     for cond, cs in agg["conditions"].items():
         lines.append(
             f"| `{cond}` | {cs['n_scheduled']} | {cs['n_episodes']} | {cs['n_missing']} | {cs['n_success']} | "
-            f"**{cs['completion_rate_pct']:.1f}%** | {cs['avg_wall_time_s']:.2f}s | "
+            f"**{cs['completion_rate_pct']:.1f}%** | {cs['avg_wall_time_s']:.2f}s (n={cs['n_timed']}) | "
             f"{cs['avg_success_time_s']:.2f}s | {cs['avg_turns']:.2f} |"
         )
+    for cond, cs in agg["conditions"].items():
         lines.extend(
             [
                 "",
                 f"### Per-Task Breakdown (`{cond}`)",
                 "",
-                "| Task | Sched | Comp | Success | CR | Avg Time (All) | Avg Time (Succ) |",
+                "| Task | Sched | Comp | Success | CR | Avg Time (All, n_timed) | Avg Time (Succ) |",
                 "|---|---:|---:|---:|---:|---:|---:|",
             ]
         )
         for tname, ts in cs["per_task"].items():
             lines.append(
                 f"| `{tname}` | {ts['n_scheduled']} | {ts['n_completed']} | {ts['n_success']} | "
-                f"{ts['completion_rate_pct']:.1f}% | {ts['avg_wall_time_s']:.2f}s | "
+                f"{ts['completion_rate_pct']:.1f}% | {ts['avg_wall_time_s']:.2f}s (n={ts['n_timed']}) | "
                 f"{ts['avg_success_time_s']:.2f}s |"
             )
 
@@ -717,6 +1541,8 @@ async def run_single_episode(
     args: argparse.Namespace,
     out_dir: Path,
     run_fingerprint: str,
+    run_id: str = "",
+    vision_identity_sha256: str = "",
 ) -> Dict[str, Any]:
     import prompts
     from harness_loop import run_episode
@@ -725,16 +1551,25 @@ async def run_single_episode(
 
     t0 = time.perf_counter()
     hud: Optional[Any] = None
+    eff_loop_mode = resolve_effective_loop_mode(condition, str(args.loop_mode))
+    ep_path = episode_json_path(out_dir, condition, task_name, trial_seed)
+    claim_lock = _acquire_trial_claim_lock(out_dir, condition, task_name, trial_seed)
     record: Dict[str, Any] = {
         "benchmark": "RoboCasa",
+        "diagnostic_only": bool(args.skip_vision_health_check),
+        "scored_eligible": not bool(args.skip_vision_health_check),
         "run_fingerprint": str(run_fingerprint),
+        "run_id": str(run_id),
+        "vision_identity_sha256": str(vision_identity_sha256),
         "condition": str(condition),
         "task_name": str(task_name),
         "trial_seed": int(trial_seed),
         "allow_sim_oracle": False,
-        "loop_mode": str(args.loop_mode),
+        "loop_mode": eff_loop_mode,
+        "effective_loop_mode": eff_loop_mode,
         "model": str(args.model),
         "success": False,
+        "grading_ok": False,
         "wall_time_s": 0.0,
         "n_turns": 0,
         "n_sim_steps": 0,
@@ -744,6 +1579,25 @@ async def run_single_episode(
     }
 
     try:
+        # Write-once guard under exclusive per-trial claim lock: NEVER overwrite a committed valid episode!
+        if ep_path.is_file():
+            try:
+                existing_ep = json.loads(ep_path.read_text(encoding="utf-8"))
+                k_ex, err_ex = _validate_episode_record(
+                    existing_ep,
+                    expected_fp=run_fingerprint,
+                    expected_run_id=run_id,
+                    expected_vision_sha=vision_identity_sha256,
+                    require_scored_eligible=not bool(args.skip_vision_health_check),
+                )
+                if err_ex is None and k_ex == (str(condition), str(task_name), int(trial_seed)):
+                    raise FileExistsError(
+                        f"Refusing to overwrite already-committed episode record for {condition}/{task_name} seed={trial_seed}."
+                    )
+            except FileExistsError:
+                raise
+            except Exception:
+                pass
         check_resource_guard_or_abort()
         env.reset(seed=int(trial_seed))
         instruction = str(env.task_instruction or "").strip()
@@ -773,11 +1627,13 @@ async def run_single_episode(
             max_tokens=int(args.max_tokens),
             verbose=not bool(args.quiet),
             enable_midflight_hotswap=not bool(args.disable_midflight_hotswap),
-            loop_mode=str(args.loop_mode),
+            loop_mode=eff_loop_mode,
             control_dt_s=float(env.control_dt),
             otg_v_max=float(args.otg_v_max),
             otg_a_max=float(args.otg_a_max),
             otg_j_max=float(args.otg_j_max),
+            max_sim_steps=int(env.horizon),
+            max_episode_s=float(getattr(args, "max_episode_s", 240.0)),
         )
 
         if args.record_videos:
@@ -800,24 +1656,41 @@ async def run_single_episode(
         )
 
         t_exec0 = time.perf_counter()
-        ep_res = await run_episode(
-            task_instruction=instruction,
-            env=env_facade,
-            perception=perception,
-            vlm_client=vlm,
-            config=cfg,
-            system_prompt=cond_system_prompt,
-            tools=cond_tools,
-            select_effort_fn=select_reasoning_effort,
-            hud=hud,
-        )
+        revocation_error: Optional[Exception] = None
+        try:
+            ep_res = await run_episode(
+                task_instruction=instruction,
+                env=env_facade,
+                perception=perception,
+                vlm_client=vlm,
+                config=cfg,
+                system_prompt=cond_system_prompt,
+                tools=cond_tools,
+                select_effort_fn=select_reasoning_effort,
+                hud=hud,
+            )
+        finally:
+            try:
+                revoke_policy_facade(env_facade, drain_timeout_s=2.0)
+            except Exception as rev_exc:
+                revocation_error = rev_exc
+        if revocation_error is not None:
+            raise revocation_error
         exec_wall_s = time.perf_counter() - t_exec0
 
-        # STRICT EXTERNAL GRADING: evaluate predicate immediately via private env handle (separate grader errors!)
+        # STRICT EXTERNAL GRADING: evaluate predicate immediately via private env handle & assert zero sim steps!
+        steps_before_grade = int(getattr(env, "_sim_steps_total", 0))
         try:
             success = bool(env.check_success())
+            steps_after_grade = int(getattr(env, "_sim_steps_total", 0))
+            if steps_after_grade != steps_before_grade:
+                raise RuntimeError(
+                    f"Simulator steps mutated during external grading ({steps_before_grade} -> {steps_after_grade})."
+                )
+            record["grading_ok"] = True
         except Exception as g_exc:
             success = False
+            record["grading_ok"] = False
             record["grading_error"] = sanitize_artifact_text(f"{type(g_exc).__name__}: {g_exc}")
 
         ep_dict = ep_res.to_dict() if hasattr(ep_res, "to_dict") else dict(ep_res)
@@ -835,18 +1708,27 @@ async def run_single_episode(
         record["turns_summary"] = [
             {
                 "turn": t.get("turn", t.get("turn_idx")),
-                "effort": t.get("effort"),
-                "phases_planned": t.get("phases_planned", t.get("n_phases")),
-                "phases_executed": t.get("phases_executed"),
-                "ttft_ms": t.get("ttft_ms"),
-                "vlm_ms": t.get("vlm_latency_ms", t.get("vlm_ms")),
+                "tool": t.get("tool"),
+                "effort": t.get("reasoning_effort", t.get("effort")),
+                "phases_planned": t.get("num_phases_planned", t.get("phases_planned")),
+                "phases_executed": t.get("completed_phases", t.get("phases_executed")),
+                "ttft_ms": t.get("vlm_ttft_ms", t.get("ttft_ms")),
+                "vlm_ms": t.get("vlm_wall_ms", t.get("vlm_ms")),
                 "perc_ms": t.get("perception_ms"),
-                "exec_ms": t.get("exec_latency_ms", t.get("exec_ms")),
+                "exec_ms": t.get("exec_wall_ms", t.get("exec_ms")),
+                "sim_steps": t.get("sim_steps"),
                 "status": t.get("receipt_status", t.get("status")),
                 "reason": sanitize_artifact_text(str(t.get("receipt_reason", "")), max_len=120),
             }
             for t in turns_list
         ]
+    except FileExistsError:
+        # Release lock and propagate write-once conflict without overwriting committed episode!
+        try:
+            claim_lock.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
     except Exception as exc:
         # Persist strictly redacted exception class & sanitized message (ZERO raw tracebacks/paths/URLs!)
         record["error"] = sanitize_artifact_text(f"{type(exc).__name__}: {exc}")
@@ -858,9 +1740,14 @@ async def run_single_episode(
             except Exception:
                 pass
 
-    record["diagnosis"] = diagnose_episode(record)
-    ep_path = episode_json_path(out_dir, condition, task_name, trial_seed)
-    _atomic_write_json(ep_path, record)
+    try:
+        record["diagnosis"] = diagnose_episode(record)
+        _atomic_write_json(ep_path, record)
+    finally:
+        try:
+            claim_lock.unlink(missing_ok=True)
+        except Exception:
+            pass
     print(
         f"[eval_robocasa] {condition} | {task_name} seed={trial_seed} | "
         f"succ={record['success']} | time={record['wall_time_s']:.2f}s | "
@@ -877,6 +1764,8 @@ async def _run_worker_jobs(
     egl_device_id: int,
     out_dir: Path,
     run_fingerprint: str,
+    run_id: str = "",
+    vision_identity_sha256: str = "",
 ) -> List[Dict[str, Any]]:
     vlm = _construct_vlm_client(args.model)
     obj_regs = tuple(s.strip() for s in str(args.obj_registries).split(",") if s.strip())
@@ -908,7 +1797,10 @@ async def _run_worker_jobs(
                     secondary_camera=str(args.secondary_camera),
                     wrist_camera=str(args.wrist_camera),
                     allow_sim_oracle=False,
-                    enable_mobile_base=False,
+                    enable_mobile_base=bool(
+                        getattr(args, "enable_mobile_base", False)
+                        and not getattr(args, "disable_mobile_base", False)
+                    ),
                     render_gpu_device_id=int(egl_device_id),
                 )
                 cached_task = task_name
@@ -923,6 +1815,8 @@ async def _run_worker_jobs(
                 args=args,
                 out_dir=out_dir,
                 run_fingerprint=run_fingerprint,
+                run_id=run_id,
+                vision_identity_sha256=vision_identity_sha256,
             )
             records.append(rec)
     finally:
@@ -932,92 +1826,277 @@ async def _run_worker_jobs(
     return records
 
 
+def _validate_episode_record(
+    rec: Any,
+    expected_fp: Optional[str] = None,
+    expected_run_id: Optional[str] = None,
+    expected_vision_sha: Optional[str] = None,
+    sched_set: Optional[set[Tuple[str, str, int]]] = None,
+    require_scored_eligible: bool = False,
+) -> Tuple[Optional[Tuple[str, str, int]], Optional[str]]:
+    """Unified strict episode validator used across write/resume/recompute/reconciliation."""
+    if not isinstance(rec, dict):
+        return None, "unreadable"
+    if not isinstance(rec.get("condition"), str) or not isinstance(rec.get("task_name"), str):
+        return None, "schema_invalid"
+    raw_seed = rec.get("trial_seed")
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int):
+        return None, "schema_invalid"
+    key = (rec["condition"], rec["task_name"], raw_seed)
+    if sched_set is not None and key not in sched_set:
+        return None, "out_of_schedule"
+    if rec.get("allow_sim_oracle") is not False:
+        return None, "schema_invalid"
+    if not isinstance(rec.get("success"), bool):
+        return None, "schema_invalid"
+    if not isinstance(rec.get("grading_ok"), bool):
+        return None, "schema_invalid"
+    if rec.get("success") is True and rec.get("grading_ok") is not True:
+        return None, "schema_invalid"
+    if require_scored_eligible:
+        if rec.get("diagnostic_only") is not False or rec.get("scored_eligible") is not True:
+            return None, "schema_invalid"
+        vsha = rec.get("vision_identity_sha256")
+        if not isinstance(vsha, str) or not _SHA256_HEX_RE.fullmatch(vsha.strip()):
+            return None, "schema_invalid"
+    if expected_fp and rec.get("run_fingerprint") != expected_fp:
+        return None, "fingerprint_mismatch"
+    if expected_run_id and rec.get("run_id") != expected_run_id:
+        return None, "run_id_mismatch"
+    if expected_vision_sha and rec.get("vision_identity_sha256") != expected_vision_sha:
+        return None, "vision_identity_mismatch"
+    return key, None
+
+
 def _load_matching_records(
     out_dir: Path,
     scheduled_jobs: Optional[Sequence[Tuple[str, str, int]]] = None,
     run_fingerprint: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+    run_id: Optional[str] = None,
+    vision_identity_sha256: Optional[str] = None,
+    require_scored_eligible: bool = False,
+    return_integrity: bool = False,
+    return_digests: bool = False,
+) -> Any:
+    """Load strictly matching canonical-path episode records, tracking all integrity failures & full scheduled digests (incl. None)."""
     recs: List[Dict[str, Any]] = []
+    seen_keys: set[Tuple[str, str, int]] = set()
+    episode_digests: Dict[str, Optional[str]] = {}
     if scheduled_jobs is not None:
-        for cond, tname, tseed in scheduled_jobs:
-            ep_path = episode_json_path(out_dir, cond, tname, tseed)
-            if not ep_path.is_file():
-                continue
-            try:
-                rec = json.loads(ep_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if run_fingerprint and rec.get("run_fingerprint") not in (None, run_fingerprint):
-                continue
-            recs.append(rec)
-        return recs
+        for c, t, s in scheduled_jobs:
+            episode_digests[_episode_key_str(str(c), str(t), int(s))] = None
+    integrity: Dict[str, int] = {
+        "unreadable": 0,
+        "schema_invalid": 0,
+        "fingerprint_mismatch": 0,
+        "run_id_mismatch": 0,
+        "vision_identity_mismatch": 0,
+        "duplicate_keys": 0,
+        "unexpected_files": 0,
+    }
 
     ep_root = out_dir / "episodes"
-    if not ep_root.is_dir():
-        return recs
-    for jf in sorted(ep_root.rglob("*.json")):
-        try:
-            rec = json.loads(jf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if run_fingerprint and rec.get("run_fingerprint") not in (None, run_fingerprint):
-            continue
-        recs.append(rec)
+    sched_set = (
+        {(str(c), str(t), int(s)) for c, t, s in scheduled_jobs}
+        if scheduled_jobs is not None
+        else None
+    )
+    if ep_root.is_dir():
+        for jf in sorted(ep_root.rglob("*")):
+            if not jf.is_file():
+                continue
+            if jf.suffix.lower() != ".json":
+                integrity["unexpected_files"] += 1
+                continue
+            try:
+                raw_bytes = jf.read_bytes()
+                rec = json.loads(raw_bytes.decode("utf-8"))
+            except Exception:
+                integrity["unreadable"] += 1
+                continue
+            key, err_code = _validate_episode_record(
+                rec,
+                expected_fp=run_fingerprint,
+                expected_run_id=run_id,
+                expected_vision_sha=vision_identity_sha256,
+                sched_set=sched_set,
+                require_scored_eligible=require_scored_eligible,
+            )
+            if err_code == "out_of_schedule":
+                integrity["unexpected_files"] += 1
+                continue
+            if err_code is not None or key is None:
+                integrity[err_code or "schema_invalid"] += 1
+                continue
+            canonical_path = episode_json_path(out_dir, key[0], key[1], key[2]).resolve()
+            if jf.resolve() != canonical_path:
+                integrity["duplicate_keys" if key in seen_keys else "schema_invalid"] += 1
+                continue
+            if key in seen_keys:
+                integrity["duplicate_keys"] += 1
+                continue
+            seen_keys.add(key)
+            episode_digests[_episode_key_str(key[0], key[1], key[2])] = hashlib.sha256(raw_bytes).hexdigest()
+            recs.append(rec)
+
+    if return_integrity and return_digests:
+        return recs, integrity, episode_digests
+    if return_integrity:
+        return recs, integrity
+    if return_digests:
+        return recs, episode_digests
     return recs
+
+
+def _resolve_conditions(args: argparse.Namespace) -> List[str]:
+    if args.mode == "ablation":
+        conds = (
+            ["A0_single_move_legacy", "A1_multimove_4phase", "A2_skydive_rua_full"]
+            if str(args.ablation).strip().lower() == "all"
+            else [c.strip() for c in str(args.ablation).split(",") if c.strip()]
+        )
+    else:
+        conds = [str(args.condition).strip()]
+    if not conds or any(not c for c in conds):
+        raise ValueError("Empty RoboCasa evaluation condition list.")
+    if len(conds) != len(set(conds)):
+        raise ValueError(f"Duplicate RoboCasa evaluation conditions: {conds!r}.")
+    for c in conds:
+        if c not in _KNOWN_CONDITIONS:
+            raise ValueError(
+                f"Unknown RoboCasa evaluation condition {c!r}; "
+                f"expected one of {sorted(_KNOWN_CONDITIONS)}."
+            )
+    return conds
 
 
 def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
     out_dir = Path(args.output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    coord_lock: Optional[Tuple[Path, int]] = None
+    if not args.worker_job_file:
+        coord_lock = _acquire_coordinator_lock(out_dir)
+    try:
+        return _run_all_locked(args, out_dir)
+    finally:
+        _release_coordinator_lock(coord_lock)
+
+
+def _run_all_locked(args: argparse.Namespace, out_dir: Path) -> Tuple[Dict[str, Any], int]:
+    if getattr(args, "resume", False):
+        raise RuntimeError(
+            "Scored --resume is disabled for strict single-pass grading integrity; use a fresh output directory."
+        )
     gpu_ids = parse_gpu_list(args.gpus)
     profile_name = _resolve_model_profile_name(args.model)
+    conds = _resolve_conditions(args)
 
-    run_meta: Dict[str, Any] = {
-        "benchmark": "RoboCasa",
-        "mode": str(args.mode),
-        "loop_mode": str(args.loop_mode),
-        "perception_mode": "visual_rgbd",
-        "allow_sim_oracle": False,
-        "model": str(args.model),
-        "model_profile": profile_name,
-        "robots": str(args.robots),
-        "env_split": str(args.env_split),
-        "task_split": str(args.task_split),
-        "obj_registries": str(args.obj_registries),
-        "generative_textures": str(args.generative_textures),
-        "primary_camera": str(args.primary_camera),
-        "secondary_camera": str(args.secondary_camera),
-        "wrist_camera": str(args.wrist_camera),
-        "enable_mobile_base": False,
-        "gpus": gpu_ids,
-        "max_turns": int(args.max_turns),
-        "max_tokens": int(args.max_tokens),
-        "otg_v_max": float(args.otg_v_max),
-        "otg_a_max": float(args.otg_a_max),
-        "otg_j_max": float(args.otg_j_max),
-    }
-    run_fp = compute_run_fingerprint(run_meta)
-    run_meta["run_fingerprint"] = run_fp
-    sys_start = sample_system_resources(gpu_ids)
+    manifest_path = out_dir / "run_manifest.json"
+    existing_manifest: Optional[Dict[str, Any]] = None
+    if manifest_path.is_file():
+        try:
+            existing_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_manifest = None
 
-    # Worker subprocess mode: resolves vision endpoint in-memory from logical gpu_slot (NO URL in manifest!)
-    if args.worker_job_file:
-        job_data = json.loads(Path(args.worker_job_file).read_text(encoding="utf-8"))
-        jobs = [(j["condition"], j["task_name"], int(j["trial_seed"])) for j in job_data["jobs"]]
-        gpu_slot = int(job_data["vision_gpu_slot"])
-        worker_fp = str(job_data.get("run_fingerprint", run_fp))
-        vision_url = resolve_vision_endpoint_for_slot(
-            gpu_slot=gpu_slot,
-            base_port=int(args.vision_base_port),
-            override_url=str(args.vision_server_url),
-        )
-        egl_dev = int(os.environ.get("MUJOCO_EGL_DEVICE_ID", "0"))
-        recs = asyncio.run(
-            _run_worker_jobs(
-                args, jobs, vision_url, egl_device_id=egl_dev, out_dir=out_dir, run_fingerprint=worker_fp
+    if args.recompute_report:
+        if not manifest_path.is_file() or not isinstance(existing_manifest, dict):
+            raise FileNotFoundError(
+                f"Cannot --recompute-report without a valid run_manifest.json at {manifest_path.name}."
             )
+        if existing_manifest.get("diagnostic_only") is not False or existing_manifest.get("scored_eligible") is not True:
+            raise ValueError(
+                "Refusing scored --recompute-report on diagnostic-only or unattested run_manifest.json."
+            )
+        man_fp = str(existing_manifest.get("run_fingerprint", "")).strip()
+        man_run_id = str(existing_manifest.get("run_id", "")).strip()
+        man_jobs_raw = existing_manifest.get("scheduled_jobs")
+        if not man_fp or not man_run_id or not isinstance(man_jobs_raw, list) or not man_jobs_raw:
+            raise ValueError("Corrupt or incomplete run_manifest.json; refusing --recompute-report.")
+        scheduled_jobs = [
+            (str(j["condition"]), str(j["task_name"]), int(j["trial_seed"])) for j in man_jobs_raw
+        ]
+        if len(scheduled_jobs) != len(set(scheduled_jobs)):
+            raise ValueError("Duplicate scheduled_jobs in run_manifest.json; refusing --recompute-report.")
+        man_meta = dict(existing_manifest.get("run_meta") or {})
+        man_vision_sha = str(
+            existing_manifest.get("vision_identity_sha256") or man_meta.get("vision_identity_sha256") or ""
+        ).strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(man_vision_sha):
+            raise ValueError(
+                "Missing or invalid 64-hex vision_identity_sha256 in run_manifest.json; refusing --recompute-report."
+            )
+        man_meta.setdefault("benchmark", "RoboCasa")
+        man_meta["diagnostic_only"] = False
+        man_meta["scored_eligible"] = True
+        man_meta["run_fingerprint"] = man_fp
+        man_meta["run_id"] = man_run_id
+        man_meta["vision_identity_sha256"] = man_vision_sha
+        man_meta["scheduled_tasks"] = sorted({t for _, t, _ in scheduled_jobs})
+        man_meta["scheduled_count"] = len(scheduled_jobs)
+        man_sha = compute_manifest_sha256(existing_manifest)
+        recs, integ, ep_digests = _load_matching_records(
+            out_dir,
+            scheduled_jobs=scheduled_jobs,
+            run_fingerprint=man_fp,
+            run_id=man_run_id,
+            vision_identity_sha256=man_vision_sha,
+            require_scored_eligible=True,
+            return_integrity=True,
+            return_digests=True,
         )
-        return {"n_completed_in_worker": len(recs)}, 0
+        fin = load_verified_run_finalization(
+            out_dir,
+            expected_fp=man_fp,
+            expected_run_id=man_run_id,
+            expected_vision_sha=man_vision_sha,
+            expected_manifest_sha=man_sha,
+            actual_episode_digests=ep_digests,
+        )
+        fin_failed_gpus = [int(g) for g in (fin.get("failed_gpus") or [])]
+        # Verify recomputed metrics, integrity & benchmark_eligible in memory BEFORE writing summary/report (#574 B1)!
+        agg_re = aggregate_records(recs, scheduled_jobs=scheduled_jobs)
+        _verify_recomputed_matches_finalization(
+            fin, agg_re, integ, fin_failed_gpus, diagnostic_only=False
+        )
+        man_meta["failed_gpus"] = fin_failed_gpus
+        man_meta["attempts"] = list(fin.get("attempts") or [])
+        man_meta["integrity"] = integ
+        summary = write_summary_and_report(
+            out_dir,
+            recs,
+            run_meta=man_meta,
+            scheduled_jobs=scheduled_jobs,
+            sys_start=fin.get("sys_start") or sample_system_resources(gpu_ids),
+            sys_end=fin.get("sys_end") or sample_system_resources(gpu_ids),
+        )
+        bad_integ = sum(integ.values()) > 0
+        n_err_re = int(agg_re.get("n_errors_total", 0))
+        n_grading_err = int(agg_re.get("n_grading_errors_total", 0))
+        rc = (
+            0
+            if (
+                agg_re["n_missing_total"] == 0
+                and not fin_failed_gpus
+                and n_err_re == 0
+                and n_grading_err == 0
+                and not bad_integ
+            )
+            else 1
+        )
+        return summary, rc
+
+    diagnostic_only = bool(args.skip_vision_health_check)
+    if diagnostic_only:
+        if args.resume:
+            raise ValueError(
+                "--resume is forbidden with --skip-vision-health-check (diagnostic-only unattested mode)."
+            )
+        if str(args.mode).strip().lower() != "smoke":
+            raise ValueError(
+                "--skip-vision-health-check is strictly restricted to diagnostic --mode smoke; "
+                "scored benchmark/ablation runs require attested vision /health."
+            )
 
     episodes = resolve_task_episodes(
         mode=str(args.mode),
@@ -1026,55 +2105,188 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         trials=int(args.trials),
         seed_base=int(args.seed_base),
     )
-    if args.mode == "ablation":
-        conds = (
-            ["A0_single_move_legacy", "A1_multimove_4phase", "A2_skydive_rua_full"]
-            if str(args.ablation).strip().lower() == "all"
-            else [c.strip() for c in str(args.ablation).split(",") if c.strip()]
-        )
-    else:
-        conds = [str(args.condition)]
-
+    schedule_scope = classify_schedule_scope(
+        mode=str(args.mode),
+        tasks_spec=str(args.tasks),
+        task_split=str(args.task_split),
+        selected_tasks=sorted({t for t, _ in episodes}),
+    )
     scheduled_jobs: List[Tuple[str, str, int]] = [
         (cond, tname, tseed) for cond in conds for (tname, tseed) in episodes
     ]
-    run_meta["scheduled_tasks"] = sorted({t for _, t, _ in scheduled_jobs})
-    run_meta["scheduled_count"] = len(scheduled_jobs)
 
-    if args.recompute_report:
-        recs = _load_matching_records(out_dir, scheduled_jobs=scheduled_jobs, run_fingerprint=None)
-        summary = write_summary_and_report(
-            out_dir, recs, run_meta=run_meta, scheduled_jobs=scheduled_jobs, sys_start=sys_start, sys_end=sys_start
+    effective_loop_modes = {c: resolve_effective_loop_mode(c, str(args.loop_mode)) for c in conds}
+
+    # Probe live vision /health identity (strict 64-hex digests + repo vision_server.py SHA-256 check) (#524/#536 B2)
+    exp_weights_sha = str(getattr(args, "expected_vision_weights_sha256", "") or "").strip().lower()
+    if exp_weights_sha and not _SHA256_HEX_RE.fullmatch(exp_weights_sha):
+        raise ValueError(
+            f"--expected-vision-weights-sha256 must be a 64-char hex SHA-256 digest, got {exp_weights_sha!r}."
         )
-        rc = 0 if summary["aggregate"]["n_missing_total"] == 0 else 1
-        return summary, rc
-
-    # Only reuse cached episodes matching BOTH scheduled key AND identical run_fingerprint!
-    pending_jobs: List[Tuple[str, str, int]] = []
-    for cond, tname, tseed in scheduled_jobs:
-        ep_p = episode_json_path(out_dir, cond, tname, tseed)
-        if args.resume and ep_p.is_file():
-            try:
-                existing = json.loads(ep_p.read_text(encoding="utf-8"))
-                if existing.get("run_fingerprint") == run_fp and not existing.get("error"):
-                    continue
-            except Exception:
-                pass
-        pending_jobs.append((cond, tname, tseed))
-
-    if not args.skip_vision_health_check and pending_jobs:
+    vision_identity: Dict[str, Any] = {
+        "status": "skipped",
+        "attestation_level": "unverified_diagnostic_only",
+        "identity_sha256": "unattested_diagnostic_only",
+    }
+    if args.worker_job_file:
+        job_data = json.loads(Path(args.worker_job_file).read_text(encoding="utf-8"))
+        gpu_slot = int(job_data["vision_gpu_slot"])
+        worker_vision_url = resolve_vision_endpoint_for_slot(
+            gpu_slot=gpu_slot,
+            base_port=int(args.vision_base_port),
+            override_url=str(args.vision_server_url),
+        )
+        if not diagnostic_only:
+            v_ok, v_ident = probe_vision_health_identity(
+                worker_vision_url,
+                expected_weights_sha256=exp_weights_sha or None,
+            )
+            if not v_ok:
+                raise RuntimeError(
+                    f"Worker vision server identity verification failed on slot {gpu_slot} ({v_ident.get('status')})."
+                )
+            vision_identity = v_ident
+    elif not diagnostic_only:
         urls_to_check = sorted(
             {
                 resolve_vision_endpoint_for_slot(g, int(args.vision_base_port), str(args.vision_server_url))
                 for g in gpu_ids
             }
         )
-        dead_count = sum(1 for u in urls_to_check if not check_vision_url(u))
+        probed_idents: List[Dict[str, Any]] = []
+        dead_count = 0
+        for u in urls_to_check:
+            v_ok, v_ident = probe_vision_health_identity(
+                u,
+                expected_weights_sha256=exp_weights_sha or None,
+            )
+            if not v_ok:
+                dead_count += 1
+            else:
+                probed_idents.append(v_ident)
         if dead_count > 0:
             raise RuntimeError(
-                f"Vision server health check failed for {dead_count}/{len(urls_to_check)} slot(s). "
-                "Start the SAM 3 vision fleet first or pass --skip-vision-health-check."
+                f"Vision server identity verification failed for {dead_count}/{len(urls_to_check)} slot(s). "
+                "Start a SAM 3 vision fleet whose /health emits valid 64-hex weights_sha256/config_sha256/server_code_sha256 matching src/vision_server.py."
             )
+        uniq_shas = {str(x.get("identity_sha256", "")) for x in probed_idents}
+        if len(uniq_shas) != 1 or "" in uniq_shas:
+            raise RuntimeError(
+                f"Heterogeneous or invalid vision /health identity_sha256 across GPU slots ({len(uniq_shas)} distinct)."
+            )
+        vision_identity = probed_idents[0]
+    vision_identity_sha256 = str(vision_identity.get("identity_sha256", "unattested_diagnostic_only"))
+
+    run_meta: Dict[str, Any] = {
+        "benchmark": "RoboCasa",
+        "mode": str(args.mode),
+        "diagnostic_only": diagnostic_only,
+        "scored_eligible": not diagnostic_only,
+        "conditions": list(conds),
+        "effective_loop_modes": effective_loop_modes,
+        "scheduled_jobs": [[c, t, int(s)] for c, t, s in scheduled_jobs],
+        "loop_mode": (
+            next(iter(effective_loop_modes.values()))
+            if len(set(effective_loop_modes.values())) == 1
+            else "mixed"
+        ),
+        "perception_mode": "visual_rgbd",
+        "allow_sim_oracle": False,
+        "model": str(args.model),
+        "model_profile": profile_name,
+        "robots": str(args.robots),
+        "env_split": str(args.env_split),
+        "task_split": str(args.task_split),
+        "schedule_scope": schedule_scope,
+        "seed_base": int(args.seed_base),
+        "obj_registries": str(args.obj_registries),
+        "generative_textures": str(args.generative_textures),
+        "primary_camera": str(args.primary_camera),
+        "secondary_camera": str(args.secondary_camera),
+        "wrist_camera": str(args.wrist_camera),
+        "enable_mobile_base": bool(
+            getattr(args, "enable_mobile_base", False)
+            and not getattr(args, "disable_mobile_base", False)
+        ),
+        "disable_midflight_hotswap": bool(args.disable_midflight_hotswap),
+        "gpus": gpu_ids,
+        "max_turns": int(args.max_turns),
+        "max_tokens": int(args.max_tokens),
+        "max_episode_s": float(getattr(args, "max_episode_s", 240.0)),
+        "otg_v_max": float(args.otg_v_max),
+        "otg_a_max": float(args.otg_a_max),
+        "otg_j_max": float(args.otg_j_max),
+        "record_videos": bool(args.record_videos),
+        "expected_vision_weights_sha256": exp_weights_sha,
+        "vision_identity_sha256": vision_identity_sha256,
+        "vision_identity": vision_identity,
+    }
+    run_fp = compute_run_fingerprint(run_meta)
+    run_meta["run_fingerprint"] = run_fp
+    run_meta["scheduled_tasks"] = sorted({t for _, t, _ in scheduled_jobs})
+    run_meta["scheduled_count"] = len(scheduled_jobs)
+    sys_start = sample_system_resources(gpu_ids)
+
+    # Worker subprocess mode: independently verifies local run_fingerprint & vision_identity_sha256!
+    if args.worker_job_file:
+        manifest_fp = str(job_data.get("run_fingerprint", ""))
+        manifest_vsha = str(job_data.get("vision_identity_sha256", ""))
+        if not manifest_fp or run_fp != manifest_fp:
+            raise RuntimeError(
+                f"Worker local run_fingerprint ({run_fp}) does not match parent job manifest ({manifest_fp}); "
+                "refusing mismatched code/config/vision execution."
+            )
+        if manifest_vsha and vision_identity_sha256 != manifest_vsha:
+            raise RuntimeError(
+                f"Worker vision_identity_sha256 ({vision_identity_sha256[:12]}) != manifest ({manifest_vsha[:12]})."
+            )
+        worker_run_id = str(job_data.get("run_id", ""))
+        jobs = [(j["condition"], j["task_name"], int(j["trial_seed"])) for j in job_data["jobs"]]
+        egl_dev = int(os.environ.get("MUJOCO_EGL_DEVICE_ID", "0"))
+        recs = asyncio.run(
+            _run_worker_jobs(
+                args,
+                jobs,
+                worker_vision_url,
+                egl_device_id=egl_dev,
+                out_dir=out_dir,
+                run_fingerprint=run_fp,
+                run_id=worker_run_id,
+                vision_identity_sha256=vision_identity_sha256,
+            )
+        )
+        return {"n_completed_in_worker": len(recs)}, 0
+
+    # Strict single-pass clean output directory enforcement (#588): NEVER pool or overwrite prior runs!
+    ep_root_existing = out_dir / "episodes"
+    if (
+        manifest_path.exists()
+        or (out_dir / "run_finalization.json").exists()
+        or (ep_root_existing.is_dir() and any(p.is_file() for p in ep_root_existing.rglob("*")))
+    ):
+        raise FileExistsError(
+            f"Output directory '{out_dir.name}' already contains prior run artifacts "
+            "(run_manifest.json, run_finalization.json, or episodes/); use a fresh output directory."
+        )
+    run_id = hashlib.sha256(f"{run_fp}:{time.time_ns()}:{os.getpid()}".encode("utf-8")).hexdigest()[:16]
+    run_meta["run_id"] = run_id
+    manifest_payload = {
+        "run_id": run_id,
+        "run_fingerprint": run_fp,
+        "diagnostic_only": diagnostic_only,
+        "scored_eligible": not diagnostic_only,
+        "vision_identity_sha256": vision_identity_sha256,
+        "conditions": list(conds),
+        "scheduled_count": len(scheduled_jobs),
+        "scheduled_jobs": [
+            {"condition": c, "task_name": t, "trial_seed": int(s)} for c, t, s in scheduled_jobs
+        ],
+        "run_meta": {k: v for k, v in run_meta.items() if k != "scheduled_jobs"},
+    }
+    manifest_sha = compute_manifest_sha256(manifest_payload)
+    _atomic_write_json(manifest_path, manifest_payload)
+
+    pending_jobs: List[Tuple[str, str, int]] = list(scheduled_jobs)
 
     use_mesa = os.environ.get("LIBGL_ALWAYS_SOFTWARE", "0") == "1" or bool(
         os.environ.get("__EGL_VENDOR_LIBRARY_FILENAMES", "").strip()
@@ -1095,11 +2307,57 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 os.environ["MUJOCO_EGL_DEVICE_ID"] = str(g0)
                 egl_dev = g0
             vurl = resolve_vision_endpoint_for_slot(g0, int(args.vision_base_port), str(args.vision_server_url))
-            asyncio.run(
-                _run_worker_jobs(
-                    args, pending_jobs, vurl, egl_device_id=egl_dev, out_dir=out_dir, run_fingerprint=run_fp
+            try:
+                asyncio.run(
+                    _run_worker_jobs(
+                        args,
+                        pending_jobs,
+                        vurl,
+                        egl_device_id=egl_dev,
+                        out_dir=out_dir,
+                        run_fingerprint=run_fp,
+                        run_id=run_id,
+                        vision_identity_sha256=vision_identity_sha256,
+                    )
                 )
-            )
+            except BaseException:
+                # Commit crash-safe failed run_finalization.json so subsequent --resume cannot erase the crash (#566 B1)!
+                c_recs, c_integ, c_digests = _load_matching_records(
+                    out_dir,
+                    scheduled_jobs=scheduled_jobs,
+                    run_fingerprint=run_fp,
+                    run_id=run_id,
+                    vision_identity_sha256=vision_identity_sha256,
+                    require_scored_eligible=not diagnostic_only,
+                    return_integrity=True,
+                    return_digests=True,
+                )
+                c_agg = aggregate_records(c_recs, scheduled_jobs=scheduled_jobs)
+                write_run_finalization(
+                    out_dir,
+                    run_id=run_id,
+                    run_fingerprint=run_fp,
+                    manifest_sha256=manifest_sha,
+                    vision_identity_sha256=vision_identity_sha256,
+                    diagnostic_only=diagnostic_only,
+                    failed_gpus=[int(g0)],
+                    attempts=[
+                        {
+                            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "n_new_jobs": len(pending_jobs),
+                            "failed_gpus": [int(g0)],
+                        }
+                    ],
+                    n_scheduled=len(scheduled_jobs),
+                    n_errors=int(c_agg.get("n_errors_total", 0)),
+                    n_grading_errors=int(c_agg.get("n_grading_errors_total", 0)),
+                    n_missing=int(c_agg.get("n_missing_total", 0)),
+                    integrity=c_integ,
+                    episode_digests=c_digests,
+                    sys_start=sys_start,
+                    sys_end=sample_system_resources(gpu_ids),
+                )
+                raise
     else:
         task_buckets: Dict[str, List[Tuple[str, str, int]]] = {}
         for item in pending_jobs:
@@ -1114,7 +2372,7 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 {"condition": cond, "task_name": tname, "trial_seed": int(tseed)}
             )
 
-        procs: List[Tuple[int, subprocess.Popen, Path]] = []
+        procs: List[Tuple[int, subprocess.Popen, Path, Path, Any]] = []
         job_dir = out_dir / "_worker_jobs"
         job_dir.mkdir(parents=True, exist_ok=True)
         worker_py = shlex.split(os.environ.get("ROBOCASA_PYTHON", "").strip()) or [sys.executable]
@@ -1124,12 +2382,14 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 continue
             gpu_slot = gpu_ids[w_idx]
             jf = job_dir / f"worker_slot{gpu_slot}.json"
-            # Store ONLY logical vision_gpu_slot & run_fingerprint (NO raw URLs in manifest JSON!)
+            # Store ONLY logical vision_gpu_slot, run_fingerprint & run_id (NO raw URLs in manifest JSON!)
             _atomic_write_json(
                 jf,
                 {
                     "vision_gpu_slot": int(gpu_slot),
                     "run_fingerprint": run_fp,
+                    "run_id": run_id,
+                    "vision_identity_sha256": vision_identity_sha256,
                     "jobs": shards[w_idx],
                 },
             )
@@ -1141,6 +2401,12 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 str(jf),
                 "--output-dir",
                 str(out_dir),
+                "--mode",
+                str(args.mode),
+                "--condition",
+                str(args.condition),
+                "--ablation",
+                str(args.ablation),
                 "--model",
                 str(args.model),
                 "--loop-mode",
@@ -1149,6 +2415,14 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 str(args.robots),
                 "--env-split",
                 str(args.env_split),
+                "--task-split",
+                str(args.task_split),
+                "--tasks",
+                str(args.tasks),
+                "--trials",
+                str(args.trials),
+                "--seed-base",
+                str(args.seed_base),
                 "--obj-registries",
                 str(args.obj_registries),
                 "--generative-textures",
@@ -1165,14 +2439,21 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 str(args.max_turns),
                 "--max-tokens",
                 str(args.max_tokens),
+                "--max-episode-s",
+                str(getattr(args, "max_episode_s", 240.0)),
                 "--otg-v-max",
                 str(args.otg_v_max),
                 "--otg-a-max",
                 str(args.otg_a_max),
                 "--otg-j-max",
                 str(args.otg_j_max),
-                "--skip-vision-health-check",
             ]
+            if args.skip_vision_health_check:
+                cmd.append("--skip-vision-health-check")
+            if exp_weights_sha:
+                cmd.extend(["--expected-vision-weights-sha256", exp_weights_sha])
+            if getattr(args, "enable_mobile_base", False) and not args.disable_mobile_base:
+                cmd.append("--enable-mobile-base")
             if args.disable_mobile_base:
                 cmd.append("--disable-mobile-base")
             if args.disable_midflight_hotswap:
@@ -1183,7 +2464,9 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                 cmd.append("--quiet")
 
             w_env = os.environ.copy()
-            # Mesa software EGL exposes only device 0 (satisfies robosuite CUDA_VISIBLE_DEVICES assert!)
+            # Forward explicit --vision-server-url via private process env (never persisted in manifests/logs!)
+            if str(args.vision_server_url).strip():
+                w_env["SKYDIVE_VISION_URL"] = str(args.vision_server_url).strip()
             if use_mesa:
                 w_env["CUDA_VISIBLE_DEVICES"] = "0"
                 w_env["MUJOCO_EGL_DEVICE_ID"] = "0"
@@ -1209,18 +2492,60 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
                     raw_log_path.unlink(missing_ok=True)
                 except Exception:
                     pass
-            # Persist strictly sanitized worker logs (paths/URLs/tokens redacted!)
             sanitized_lines = [sanitize_artifact_text(ln, max_len=400) for ln in out_txt.splitlines()]
             log_path.write_text("\n".join(sanitized_lines) + "\n", encoding="utf-8")
             if proc.returncode != 0:
                 failed_gpus.append(gpu_slot)
 
     if failed_gpus:
-        run_meta["failed_gpus"] = failed_gpus
         print(f"[eval_robocasa] WARNING: worker exit non-zero on slots {failed_gpus}", flush=True)
 
     sys_end = sample_system_resources(gpu_ids)
-    matched_recs = _load_matching_records(out_dir, scheduled_jobs=scheduled_jobs, run_fingerprint=run_fp)
+    matched_recs, integ, ep_digests = _load_matching_records(
+        out_dir,
+        scheduled_jobs=scheduled_jobs,
+        run_fingerprint=run_fp,
+        run_id=run_id,
+        vision_identity_sha256=vision_identity_sha256,
+        require_scored_eligible=not diagnostic_only,
+        return_integrity=True,
+        return_digests=True,
+    )
+
+    attempts_hist = [
+        {
+            "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "n_new_jobs": len(pending_jobs),
+            "failed_gpus": [int(g) for g in failed_gpus],
+        }
+    ]
+    pre_agg = aggregate_records(matched_recs, scheduled_jobs=scheduled_jobs)
+    missing_total = int(pre_agg["n_missing_total"])
+    n_err_total = int(pre_agg.get("n_errors_total", 0))
+    n_grading_err = int(pre_agg.get("n_grading_errors_total", 0))
+    eff_failed_gpus = sorted(set(failed_gpus))
+
+    write_run_finalization(
+        out_dir,
+        run_id=run_id,
+        run_fingerprint=run_fp,
+        manifest_sha256=manifest_sha,
+        vision_identity_sha256=vision_identity_sha256,
+        diagnostic_only=diagnostic_only,
+        failed_gpus=eff_failed_gpus,
+        attempts=attempts_hist,
+        n_scheduled=len(scheduled_jobs),
+        n_errors=n_err_total,
+        n_grading_errors=n_grading_err,
+        n_missing=missing_total,
+        integrity=integ,
+        episode_digests=ep_digests,
+        sys_start=sys_start,
+        sys_end=sys_end,
+    )
+    run_meta["failed_gpus"] = eff_failed_gpus
+    run_meta["attempts"] = attempts_hist
+    run_meta["integrity"] = integ
     summary = write_summary_and_report(
         out_dir,
         matched_recs,
@@ -1229,13 +2554,24 @@ def run_all(args: argparse.Namespace) -> Tuple[Dict[str, Any], int]:
         sys_start=sys_start,
         sys_end=sys_end,
     )
-    missing_total = int(summary["aggregate"]["n_missing_total"])
+    bad_integ = sum(integ.values()) > 0
     print(
-        f"[eval_robocasa] Wrote summary & report "
-        f"(completed={len(matched_recs)}/{len(scheduled_jobs)}, missing={missing_total}).",
+        f"[eval_robocasa] Wrote summary, report & run_finalization.json "
+        f"(completed={len(matched_recs)}/{len(scheduled_jobs)}, missing={missing_total}, "
+        f"errors={n_err_total}, grading_errors={n_grading_err}, failed_gpus={eff_failed_gpus}, integrity={integ}).",
         flush=True,
     )
-    exit_code = 0 if (missing_total == 0 and not failed_gpus) else 1
+    exit_code = (
+        0
+        if (
+            missing_total == 0
+            and not eff_failed_gpus
+            and n_err_total == 0
+            and n_grading_err == 0
+            and not bad_integ
+        )
+        else 1
+    )
     return summary, exit_code
 
 
@@ -1249,7 +2585,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", default="openai/gpt-6.2-astra")
     p.add_argument("--robots", default="PandaOmron")
     p.add_argument("--env-split", default="pretrain", choices=["pretrain", "target", "all", "none"])
-    p.add_argument("--task-split", default="atomic_target", choices=["atomic_target", "atomic", "composite", "all"])
+    p.add_argument(
+        "--task-split",
+        default="atomic_target",
+        choices=["atomic_target", "atomic", "composite", "all", "custom"],
+    )
     p.add_argument("--tasks", default="auto", help="Comma-separated RoboCasa task names or 'auto'")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--seed-base", type=int, default=0)
@@ -1258,20 +2598,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--primary-camera", default=DEFAULT_PRIMARY_CAMERA)
     p.add_argument("--secondary-camera", default=DEFAULT_SECONDARY_CAMERA)
     p.add_argument("--wrist-camera", default=DEFAULT_WRIST_CAMERA)
+    p.add_argument("--enable-mobile-base", action="store_true")
     p.add_argument("--disable-mobile-base", action="store_true")
     p.add_argument("--gpus", default="0")
     p.add_argument("--workers", type=int, default=0)
     p.add_argument("--vision-base-port", type=int, default=18900)
     p.add_argument("--vision-server-url", default="")
+    p.add_argument("--expected-vision-weights-sha256", default="")
     p.add_argument("--skip-vision-health-check", action="store_true")
     p.add_argument("--output-dir", default="outputs/robocasa/run")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--recompute-report", action="store_true")
     p.add_argument("--max-turns", type=int, default=12)
     p.add_argument("--max-tokens", type=int, default=950)
-    p.add_argument("--otg-v-max", type=float, default=0.45)
-    p.add_argument("--otg-a-max", type=float, default=2.60)
-    p.add_argument("--otg-j-max", type=float, default=38.0)
+    p.add_argument("--max-episode-s", type=float, default=240.0)
+    p.add_argument("--otg-v-max", type=float, default=0.28)
+    p.add_argument("--otg-a-max", type=float, default=2.00)
+    p.add_argument("--otg-j-max", type=float, default=30.0)
     p.add_argument("--disable-midflight-hotswap", action="store_true")
     p.add_argument("--record-videos", action="store_true")
     p.add_argument("--quiet", action="store_true")
@@ -1288,3 +2631,4 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

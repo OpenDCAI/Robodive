@@ -135,7 +135,6 @@ def _norm3(v: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # Real-Robot Franka Panda URDF Kinematic Defaults (Zero Scene-Layout Assumptions)
 # ---------------------------------------------------------------------------
-DEFAULT_Z_TABLE_SAFE = 0.015
 DEFAULT_SHOULDER_POS = np.array([0.0, 0.0, 0.333], dtype=np.float64)
 DEFAULT_MAX_ARM_REACH_M = 0.96
 DEFAULT_MIN_BASE_RADIUS_M = 0.14
@@ -225,6 +224,8 @@ class QueuedPhase:
     commit_lock: bool = False
     estimated_duration_s: float = 0.45
     phase_id: int = 0
+    plan_id: Optional[Any] = None
+    adapter_phase_id: Optional[Any] = None
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -241,6 +242,10 @@ class QueuedPhase:
         if self.anchor_binding is not None:
             out["anchor_id"] = self.anchor_binding.anchor_id
             out["anchor_concept"] = self.anchor_binding.concept
+        if self.plan_id is not None:
+            out["_plan_id"] = self.plan_id
+        if self.adapter_phase_id is not None:
+            out["_phase_id"] = self.adapter_phase_id
         return out
 
     @classmethod
@@ -289,6 +294,8 @@ class QueuedPhase:
             commit_lock=is_commit,
             estimated_duration_s=float(max(0.05, float(est_s))),
             phase_id=int(raw.get("phase_id", phase_id)),
+            plan_id=raw.get("_plan_id"),
+            adapter_phase_id=raw.get("_phase_id"),
         )
 
 
@@ -840,6 +847,8 @@ class SharedControlState:
                         commit_lock=cur.active_phase.commit_lock,
                         estimated_duration_s=cur.active_phase.estimated_duration_s,
                         phase_id=cur.active_phase.phase_id,
+                        plan_id=cur.active_phase.plan_id,
+                        adapter_phase_id=cur.active_phase.adapter_phase_id,
                     )
                 new_hotswap_ts = now
                 changed = True
@@ -864,6 +873,8 @@ class SharedControlState:
                             commit_lock=qp.commit_lock,
                             estimated_duration_s=qp.estimated_duration_s,
                             phase_id=qp.phase_id,
+                            plan_id=qp.plan_id,
+                            adapter_phase_id=qp.adapter_phase_id,
                         )
                     )
                     changed = True
@@ -990,7 +1001,7 @@ class SafetyEnvelope:
     frame_id: str = "robot_base"
     shoulder_pos: Tuple[float, float, float] = (0.0, 0.0, 0.333)
     base_xy: Optional[Tuple[float, float]] = None
-    z_min: float = DEFAULT_Z_TABLE_SAFE
+    z_min: float = float("nan")
     z_max: float = DEFAULT_WORKSPACE_Z_MAX
     x_bounds: Tuple[float, float] = DEFAULT_WORKSPACE_X
     y_bounds: Tuple[float, float] = DEFAULT_WORKSPACE_Y
@@ -1000,7 +1011,7 @@ class SafetyEnvelope:
     force_hard_limit_n: Optional[float] = None
     force_sustain_s: float = 0.0
     max_telemetry_age_s: float = 0.25
-    support_plane_valid: bool = True
+    support_plane_valid: bool = False
 
     @property
     def effective_base_xy(self) -> Tuple[float, float]:
@@ -1027,8 +1038,8 @@ class SafetyEnvelope:
         wb = obs_d.get("workspace_bounds") if isinstance(obs_d.get("workspace_bounds"), Mapping) else {}
         plane_valid_raw = obs_d.get("support_plane_valid")
         if plane_valid_raw is None and env is not None:
-            plane_valid_raw = getattr(env, "support_plane_valid", True)
-        support_plane_valid = True if plane_valid_raw is None else bool(plane_valid_raw)
+            plane_valid_raw = getattr(env, "support_plane_valid", False)
+        support_plane_valid = bool(plane_valid_raw is True)
 
         if require_valid_workcell and (not support_plane_valid or not wb):
             raise ValueError(
@@ -1093,15 +1104,23 @@ class SafetyEnvelope:
             raw_z_min = wb.get("z_min")
         if raw_z_min is None and env is not None:
             raw_z_min = getattr(env, "z_table_safe", None)
-        z_min = float(raw_z_min) if (raw_z_min is not None and math.isfinite(float(raw_z_min))) else DEFAULT_Z_TABLE_SAFE
+        if raw_z_min is not None and math.isfinite(float(raw_z_min)):
+            z_min = float(raw_z_min)
+        else:
+            support_plane_valid = False
+            z_min = float("nan")
 
         raw_z_max = wb.get("z_max") if wb.get("z_max") is not None else obs_d.get("z_max")
         if raw_z_max is not None and math.isfinite(float(raw_z_max)):
             # Strictly honor explicit operator/workcell Z ceiling (never raise it!)
-            z_max = max(float(raw_z_max), z_min)
+            z_max = max(float(raw_z_max), z_min) if math.isfinite(z_min) else float(raw_z_max)
         else:
             # Default strictly from URDF reach sphere centered on shoulder_pos
-            z_max = max(float(shoulder_pos[2]) + max_reach_m, z_min + 0.15)
+            z_max = (
+                max(float(shoulder_pos[2]) + max_reach_m, z_min + 0.15)
+                if math.isfinite(z_min)
+                else float(shoulder_pos[2]) + max_reach_m
+            )
 
         raw_xb = wb.get("x") if wb.get("x") is not None else obs_d.get("x_bounds")
         x_bounds = (
@@ -1155,7 +1174,7 @@ def clamp_safety_envelope(
     *,
     cur_tcp: Optional[Sequence[float]] = None,
     envelope: Optional[SafetyEnvelope] = None,
-    z_min: float = DEFAULT_Z_TABLE_SAFE,
+    z_min: Optional[float] = None,
     z_max: float = DEFAULT_WORKSPACE_Z_MAX,
     x_bounds: Tuple[float, float] = DEFAULT_WORKSPACE_X,
     y_bounds: Tuple[float, float] = DEFAULT_WORKSPACE_Y,
@@ -1165,8 +1184,10 @@ def clamp_safety_envelope(
     min_base_radius_m: float = DEFAULT_MIN_BASE_RADIUS_M,
     force_limit_n: float = 350.0,
 ) -> np.ndarray:
-    """Clamp any 6-DoF TCP pose (target or emitted command) into the calibrated safety envelope."""
+    """Clamp any 6-DoF TCP pose into a calibrated safety envelope; fails closed without a calibrated floor."""
     if envelope is not None:
+        if getattr(envelope, "support_plane_valid", False) is not True or not math.isfinite(float(envelope.z_min)):
+            raise ValueError("support_plane_uncalibrated: SafetyEnvelope has invalid support plane or non-finite z_min.")
         z_min = float(envelope.z_min)
         z_max = float(envelope.z_max)
         x_bounds = envelope.x_bounds
@@ -1176,6 +1197,10 @@ def clamp_safety_envelope(
         max_reach_m = float(envelope.max_reach_m)
         min_base_radius_m = float(envelope.min_base_radius_m)
         force_limit_n = float(envelope.force_limit_n)
+    elif z_min is None or not math.isfinite(float(z_min)):
+        raise ValueError("support_plane_uncalibrated: explicit finite z_min or calibrated SafetyEnvelope is required.")
+    else:
+        z_min = float(z_min)
 
     sh_vec = (
         np.asarray(shoulder_pos[:3], dtype=np.float64)
@@ -1305,6 +1330,10 @@ class SmoothHotSwapOTG:
         self.safety_latch_reason: str = ""
         self._last_safe_gripper: float = 1.0
         self._force_overload_s: float = 0.0
+        self._rtc_blend_from_p: Optional[np.ndarray] = None
+        self._rtc_blend_from_R: Optional[np.ndarray] = None
+        self._rtc_blend_dur: float = 0.0
+        self._rtc_blend_elapsed: float = 0.0
 
     @property
     def config(self) -> OTGConfig:
@@ -1325,10 +1354,15 @@ class SmoothHotSwapOTG:
         initial_gripper: float = 1.0,
     ) -> None:
         """Initialize or reset OTG state cleanly to a measured robot TCP pose."""
-        tcp = clamp_safety_envelope(
-            initial_tcp,
-            envelope=self.cfg.safety,
-        )
+        if (
+            getattr(self.cfg.safety, "support_plane_valid", False) is True
+            and math.isfinite(float(self.cfg.safety.z_min))
+        ):
+            tcp = clamp_safety_envelope(initial_tcp, envelope=self.cfg.safety)
+        else:
+            tcp = np.asarray(initial_tcp[:6], dtype=np.float64).copy()
+            if tcp.shape[0] < 6 or not np.all(np.isfinite(tcp)):
+                raise ValueError(f"Non-finite initial_tcp passed to SmoothHotSwapOTG.reset: {initial_tcp!r}")
         self.pos = tcp[:3].copy()
         self.rot = euler_xyz_to_mat(tcp[3:6])
         if initial_vel is not None:
@@ -1353,6 +1387,24 @@ class SmoothHotSwapOTG:
         self.safety_latch_reason = ""
         self._force_overload_s = 0.0
         self._initialized = True
+
+    def start_rtc_blend(
+        self, prev_target_tcp: Sequence[float], *, blend_duration_s: float = 0.20
+    ) -> None:
+        """Start a quintic C^2 minimum-jerk cross-fade from prev_target_tcp onto incoming RTC targets."""
+        dur = max(0.0, min(0.5, float(blend_duration_s)))
+        if dur <= 1e-4 or len(prev_target_tcp) < 6:
+            self._rtc_blend_dur = 0.0
+            self._rtc_blend_from_p = None
+            self._rtc_blend_from_R = None
+            return
+        arr = np.asarray(prev_target_tcp[:6], dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            return
+        self._rtc_blend_from_p = arr[:3].copy()
+        self._rtc_blend_from_R = euler_xyz_to_mat(arr[3:6])
+        self._rtc_blend_dur = dur
+        self._rtc_blend_elapsed = 0.0
 
     def latch_safety_stop(self, reason: str) -> None:
         """Latch an active jerk-limited braking stop and freeze gripper actuation."""
@@ -1523,6 +1575,24 @@ class SmoothHotSwapOTG:
         preserving strict continuity across hot-swaps, reversals, scale drops, and lag.
         """
         saf = self.cfg.safety
+        if (getattr(saf, "support_plane_valid", False) is not True) or (
+            not math.isfinite(float(saf.z_min))
+        ):
+            self.safety_latched = True
+            self.safety_reason = "uncalibrated_support_plane"
+            hold_src = (
+                current_pos
+                if current_pos is not None
+                else np.concatenate([self.pos, mat_to_euler_xyz(self.rot)])
+            )
+            hold_cmd = np.asarray(hold_src, dtype=np.float64).reshape(-1)[:6].copy()
+            self.pos = hold_cmd[:3].copy()
+            self.vel = np.zeros(3, dtype=np.float64)
+            self.acc = np.zeros(3, dtype=np.float64)
+            self.rot = euler_xyz_to_mat(hold_cmd[3:6])
+            self.omega = np.zeros(3, dtype=np.float64)
+            self.alpha = np.zeros(3, dtype=np.float64)
+            return hold_cmd
         z_floor = float(saf.z_min if z_min is None else max(saf.z_min, float(z_min)))
         tgt = clamp_safety_envelope(
             target_pos,
@@ -1539,6 +1609,23 @@ class SmoothHotSwapOTG:
         )
         tgt_p = tgt[:3]
         tgt_R = euler_xyz_to_mat(tgt[3:6])
+        if (
+            self._rtc_blend_dur > 0.0
+            and self._rtc_blend_from_p is not None
+            and self._rtc_blend_from_R is not None
+            and not braking_stop
+        ):
+            self._rtc_blend_elapsed += max(0.0, float(dt))
+            u = min(1.0, self._rtc_blend_elapsed / self._rtc_blend_dur)
+            w = (u ** 3) * (10.0 - 15.0 * u + 6.0 * (u ** 2))
+            tgt_p = (1.0 - w) * self._rtc_blend_from_p + w * tgt_p
+            tgt_p[2] = max(z_floor, float(tgt_p[2]))
+            d_rv = rotmat_to_rotvec(tgt_R @ self._rtc_blend_from_R.T)
+            tgt_R = rotvec_to_rotmat(w * d_rv) @ self._rtc_blend_from_R
+            if u >= 1.0:
+                self._rtc_blend_dur = 0.0
+                self._rtc_blend_from_p = None
+                self._rtc_blend_from_R = None
 
         if not self._initialized:
             if current_pos is not None:
@@ -1638,7 +1725,7 @@ class SmoothHotSwapOTG:
         now = time.perf_counter()
 
         # 1. Validate workcell calibration & safety telemetry; latch faults immediately
-        if not saf.support_plane_valid and z_min is None:
+        if not saf.support_plane_valid:
             self.latch_safety_stop("uncalibrated_support_plane")
         elif current_tcp is not None and not np.all(np.isfinite(np.asarray(current_tcp[:6], dtype=np.float64))):
             self.latch_safety_stop("non_finite_current_tcp")
@@ -1779,6 +1866,7 @@ class SmoothHotSwapOTG:
         rot_tol_rad: float = 0.06,
         vel_tol_mps: float = 0.04,
         measured_tcp: Optional[Sequence[float]] = None,
+        symmetric_jaw: bool = False,
     ) -> bool:
         """Check whether the trajectory (and optionally measured plant TCP) has converged."""
         tgt = np.asarray(target_pos[:6], dtype=np.float64)
@@ -1788,5 +1876,223 @@ class SmoothHotSwapOTG:
 
         pe = _norm3(tgt[:3] - p_chk)
         re = _norm3(rotmat_to_rotvec(tgt_R @ R_chk.T))
+        if symmetric_jaw:
+            # 180-deg parallel-jaw Z-symmetry (physically identical jaw opening for symmetric open gripper)
+            R_z180 = np.diag([-1.0, -1.0, 1.0])
+            re = min(re, _norm3(rotmat_to_rotvec((tgt_R @ R_z180) @ R_chk.T)))
         vn = _norm3(self.vel)
         return pe <= pos_tol_m and re <= rot_tol_rad and vn <= vel_tol_mps
+
+
+_RTC_COMMIT_PHASE_NAMES = frozenset({"grasp", "release", "descend", "push", "align"})
+
+
+def predict_handover_state(
+    active_phase: Optional[QueuedPhase],
+    phase_queue: Sequence[QueuedPhase],
+    current_tcp: Sequence[float],
+    *,
+    delay_s: float,
+    v_nom_mps: float = 0.40,
+) -> Dict[str, Any]:
+    """Predict future handover pose x_hat(t_req + d_est) along the committed OTG queue.
+
+    Stops cleanly before any contact/jaw commit_lock phase so it never extrapolates past
+    an uncommitted grasp/release transition.
+    """
+    cur = np.asarray(current_tcp[:3], dtype=np.float64)
+    rem_t = max(0.0, float(delay_s))
+    v_base = max(0.05, float(v_nom_mps))
+    seq: List[QueuedPhase] = []
+    if active_phase is not None:
+        seq.append(active_phase)
+    seq.extend(phase_queue)
+
+    pred_xyz = cur.copy()
+    pred_phase = active_phase.name if active_phase is not None else "idle"
+    pred_speed = 0.0
+
+    for ph in seq:
+        if ph.commit_lock:
+            break
+        dst = np.asarray(ph.tcp_pose[:3], dtype=np.float64)
+        seg = dst - pred_xyz
+        dist = float(np.linalg.norm(seg))
+        _sp_map = {"fast": 1.0, "normal": 0.75, "precise": 0.45}
+        _sp_scale = float(getattr(ph, "speed_scale", _sp_map.get(str(getattr(ph, "speed", "normal")).lower(), 0.75)))
+        v_eff = max(0.05, v_base * max(0.2, _sp_scale))
+        dur = dist / v_eff if dist > 1e-5 else 0.0
+        if rem_t >= dur:
+            pred_xyz = dst.copy()
+            rem_t -= dur
+            pred_phase = ph.name
+            pred_speed = 0.0
+        else:
+            frac = rem_t / max(dur, 1e-6)
+            pred_xyz = pred_xyz + frac * seg
+            pred_phase = ph.name
+            pred_speed = v_eff
+            rem_t = 0.0
+            break
+
+    return {
+        "delay_s": round(float(delay_s), 2),
+        "pred_tcp": [round(float(pred_xyz[0]), 4), round(float(pred_xyz[1]), 4), round(float(pred_xyz[2]), 4)],
+        "pred_speed_mps": round(float(pred_speed), 3),
+        "pred_phase": str(pred_phase),
+    }
+
+
+def can_rtc_prune_phase(
+    phase: Mapping[str, Any],
+    successor: Optional[Mapping[str, Any]],
+    *,
+    req_tcp: Sequence[float],
+    current_tcp: Sequence[float],
+    current_gripper: Optional[float] = None,
+    current_speed_mps: Optional[float] = None,
+    current_gripper_width_m: Optional[float] = None,
+    empty_grasp_width_m: float = 0.004,
+    gripper_open_width_m: float = 0.078,
+    gripper_open_tol_m: float = 0.010,
+    expected_unloaded_width_fn: Optional[Any] = None,
+    gripper_epoch_changed: bool = False,
+    commit_guard_active: bool = False,
+    reach_tol_m: Optional[float] = None,
+    rot_tol_rad: Optional[float] = None,
+) -> bool:
+    """Single shared successor-aware + measured-aperture RTC prune predicate (#971 B4).
+
+    Used identically by BOTH batch `prune_traversed_prefix()` and incremental `_ThreeClockEpisode.accept()`
+    so batch and streamed decode orders produce bit-identical pruning decisions.
+    """
+    if gripper_epoch_changed or commit_guard_active:
+        return False
+    pname = str(phase.get("name", "")).lower()
+    if (
+        pname not in {"move", "approach"}
+        or pname in _RTC_COMMIT_PHASE_NAMES
+        or pname in ("grasp", "release", "open", "close")
+        or pname == "rotate"
+    ):
+        return False
+    pose = phase.get("tcp_pose")
+    if not pose or len(pose) < 3:
+        return False
+
+    req_p = np.asarray(req_tcp[:3], dtype=np.float64)
+    cur_p = np.asarray(current_tcp[:3], dtype=np.float64)
+    if float(np.linalg.norm(cur_p - req_p)) < 0.015:
+        return False
+
+    g0 = float(phase.get("gripper", current_gripper if current_gripper is not None else 1.0))
+    # #945 B4: Never prune expect_holding=True phases (preserves drop watchdog), and forbid
+    # pruning across ANY gripper setpoint change (> 1e-3) or 0.5 boundary!
+    if phase.get("expect_holding") is True:
+        return False
+    if current_gripper is not None and (
+        ((g0 < 0.5) != (float(current_gripper) < 0.5)) or abs(g0 - float(current_gripper)) > 1e-3
+    ):
+        return False
+
+    # #971 B4: Require live measured encoder aperture convergence matching g0 (fail-closed if None/non-finite)!
+    if current_gripper_width_m is None or not math.isfinite(float(current_gripper_width_m)):
+        return False
+    w_cur = float(current_gripper_width_m)
+    open_thresh = max(0.010, float(gripper_open_width_m) - float(gripper_open_tol_m))
+    if g0 >= 0.85:
+        if w_cur < open_thresh:
+            return False
+    elif g0 <= 0.15:
+        if w_cur < float(empty_grasp_width_m) or w_cur >= open_thresh:
+            return False
+    else:
+        target_w = g0 * float(gripper_open_width_m)
+        if callable(expected_unloaded_width_fn):
+            try:
+                _tw = expected_unloaded_width_fn(g0)
+                if _tw is not None and math.isfinite(float(_tw)):
+                    target_w = float(_tw)
+            except Exception:
+                pass
+        if abs(w_cur - target_w) > 0.008:
+            return False
+
+    # #971 B4: Forbid pruning whenever successor is a named jaw phase OR changes gripper (> 1e-3)!
+    if successor is not None:
+        sname = str(successor.get("name", "")).lower()
+        if sname in ("grasp", "release", "open", "close"):
+            return False
+        g1 = float(successor.get("gripper", g0))
+        if ((g0 < 0.5) != (g1 < 0.5)) or abs(g0 - g1) > 1e-3:
+            return False
+
+    # #919 B4: Enforce exact speed-appropriate execution tolerances (pos, rot, vel) before pruning!
+    sp_lbl = str(phase.get("speed", "normal") or "normal").lower()
+    sp_pos_tol = 0.015 if sp_lbl == "fast" else (0.008 if sp_lbl == "precise" else 0.012)
+    sp_rot_tol = 0.14 if sp_lbl == "fast" else 0.09
+    sp_vel_tol = 0.18 if sp_lbl == "fast" else 0.10
+    eff_pos_tol = sp_pos_tol if reach_tol_m is None else min(float(reach_tol_m), sp_pos_tol)
+    eff_rot_tol = sp_rot_tol if rot_tol_rad is None else min(float(rot_tol_rad), sp_rot_tol)
+    if current_speed_mps is not None and float(current_speed_mps) > sp_vel_tol:
+        return False
+    wp = np.asarray(pose[:3], dtype=np.float64)
+    if float(np.linalg.norm(wp - cur_p)) > eff_pos_tol:
+        return False
+    if len(pose) >= 6 and len(current_tcp) >= 6:
+        r_cur = euler_xyz_to_mat(current_tcp[3:6])
+        r_tgt = euler_xyz_to_mat(pose[3:6])
+        if float(np.linalg.norm(rotmat_to_rotvec(r_cur.T @ r_tgt))) > eff_rot_tol:
+            return False
+    return True
+
+
+def prune_traversed_prefix(
+    phases: Sequence[Mapping[str, Any]],
+    *,
+    req_tcp: Sequence[float],
+    current_tcp: Sequence[float],
+    current_gripper: Optional[float] = None,
+    current_speed_mps: Optional[float] = None,
+    current_gripper_width_m: Optional[float] = None,
+    empty_grasp_width_m: float = 0.004,
+    gripper_open_width_m: float = 0.078,
+    gripper_open_tol_m: float = 0.010,
+    expected_unloaded_width_fn: Optional[Any] = None,
+    gripper_epoch_changed: bool = False,
+    commit_guard_active: bool = False,
+    reach_tol_m: Optional[float] = None,
+    rot_tol_rad: Optional[float] = None,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Prune leading free-space phases already traversed during inference [t_req, t_arr].
+
+    Strictly honors commit_lock phases (grasp/release/descend/push/align), gripper transitions,
+    measured encoder aperture, and gripper_epoch / Contact-Commit Guard 鈥?always preserves >= 1 phase.
+    """
+    out = [dict(p) for p in phases]
+    if len(out) <= 1 or gripper_epoch_changed or commit_guard_active:
+        return out, 0
+
+    pruned = 0
+    while len(out) > 1:
+        if not can_rtc_prune_phase(
+            out[0],
+            out[1],
+            req_tcp=req_tcp,
+            current_tcp=current_tcp,
+            current_gripper=current_gripper,
+            current_speed_mps=current_speed_mps,
+            current_gripper_width_m=current_gripper_width_m,
+            empty_grasp_width_m=empty_grasp_width_m,
+            gripper_open_width_m=gripper_open_width_m,
+            gripper_open_tol_m=gripper_open_tol_m,
+            expected_unloaded_width_fn=expected_unloaded_width_fn,
+            gripper_epoch_changed=gripper_epoch_changed,
+            commit_guard_active=commit_guard_active,
+            reach_tol_m=reach_tol_m,
+            rot_tol_rad=rot_tol_rad,
+        ):
+            break
+        out.pop(0)
+        pruned += 1
+    return out, pruned

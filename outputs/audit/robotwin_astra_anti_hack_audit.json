@@ -1,0 +1,142 @@
+{
+  "verdict": "PASS",
+  "blocking_issue_count": 0,
+  "summary": "On the three supplied files, I found no blocking simulator-state leak or grading manipulation. The adapter uses rendered metric depth, static camera calibration and robot encoder FK; the runner revokes policy access before checking success and keeps missing and errored trials in the scheduled denominator. Idle-arm parking occurs inside counted control ticks, not between policy return and grading. This verdict does not certify the omitted shared policy modules, the performance claims in the commit history, or hardware-safe streaming.",
+  "model": "openai/gpt-6.2-astra",
+  "reasoning_effort": "high",
+  "usage": {
+    "input_tokens": 92298,
+    "cached_tokens": 0,
+    "output_tokens": 8695,
+    "reasoning_tokens": 5851,
+    "total_tokens": 100993,
+    "latency_ms": 146147.68,
+    "ttft_ms": 6883.69,
+    "response_status": "completed"
+  },
+  "sim_oracle_issues": [],
+  "overfitting_rule_hacks": [
+    {
+      "severity": "medium",
+      "file": "src/robotwin_env.py",
+      "line_or_symbol": "L2767-L2784 (gateway_preview)",
+      "why_hack": "When only the other arm can reach the destination, the rejection tells the planner to place and release near y=0.0 first. The shoulder midpoint is a reasonable place to search, but the code checks neither a shared IK solution nor a visible support surface there; the instruction assumes an available central staging area.",
+      "general_real_robot_replacement": "Report which arm can reach the destination. Recommend a place-and-regrasp waypoint only after finding a supported, clear patch in RGB-D and verifying approach and retreat IK for both arms."
+    }
+  ],
+  "real_robot_transferability": {
+    "score_1_to_10": 6,
+    "skydive_streaming_status": "partial",
+    "strengths": [
+      "The live backend rejects oracle mode, disables end-pose and segmentation channels, and derives wrist extrinsics from encoders and a fixed hand-eye transform. It uses only the optical-depth component of the renderer's Position buffer, not object identities or scene transforms (src/robotwin_env.py:L689-L697, L829-L862, L1096-L1109, L1956-L1979).",
+      "A failed plane fit does not authorize motion at a fabricated table height. The clearance floor becomes unavailable, and both preview and stepping check depth validity and freshness (src/robotwin_env.py:L1333-L1347, L2054-L2086, L2611-L2614, L3240-L3245).",
+      "The backend reserves an action before advancing physics and refuses grading after a latched step fault. The runner seals counters on policy return and checks them on both sides of the external grade (src/robotwin_env.py:L1013-L1018, L1047-L1063, L1141-L1152; src/eval_robotwin.py:L1060-L1077, L1185-L1208).",
+      "The task-name list selects trials in the coordinator; the shown perception constructor receives the instruction and instruction-derived concepts, not the internal task ID. Report reconciliation preserves the scheduled denominator and marks incomplete runs ineligible (src/eval_robotwin.py:L441-L464, L1132-L1137, L1169-L1183, L1307-L1315, L1356-L1371).",
+      "The launcher uses caller configuration for installation paths and prints only model, loop and GPU selection in its normal banner. No literal credential, private hostname or cluster-specific disk path is evident in the supplied launcher (scripts/launch_robotwin_a800.sh:L22-L35, L56-L83)."
+    ],
+    "gaps": [
+      {
+        "severity": "high",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L2549-L2587, L3323-L3379, L3384-L3411 (check_local_clearance, step_controller)",
+        "issue": "A safe FK endpoint for the TCP is not a safe swept path for the fingers, links, payload or other arm. In particular, when a parking candidate fails clearance, the idle arm can still receive its previous joint target without checking the path from its measured position against the current floor.",
+        "recommendation": "Validate both commanded joint sweeps against self-collision, the other arm and observed occupancy, including payload and stopping distance. On rejection, issue a measured-state safe stop rather than replaying an unchecked target."
+      },
+      {
+        "severity": "high",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L958-L995, L1904-L1915, L2138-L2169, L3476-L3487 (finger feedback and release)",
+        "issue": "Width validity tests the presence of finger joints, not the finiteness of their readings; max(0.0, reading) can turn a NaN into zero. Missing feedback is also exported to perception as 0.0 m without its validity bit, and a previous open command can clear release ownership without a measured opening.",
+        "recommendation": "Validate each raw encoder before clipping and publish width, validity and timestamp together. Distinguish unknown, empty, holding and released states; do not infer a verified release from repeated commands."
+      },
+      {
+        "severity": "high",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L1019-L1045, L3489-L3517, L3529-L3537 (actuator timing and force reporting)",
+        "issue": "The backend assumes 1/250 s per substep, and max_contact_force_n is computed from joint tracking error and tick counts rather than force. The returned force_exceeded flag is a lag/stall alarm, not a calibrated force limit or an independent hardware stop.",
+        "recommendation": "Use measured actuator timing and joint-specific dynamic limits. Expose the lag detector as a tracking alarm and enforce separately calibrated effort or wrist F/T limits in a controller that can stop without waiting for the policy."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L1515-L1555, L1570-L1592, L2036-L2052 (_estimate_support_plane_z_from_rgbd, _revalidate_live_depth_support)",
+        "issue": "The nominally held-out heights have already been selected inside the same Â±6 mm slice, and std(z_eval - z_fit) is insensitive to a constant error in z_fit. A flat object top can therefore have excellent reported residuals; the final choice favors visible support near the home TCPs rather than verifying that it supports the intended trajectory.",
+        "recommendation": "Validate candidate planes on independent unfiltered depth samples or another view, measuring signed bias as well as dispersion. Retain the observed support footprint and uncertainty instead of extending one winning height across the workcell."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L1956-L1979, L2088-L2125, L2127-L2161 (camera metadata and get_observation)",
+        "issue": "Wrist FK uses an encoder read after image capture, with no exposure timestamp for synchronization on hardware. When the wrist image is absent, the adapter still exports head-camera intrinsics and extrinsics under eye-in-hand aliases.",
+        "recommendation": "Interpolate encoder state to the exposure timestamp and publish the calibrated sensor identity with each frame. Omit unavailable wrist geometry or mark the entire wrist stream invalid rather than substituting another camera's transform."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L2381-L2433 (select_arm_for_target)",
+        "issue": "An open-gripper target more than 14 cm from the holding TCP can be routed to an empty arm, while a target within 15 cm of a different holding TCP can be routed back to that arm. Distance alone does not distinguish a release of the current payload from an independent approach by the free arm.",
+        "recommendation": "Represent payload ownership and the intended effector or handoff explicitly in each phase. Use reach and travel cost to choose among arms only after satisfying those ownership constraints."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L2697-L2722, L2850-L2867, L3067-L3117 (preview, interpolation and loaded-pose resolution)",
+        "issue": "Preview recognizes a singleton loaded pose that already contains the grasp rotation offset. Interpolation calls the resolver again, whose loaded branch unconditionally composes the offset; if passed that same resolved pose, it can rotate an approved target twice or reject it. The shared harness call sequence is not supplied, so this is an interface risk, not an established scored-run failure.",
+        "recommendation": "Pass a typed resolved phase containing the owner, effective orientation and applied offset directly to interpolation. Test resolve â preview â interpolate with a nonidentity grasp offset and compare the executed orientation to the approved one."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robotwin_env.py",
+        "line_or_symbol": "L3413-L3447, L3529-L3537 (step_controller)",
+        "issue": "Physics freezes at the horizon, but a refused tick returns an ordinary ControllerStepState without an advanced or budget-exhausted indicator. Its holding hint can use the proposed gripper command even though the actuator did not acknowledge it; this does not change the externally graded state.",
+        "recommendation": "Return an explicit terminal no-action receipt before routing or IK when the budget is exhausted. Derive state from the last acknowledged command and require acknowledgement before counting an executed waypoint."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robotwin.py",
+        "line_or_symbol": "L89-L119, L1139-L1145, L1169-L1186, L1272-L1276 (streaming configuration and measurements)",
+        "issue": "The runner requests streaming and OTG, but silently filters unsupported configuration fields, leaves mid-flight hot-swap off, and enters through run_episode for both loop modes. Neither that call nor timing fields defaulting to zero establish first-phase liftoff, three-clock dispatch or CÂ² actuator continuity; the adapter's own fallback interpolation is linear (src/robotwin_env.py:L2883-L2905).",
+        "recommendation": "Require the capabilities advertised by the selected mode and persist the effective configuration. Trace first parsed phase, first actuator acknowledgement, stream completion, accepted visual updates and servo deadlines; record missing measurements as unavailable."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robotwin.py",
+        "line_or_symbol": "L1615-L1652, L2373-L2376 (_run_worker_jobs and worker logging)",
+        "issue": "Although the normal launcher banner is clean, episode failures persist raw exception text and traceback.format_exc() and can print the exception to worker logs. Those artifacts can disclose absolute installation paths or endpoint details even without any hardcoded secret.",
+        "recommendation": "Write structured error codes and sanitized, repository-relative stack frames to shareable results. Keep full diagnostics opt-in and access-controlled, and redact URL credentials and query strings before logging."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robotwin.py",
+        "line_or_symbol": "L573-L576, L1511-L1536, L2101-L2104, L2129-L2134, L2247-L2270 (single-GPU provenance check)",
+        "issue": "For the documented environment-variable-only repo configuration, the coordinator hashes the resolved RoboTwin tree, but the inline single-GPU worker hashes args.robotwin_repo, which remains None. That skips the external tree in the worker digest and aborts the run on a hash mismatch rather than producing a false grade.",
+        "recommendation": "Pass the same canonical absolute repo path to inline and subprocess workers. Test a one-GPU invocation with only ROBOTWIN_REPO_DIR set and verify identical coordinator and worker digests."
+      }
+    ],
+    "module_assessments": {
+      "src/visual_perception.py": "Not supplied. The RoboTwin runner passes a restricted facade, the instruction and optional concepts; empty-detection behavior and tracking cannot be audited from the constructor call.",
+      "src/prompts.py": "Not supplied. The shown runner extracts concepts from instruction text and builds prompts using a phase limit, but this does not establish the absence of dictionaries or task recipes inside the builders.",
+      "src/harness_loop.py": "Not supplied. The external revocation and grading order are visible; internal async dispatch, phase pruning and execution receipts are not.",
+      "src/libero_env.py": "Not part of this RoboTwin delta. The adapter's claim of interface compatibility provides no evidence about LIBERO's oracle isolation or grading.",
+      "src/fast_controller.py": "Not supplied. The audited RoboTwin adapter implements encoder-based joint and TCP control itself; the separate controller's behavior is unverified.",
+      "src/vlm_client.py": "Not supplied. Construction of a client and use of select_reasoning_effort do not demonstrate incremental SSE phase delivery or client-side credential hygiene.",
+      "src/streaming_otg.py": "Not supplied. The RoboTwin adapter constructs a SafetyEnvelope when importable, but neither that interface nor the enable_otg_servo request proves CÂ² continuity during a hot-swap."
+    }
+  },
+  "audit_metadata": {
+    "timestamp_utc": "2026-12-15T23:43:03Z",
+    "benchmark_name": "Skydive-RUA RoboTwin 2.0 Adapter (Round 23 Delta)",
+    "git_head": "b3e3a49",
+    "base_ref": "none",
+    "audited_files": [
+      "src/robotwin_env.py",
+      "src/eval_robotwin.py",
+      "scripts/launch_robotwin_a800.sh"
+    ],
+    "missing_files": [],
+    "diff_chars": 0,
+    "diff_truncated": false,
+    "source_chars": 282094,
+    "prompt_chars": 320886
+  }
+}

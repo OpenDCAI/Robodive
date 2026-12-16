@@ -1,0 +1,4871 @@
+{
+  "benchmark": "RoboDojo (Dual-Arm ARX X5, IsaacSim 5.1.0, Analytical X5Kinematics, Official raw_score_list)",
+  "allow_sim_oracle": false,
+  "verified_runs": {
+    "astra_32ep_record": {
+      "episodes": 32,
+      "solved": 9,
+      "cr_pct": 28.12,
+      "avg_official_score": 34.53,
+      "avg_perc_ms": 820,
+      "succ_wall_s": 143.63,
+      "tasks_solved": [
+        "arrange_largest_number (2/2)",
+        "stack_bowls (2/2)",
+        "classify_objects",
+        "classify_objects_by_language",
+        "cover_blocks",
+        "stack_blocks",
+        "stack_blocks_by_language"
+      ]
+    },
+    "astra_core6_async": {
+      "episodes": 12,
+      "solved": 5,
+      "cr_pct": 41.67,
+      "avg_official_score": 48.75,
+      "p50_wall_s": 121.5
+    },
+    "deepseek_20ep_stream": {
+      "episodes": 20,
+      "solved": 4,
+      "cr_pct": 20.0,
+      "avg_official_score": 14.25,
+      "succ_wall_s": 136.8
+    },
+    "deepseek_20ep_t32": {
+      "episodes": 20,
+      "solved": 3,
+      "cr_pct": 15.0,
+      "avg_official_score": 15.0,
+      "highlight": "stack_blocks 2/2 sweep (89.8s/101.8s) + general_pickup 20.2s (2t)"
+    }
+  },
+  "traces": [
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "stack_blocks_by_language",
+      "suite": "RoboDojo",
+      "instruction": "stack the blocks from bottom to top in the order of blue, yellow, and orange, then reset the robot arm.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 52.49,
+      "total_turns": 4,
+      "sim_steps": 245,
+      "note": "52.5s 4-turn language-conditioned block stacking (score=100.0)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stack yellow on blue",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 781.2,
+          "vlm_wall_ms": 3847.7,
+          "ttfa_ms": 2568.9,
+          "exec_wall_ms": 19972.2,
+          "visible_pause_ms": 3350.0,
+          "sim_steps": 126,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.319,
+                0.358,
+                0.13,
+                3.1416,
+                0.0,
+                0.908
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.319,
+                0.358,
+                0.021,
+                3.1416,
+                0.0,
+                0.908
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.319,
+                0.358,
+                0.021,
+                3.1416,
+                0.0,
+                0.908
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.319,
+                0.358,
+                0.135,
+                3.1416,
+                0.0,
+                0.908
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.135,
+                3.1416,
+                0.0,
+                0.858
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.052,
+                3.1416,
+                0.0,
+                0.858
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.052,
+                3.1416,
+                0.0,
+                0.858
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.14,
+                3.1416,
+                0.0,
+                0.858
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stack orange block",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 711.7,
+          "vlm_wall_ms": 3736.6,
+          "ttfa_ms": 4085.5,
+          "exec_wall_ms": 14868.9,
+          "visible_pause_ms": 3440.0,
+          "sim_steps": 85,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.372,
+                -0.148,
+                0.139,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.372,
+                -0.148,
+                0.022,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.372,
+                -0.148,
+                0.022,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.372,
+                -0.148,
+                0.14,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.14,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.083,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.083,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.315,
+                -0.075,
+                0.159,
+                3.1416,
+                0.0,
+                -3.562
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Reset right arm",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1329.2,
+          "vlm_wall_ms": 3152.7,
+          "ttfa_ms": 3281.9,
+          "exec_wall_ms": 6564.3,
+          "visible_pause_ms": 2356.9,
+          "sim_steps": 32,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Complete arm reset",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 828.2,
+          "vlm_wall_ms": 3943.7,
+          "ttfa_ms": 4071.0,
+          "exec_wall_ms": 348.2,
+          "visible_pause_ms": 1069.0,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "stack_blocks",
+      "suite": "RoboDojo",
+      "instruction": "Stack the three blocks with different textures.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 54.17,
+      "total_turns": 4,
+      "sim_steps": 304,
+      "note": "54.2s 4-turn dual-arm block stacking (score=100.0)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stack purple on dark",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1023.5,
+          "vlm_wall_ms": 4217.3,
+          "ttfa_ms": 3080.0,
+          "exec_wall_ms": 18234.9,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 114,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.35,
+                -0.193,
+                0.135,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.35,
+                -0.193,
+                0.023,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.35,
+                -0.193,
+                0.023,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.35,
+                -0.193,
+                0.13,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.13,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.049,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.049,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.135,
+                3.1416,
+                0.0,
+                2.5836
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place final block",
+          "num_phases_planned": 10,
+          "completed_phases": [
+            "lift",
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "SUPERSEDED",
+          "perception_ms": 1552.8,
+          "vlm_wall_ms": 3567.5,
+          "ttfa_ms": 1949.4,
+          "exec_wall_ms": 16897.8,
+          "visible_pause_ms": 2001.4,
+          "sim_steps": 109,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.135,
+                3.1416,
+                0.0,
+                2.584
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.373,
+                -0.242,
+                0.135,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.373,
+                -0.242,
+                0.021,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.373,
+                -0.242,
+                0.021,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.373,
+                -0.242,
+                0.135,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.135,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.081,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.081,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.16,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Clear completed stack",
+          "num_phases_planned": 2,
+          "completed_phases": [],
+          "receipt_status": "SUPERSEDED",
+          "perception_ms": 2348.7,
+          "vlm_wall_ms": 2725.5,
+          "ttfa_ms": 2211.2,
+          "exec_wall_ms": 5959.9,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 38,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.268,
+                -0.276,
+                0.175,
+                3.1416,
+                0.0,
+                2.513
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Retract right arm",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1170.3,
+          "vlm_wall_ms": 4183.2,
+          "ttfa_ms": 3645.3,
+          "exec_wall_ms": 6661.8,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 43,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "stack_bowls",
+      "suite": "RoboDojo",
+      "instruction": "Stack the three bowls together.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 64.2,
+      "total_turns": 3,
+      "sim_steps": 285,
+      "note": "64.2s 3-turn bowl stacking (2/2 sweep, score=100.0)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Nest third bowl",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 546.5,
+          "vlm_wall_ms": 6981.1,
+          "ttfa_ms": 2378.6,
+          "exec_wall_ms": 25812.3,
+          "visible_pause_ms": 2925.2,
+          "sim_steps": 133,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.473,
+                -0.226,
+                0.158,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.473,
+                -0.226,
+                0.035,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.473,
+                -0.226,
+                0.035,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.473,
+                -0.226,
+                0.158,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.328,
+                0.015,
+                0.158,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.328,
+                0.015,
+                0.083,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.328,
+                0.015,
+                0.083,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.328,
+                0.015,
+                0.158,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Nest remaining bowl",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 387.0,
+          "vlm_wall_ms": 3679.8,
+          "ttfa_ms": 3869.5,
+          "exec_wall_ms": 33785.8,
+          "visible_pause_ms": 957.1,
+          "sim_steps": 150,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.309,
+                0.4,
+                0.158,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.309,
+                0.4,
+                0.036,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.309,
+                0.4,
+                0.036,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.309,
+                0.4,
+                0.166,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.342,
+                0.113,
+                0.166,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.342,
+                0.113,
+                0.116,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.342,
+                0.113,
+                0.116,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.342,
+                0.113,
+                0.171,
+                3.1416,
+                0.0,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Complete ready retract",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 422.3,
+          "vlm_wall_ms": 3928.2,
+          "ttfa_ms": 4058.5,
+          "exec_wall_ms": 386.8,
+          "visible_pause_ms": 15.0,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "arrange_largest_number",
+      "suite": "RoboDojo",
+      "instruction": "Arrange the numbers from left to right to form the largest possible number, and place them on the pad.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 99.22,
+      "total_turns": 7,
+      "sim_steps": 421,
+      "note": "99.2s 7-turn spatial reasoning + dual-arm number arrangement (2/2 sweep, score=100.0)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place zero rightmost",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 849.8,
+          "vlm_wall_ms": 7402.4,
+          "ttfa_ms": 5997.0,
+          "exec_wall_ms": 15192.9,
+          "visible_pause_ms": 6846.8,
+          "sim_steps": 94,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.28,
+                -0.246,
+                0.105,
+                3.1416,
+                0.0,
+                -0.796
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.28,
+                -0.246,
+                0.012,
+                3.1416,
+                0.0,
+                -0.796
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.28,
+                -0.246,
+                0.012,
+                3.1416,
+                0.0,
+                -0.796
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.28,
+                -0.246,
+                0.105,
+                3.1416,
+                0.0,
+                -0.796
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.365,
+                -0.126,
+                0.105,
+                3.1416,
+                0.0,
+                -0.818
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.365,
+                -0.126,
+                0.013,
+                3.1416,
+                0.0,
+                -0.818
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.365,
+                -0.126,
+                0.013,
+                3.1416,
+                0.0,
+                -0.818
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.365,
+                -0.126,
+                0.105,
+                3.1416,
+                0.0,
+                -0.818
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place three second",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 726.1,
+          "vlm_wall_ms": 4089.7,
+          "ttfa_ms": 4230.6,
+          "exec_wall_ms": 12974.8,
+          "visible_pause_ms": 3523.2,
+          "sim_steps": 70,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.243,
+                -0.064,
+                0.105,
+                3.1416,
+                0.0,
+                2.841
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.243,
+                -0.064,
+                0.012,
+                3.1416,
+                0.0,
+                2.841
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.243,
+                -0.064,
+                0.012,
+                3.1416,
+                0.0,
+                2.841
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.243,
+                -0.064,
+                0.085,
+                3.1416,
+                0.0,
+                2.841
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.365,
+                0.044,
+                0.085,
+                3.1416,
+                0.0,
+                2.37
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.365,
+                0.044,
+                0.017,
+                3.1416,
+                0.0,
+                2.37
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.365,
+                0.044,
+                0.017,
+                3.1416,
+                0.0,
+                2.37
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.365,
+                0.044,
+                0.105,
+                3.1416,
+                0.0,
+                2.37
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place seven leftmost",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 777.1,
+          "vlm_wall_ms": 4219.7,
+          "ttfa_ms": 4447.4,
+          "exec_wall_ms": 16717.7,
+          "visible_pause_ms": 3850.2,
+          "sim_steps": 96,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.306,
+                0.311,
+                0.105,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.306,
+                0.311,
+                0.012,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.306,
+                0.311,
+                0.012,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.306,
+                0.311,
+                0.105,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.365,
+                0.129,
+                0.105,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.365,
+                0.129,
+                0.018,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.365,
+                0.129,
+                0.018,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.365,
+                0.129,
+                0.105,
+                3.1416,
+                0.0,
+                0.864
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place one and retract",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend"
+          ],
+          "receipt_status": "EARLY_STOP_TIMEOUT",
+          "perception_ms": 767.5,
+          "vlm_wall_ms": 4567.3,
+          "ttfa_ms": 4838.8,
+          "exec_wall_ms": 16558.1,
+          "visible_pause_ms": 4203.2,
+          "sim_steps": 98,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.285,
+                0.231,
+                0.105,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.285,
+                0.231,
+                0.012,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.285,
+                0.231,
+                0.012,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.285,
+                0.231,
+                0.105,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.365,
+                -0.04,
+                0.105,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.365,
+                -0.04,
+                0.013,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.365,
+                -0.04,
+                0.013,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.365,
+                -0.04,
+                0.105,
+                3.1416,
+                0.0,
+                -2.385
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 5,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Clear placed digit",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 601.0,
+          "vlm_wall_ms": 3361.2,
+          "ttfa_ms": 2794.9,
+          "exec_wall_ms": 5374.6,
+          "visible_pause_ms": 3395.9,
+          "sim_steps": 27,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.368,
+                -0.043,
+                0.115,
+                3.1416,
+                0.0,
+                -2.386
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 6,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Retract right arm",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 649.8,
+          "vlm_wall_ms": 3016.9,
+          "ttfa_ms": 3150.9,
+          "exec_wall_ms": 6176.3,
+          "visible_pause_ms": 2741.9,
+          "sim_steps": 34,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 7,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Complete ready retract",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 826.9,
+          "vlm_wall_ms": 3260.2,
+          "ttfa_ms": 3393.2,
+          "exec_wall_ms": 318.2,
+          "visible_pause_ms": 643.8,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "stack_blocks",
+      "suite": "RoboDojo",
+      "instruction": "Stack the three blocks with different textures.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 94.59,
+      "total_turns": 8,
+      "sim_steps": 285,
+      "note": "94.6s 8-turn dual-arm block stacking (paired GIF preview)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stack white on purple",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 778.5,
+          "vlm_wall_ms": 5640.3,
+          "ttfa_ms": 4069.9,
+          "exec_wall_ms": 15486.7,
+          "visible_pause_ms": 4848.4,
+          "sim_steps": 96,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.135,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.025,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.025,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.135,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.135,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.061,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.061,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.145,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "query_3d_point",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "QUERY_OK",
+          "perception_ms": 687.7,
+          "vlm_wall_ms": 2256.2,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 1325.2,
+          "sim_steps": 0,
+          "phases": []
+        },
+        {
+          "turn": 3,
+          "tool": "query_3d_point",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "QUERY_OK",
+          "perception_ms": 711.7,
+          "vlm_wall_ms": 2433.1,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 3145.1,
+          "sim_steps": 0,
+          "phases": []
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Lift white block",
+          "num_phases_planned": 3,
+          "completed_phases": [
+            "approach",
+            "descend"
+          ],
+          "receipt_status": "EARLY_STOP_EMPTY_GRASP",
+          "perception_ms": 769.0,
+          "vlm_wall_ms": 3858.7,
+          "ttfa_ms": 2768.9,
+          "exec_wall_ms": 3987.7,
+          "visible_pause_ms": 3537.9,
+          "sim_steps": 27,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.299,
+                -0.224,
+                0.115,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.299,
+                -0.224,
+                0.013,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.299,
+                -0.224,
+                0.013,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 5,
+          "tool": "query_3d_point",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "QUERY_OK",
+          "perception_ms": 952.0,
+          "vlm_wall_ms": 2246.5,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 3198.7,
+          "sim_steps": 0,
+          "phases": []
+        },
+        {
+          "turn": 6,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Pick white block",
+          "num_phases_planned": 4,
+          "completed_phases": [
+            "lift",
+            "approach",
+            "descend"
+          ],
+          "receipt_status": "EARLY_STOP_EMPTY_GRASP",
+          "perception_ms": 654.0,
+          "vlm_wall_ms": 3198.9,
+          "ttfa_ms": 2275.3,
+          "exec_wall_ms": 5743.6,
+          "visible_pause_ms": 2929.3,
+          "sim_steps": 39,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.299,
+                -0.224,
+                0.095,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.371,
+                -0.115,
+                0.075,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.371,
+                -0.115,
+                0.009,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.371,
+                -0.115,
+                0.009,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 7,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stack yellow on white",
+          "num_phases_planned": 10,
+          "completed_phases": [
+            "lift",
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1023.0,
+          "vlm_wall_ms": 4732.3,
+          "ttfa_ms": 3016.2,
+          "exec_wall_ms": 19879.6,
+          "visible_pause_ms": 4039.2,
+          "sim_steps": 123,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.371,
+                -0.115,
+                0.126,
+                3.1416,
+                0.0,
+                2.14
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.126,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.021,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.021,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.133,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.216,
+                -0.248,
+                0.133,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.216,
+                -0.248,
+                0.085,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.216,
+                -0.248,
+                0.085,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.216,
+                -0.248,
+                0.15,
+                3.1416,
+                0.0,
+                2.408
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 8,
+          "tool": "finish_task",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "FINISH_TASK",
+          "perception_ms": 917.2,
+          "vlm_wall_ms": 2989.1,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 3906.3,
+          "sim_steps": 0,
+          "phases": []
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "cover_blocks",
+      "suite": "RoboDojo",
+      "instruction": "Cover the blocks from left to right, remember their colors, then uncover them in the order: red, green, and blue.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 176.88,
+      "total_turns": 8,
+      "sim_steps": 554,
+      "note": "176.9s 8-turn dual-arm block covering (paired GIF preview)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Cover left red",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1050.0,
+          "vlm_wall_ms": 4406.1,
+          "ttfa_ms": 3063.3,
+          "exec_wall_ms": 18477.4,
+          "visible_pause_ms": 4113.3,
+          "sim_steps": 98,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.215,
+                0.195,
+                0.15,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.215,
+                0.195,
+                0.046,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.215,
+                0.195,
+                0.046,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.215,
+                0.195,
+                0.14,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.321,
+                0.201,
+                0.14,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.321,
+                0.201,
+                0.047,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.321,
+                0.201,
+                0.047,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.321,
+                0.201,
+                0.15,
+                3.1416,
+                0.0,
+                0.439
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Cover middle blue",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 831.3,
+          "vlm_wall_ms": 4465.7,
+          "ttfa_ms": 4779.6,
+          "exec_wall_ms": 14678.2,
+          "visible_pause_ms": 3546.4,
+          "sim_steps": 75,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.22,
+                0.001,
+                0.15,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.22,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.22,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.22,
+                0.001,
+                0.135,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.32,
+                0.0,
+                0.135,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.32,
+                0.0,
+                0.044,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.32,
+                0.0,
+                0.044,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.32,
+                0.0,
+                0.15,
+                3.1416,
+                0.0,
+                -3.118
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Cover right green",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 765.2,
+          "vlm_wall_ms": 3652.5,
+          "ttfa_ms": 4049.8,
+          "exec_wall_ms": 16736.5,
+          "visible_pause_ms": 2584.1,
+          "sim_steps": 83,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.215,
+                -0.193,
+                0.15,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.215,
+                -0.193,
+                0.044,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.215,
+                -0.193,
+                0.044,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.215,
+                -0.193,
+                0.15,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.32,
+                -0.198,
+                0.15,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.32,
+                -0.198,
+                0.045,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.32,
+                -0.198,
+                0.045,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.32,
+                -0.198,
+                0.15,
+                3.1416,
+                0.0,
+                -3.147
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Uncover left red",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release"
+          ],
+          "receipt_status": "EARLY_STOP_KINEMATIC_LIMIT",
+          "perception_ms": 729.2,
+          "vlm_wall_ms": 4321.2,
+          "ttfa_ms": 4751.1,
+          "exec_wall_ms": 19032.4,
+          "visible_pause_ms": 3581.6,
+          "sim_steps": 102,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.32,
+                0.2,
+                0.155,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.32,
+                0.2,
+                0.048,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.32,
+                0.2,
+                0.048,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.32,
+                0.2,
+                0.155,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.435,
+                0.2,
+                0.155,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.435,
+                0.2,
+                0.049,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.435,
+                0.2,
+                0.049,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.435,
+                0.2,
+                0.155,
+                3.1416,
+                0.0,
+                -2.525
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 5,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Uncover right green",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 933.1,
+          "vlm_wall_ms": 3907.1,
+          "ttfa_ms": 2541.6,
+          "exec_wall_ms": 20937.0,
+          "visible_pause_ms": 3474.7,
+          "sim_steps": 92,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.318,
+                -0.192,
+                0.15,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.318,
+                -0.192,
+                0.044,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.318,
+                -0.192,
+                0.044,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.318,
+                -0.192,
+                0.14,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.435,
+                -0.192,
+                0.14,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.435,
+                -0.192,
+                0.046,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.435,
+                -0.192,
+                0.046,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.435,
+                -0.192,
+                0.135,
+                3.1416,
+                0.0,
+                -0.596
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 6,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Uncover middle blue",
+          "num_phases_planned": 9,
+          "completed_phases": [],
+          "receipt_status": "PREVIEW_REJECTED",
+          "perception_ms": 779.6,
+          "vlm_wall_ms": 4147.8,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 3405.8,
+          "sim_steps": 0,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.317,
+                0.001,
+                0.145,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.317,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.317,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.317,
+                0.001,
+                0.145,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.435,
+                0.001,
+                0.145,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.435,
+                0.001,
+                0.045,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.435,
+                0.001,
+                0.045,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.435,
+                0.001,
+                0.145,
+                3.1416,
+                0.0,
+                3.136
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 7,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Uncover blue last",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 769.1,
+          "vlm_wall_ms": 3563.5,
+          "ttfa_ms": 1964.2,
+          "exec_wall_ms": 19665.3,
+          "visible_pause_ms": 2733.3,
+          "sim_steps": 102,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.32,
+                0.001,
+                0.13,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.32,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.32,
+                0.001,
+                0.044,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.32,
+                0.001,
+                0.12,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.379,
+                -0.085,
+                0.12,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.379,
+                -0.085,
+                0.045,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.379,
+                -0.085,
+                0.045,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.379,
+                -0.085,
+                0.13,
+                3.1416,
+                0.0,
+                3.138
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 8,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Complete ready retract",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1215.1,
+          "vlm_wall_ms": 3857.0,
+          "ttfa_ms": 4133.6,
+          "exec_wall_ms": 326.2,
+          "visible_pause_ms": 14.9,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "arrange_largest_number",
+      "suite": "RoboDojo",
+      "instruction": "Arrange the numbers from left to right to form the largest possible number, and place them on the pad.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 211.68,
+      "total_turns": 12,
+      "sim_steps": 746,
+      "note": "211.7s 12-turn arrange largest number (paired GIF preview)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place two third",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 878.9,
+          "vlm_wall_ms": 4196.0,
+          "ttfa_ms": 2994.9,
+          "exec_wall_ms": 17976.9,
+          "visible_pause_ms": 3873.9,
+          "sim_steps": 101,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.278,
+                -0.254,
+                0.11,
+                3.1416,
+                0.0,
+                -0.817
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.278,
+                -0.254,
+                0.012,
+                3.1416,
+                0.0,
+                -0.817
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.278,
+                -0.254,
+                0.012,
+                3.1416,
+                0.0,
+                -0.817
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.278,
+                -0.254,
+                0.11,
+                3.1416,
+                0.0,
+                -0.817
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.392,
+                -0.042,
+                0.11,
+                3.1416,
+                0.0,
+                -0.246
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.392,
+                -0.042,
+                0.013,
+                3.1416,
+                0.0,
+                -0.246
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.392,
+                -0.042,
+                0.013,
+                3.1416,
+                0.0,
+                -0.246
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.392,
+                -0.042,
+                0.11,
+                3.1416,
+                0.0,
+                -0.246
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place eight leftmost",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 720.5,
+          "vlm_wall_ms": 4914.4,
+          "ttfa_ms": 5304.7,
+          "exec_wall_ms": 16753.1,
+          "visible_pause_ms": 4143.1,
+          "sim_steps": 93,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.245,
+                0.259,
+                0.11,
+                3.1416,
+                0.0,
+                -2.241
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.245,
+                0.259,
+                0.011,
+                3.1416,
+                0.0,
+                -2.241
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.245,
+                0.259,
+                0.011,
+                3.1416,
+                0.0,
+                -2.241
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.245,
+                0.259,
+                0.11,
+                3.1416,
+                0.0,
+                -2.241
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.39,
+                0.128,
+                0.11,
+                3.1416,
+                0.0,
+                -2.125
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.39,
+                0.128,
+                0.011,
+                3.1416,
+                0.0,
+                -2.125
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.39,
+                0.128,
+                0.011,
+                3.1416,
+                0.0,
+                -2.125
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.39,
+                0.128,
+                0.11,
+                3.1416,
+                0.0,
+                -2.125
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place seven second",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 731.1,
+          "vlm_wall_ms": 4701.8,
+          "ttfa_ms": 5108.0,
+          "exec_wall_ms": 12577.2,
+          "visible_pause_ms": 3885.9,
+          "sim_steps": 70,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.331,
+                0.203,
+                0.105,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.331,
+                0.203,
+                0.012,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.331,
+                0.203,
+                0.012,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.331,
+                0.203,
+                0.105,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.391,
+                0.044,
+                0.105,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.391,
+                0.044,
+                0.018,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.391,
+                0.044,
+                0.018,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.391,
+                0.044,
+                0.11,
+                3.1416,
+                0.0,
+                -2.533
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "query_3d_point",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "QUERY_OK",
+          "perception_ms": 663.6,
+          "vlm_wall_ms": 2602.2,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 1702.2,
+          "sim_steps": 0,
+          "phases": []
+        },
+        {
+          "turn": 5,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Retract left arm",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 629.5,
+          "vlm_wall_ms": 3285.2,
+          "ttfa_ms": 2850.7,
+          "exec_wall_ms": 6340.9,
+          "visible_pause_ms": 3480.1,
+          "sim_steps": 33,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 6,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place trailing zero",
+          "num_phases_planned": 9,
+          "completed_phases": [],
+          "receipt_status": "PREVIEW_REJECTED",
+          "perception_ms": 760.4,
+          "vlm_wall_ms": 3855.2,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 70.4,
+          "sim_steps": 0,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.373,
+                0.382,
+                0.112,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.373,
+                0.382,
+                0.011,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.373,
+                0.382,
+                0.011,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.373,
+                0.382,
+                0.112,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.392,
+                -0.125,
+                0.112,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.392,
+                -0.125,
+                0.017,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.392,
+                -0.125,
+                0.017,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.392,
+                -0.125,
+                0.112,
+                3.1416,
+                0.0,
+                -2.291
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 7,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stage zero for transfer",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "approach"
+          ],
+          "receipt_status": "PREVIEW_REJECTED",
+          "perception_ms": 660.3,
+          "vlm_wall_ms": 4375.4,
+          "ttfa_ms": 3176.8,
+          "exec_wall_ms": 4763.6,
+          "visible_pause_ms": 3837.2,
+          "sim_steps": 33,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.371,
+                0.382,
+                0.11,
+                3.1416,
+                0.0,
+                -2.284
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 8,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stage zero for handoff",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 657.5,
+          "vlm_wall_ms": 5856.5,
+          "ttfa_ms": 4694.3,
+          "exec_wall_ms": 20574.8,
+          "visible_pause_ms": 5351.7,
+          "sim_steps": 126,
+          "phases": [
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.371,
+                0.382,
+                0.0095,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.371,
+                0.382,
+                0.0095,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.371,
+                0.382,
+                0.105,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.31,
+                0.004,
+                0.105,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.31,
+                0.004,
+                0.011,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.31,
+                0.004,
+                0.011,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.31,
+                0.004,
+                0.105,
+                3.1416,
+                0.0,
+                -2.296
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 9,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place trailing zero",
+          "num_phases_planned": 9,
+          "completed_phases": [],
+          "receipt_status": "PREVIEW_REJECTED",
+          "perception_ms": 752.4,
+          "vlm_wall_ms": 6943.5,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 53.5,
+          "sim_steps": 0,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.31,
+                0.008,
+                0.113,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.31,
+                0.008,
+                0.011,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.31,
+                0.008,
+                0.011,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.31,
+                0.008,
+                0.105,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.392,
+                -0.127,
+                0.105,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.392,
+                -0.127,
+                0.014,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.392,
+                -0.127,
+                0.014,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.392,
+                -0.127,
+                0.115,
+                3.1416,
+                0.0,
+                -3.111
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 10,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Stage zero for right",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 607.8,
+          "vlm_wall_ms": 4181.8,
+          "ttfa_ms": 2730.4,
+          "exec_wall_ms": 22094.1,
+          "visible_pause_ms": 3338.2,
+          "sim_steps": 143,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.31,
+                0.007,
+                0.11,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.31,
+                0.007,
+                0.011,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.31,
+                0.007,
+                0.011,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.31,
+                0.007,
+                0.085,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.31,
+                -0.043,
+                0.085,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.31,
+                -0.043,
+                0.011,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.31,
+                -0.043,
+                0.011,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.31,
+                -0.043,
+                0.105,
+                3.1416,
+                0.0,
+                0.026
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                0.299,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 11,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place zero rightmost",
+          "num_phases_planned": 9,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 668.6,
+          "vlm_wall_ms": 3731.2,
+          "ttfa_ms": 4098.1,
+          "exec_wall_ms": 22492.3,
+          "visible_pause_ms": 1127.2,
+          "sim_steps": 145,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.309,
+                -0.042,
+                0.112,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.309,
+                -0.042,
+                0.011,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.309,
+                -0.042,
+                0.011,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.309,
+                -0.042,
+                0.112,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.391,
+                -0.127,
+                0.112,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.391,
+                -0.127,
+                0.016,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.391,
+                -0.127,
+                0.016,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.391,
+                -0.127,
+                0.112,
+                3.1416,
+                0.0,
+                -0.151
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 12,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Complete ready retract",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 737.5,
+          "vlm_wall_ms": 3506.6,
+          "ttfa_ms": 3771.1,
+          "exec_wall_ms": 268.8,
+          "visible_pause_ms": 49.6,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "general_pickup",
+      "suite": "RoboDojo",
+      "instruction": "Pick up the mint green scissors by 10 cm.",
+      "success": true,
+      "official_score": 0.0,
+      "wall_s": 20.18,
+      "total_turns": 2,
+      "sim_steps": 57,
+      "note": "20.2s 2-turn DeepSeek pickup",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Grasp scissors and lift 10cm",
+          "num_phases_planned": 4,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1192.7,
+          "vlm_wall_ms": 4153.9,
+          "ttfa_ms": 3966.1,
+          "exec_wall_ms": 8858.0,
+          "visible_pause_ms": 5158.7,
+          "sim_steps": 57,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.419,
+                -0.406,
+                0.11,
+                3.1416,
+                0.0,
+                -0.447
+              ],
+              "gripper": 1.0,
+              "speed": "fast"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.419,
+                -0.406,
+                0.012,
+                3.1416,
+                0.0,
+                -0.447
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.419,
+                -0.406,
+                0.012,
+                3.1416,
+                0.0,
+                -0.447
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.419,
+                -0.406,
+                0.125,
+                3.1416,
+                0.0,
+                -0.447
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "finish_task",
+          "subgoal_summary": "",
+          "num_phases_planned": 0,
+          "completed_phases": [],
+          "receipt_status": "FINISH_TASK",
+          "perception_ms": 1174.2,
+          "vlm_wall_ms": 4494.8,
+          "ttfa_ms": null,
+          "exec_wall_ms": 0.0,
+          "visible_pause_ms": 5669.0,
+          "sim_steps": 0,
+          "phases": []
+        }
+      ]
+    },
+    {
+      "benchmark": "RoboDojo",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "stack_blocks",
+      "suite": "RoboDojo",
+      "instruction": "Stack the three blocks with different textures.",
+      "success": true,
+      "official_score": 100.0,
+      "wall_s": 89.84,
+      "total_turns": 6,
+      "sim_steps": 235,
+      "note": "89.8s 6-turn DeepSeek block stacking (2/2 sweep, score=100.0)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Pick white block onto purple",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 817.2,
+          "vlm_wall_ms": 6839.9,
+          "ttfa_ms": 6658.9,
+          "exec_wall_ms": 14853.5,
+          "visible_pause_ms": 7476.2,
+          "sim_steps": 91,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.11,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.027,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.027,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.28,
+                -0.375,
+                0.11,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.11,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.048,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.048,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.11,
+                3.1416,
+                0.0,
+                -1.002
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Approach yellow block",
+          "num_phases_planned": 3,
+          "completed_phases": [
+            "lift",
+            "move",
+            "descend"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 824.1,
+          "vlm_wall_ms": 15893.1,
+          "ttfa_ms": 16054.5,
+          "exec_wall_ms": 7038.0,
+          "visible_pause_ms": 15514.2,
+          "sim_steps": 48,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.221,
+                -0.241,
+                0.16,
+                3.1416,
+                0.0,
+                3.142
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.16,
+                3.1416,
+                0.0,
+                3.142
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.025,
+                3.1416,
+                0.0,
+                3.142
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 3,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Grasp yellow block, stack on white",
+          "num_phases_planned": 5,
+          "completed_phases": [
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 1408.4,
+          "vlm_wall_ms": 13602.0,
+          "ttfa_ms": 13301.1,
+          "exec_wall_ms": 7742.1,
+          "visible_pause_ms": 14709.6,
+          "sim_steps": 44,
+          "phases": [
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.03,
+                3.1416,
+                0.0,
+                -3.141
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.393,
+                -0.319,
+                0.16,
+                3.1416,
+                0.0,
+                -3.141
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.224,
+                -0.247,
+                0.16,
+                3.1416,
+                0.0,
+                -3.141
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.224,
+                -0.247,
+                0.105,
+                3.1416,
+                0.0,
+                -3.141
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.224,
+                -0.247,
+                0.105,
+                3.1416,
+                0.0,
+                -3.141
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            }
+          ]
+        },
+        {
+          "turn": 4,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Lift to inspect stack",
+          "num_phases_planned": 1,
+          "completed_phases": [],
+          "receipt_status": "EARLY_STOP_KINEMATIC_LIMIT",
+          "perception_ms": 603.6,
+          "vlm_wall_ms": 3461.2,
+          "ttfa_ms": 3346.9,
+          "exec_wall_ms": 4303.3,
+          "visible_pause_ms": 3950.6,
+          "sim_steps": 21,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.224,
+                -0.247,
+                0.26,
+                3.1416,
+                0.0,
+                3.142
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 5,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Retract to ready pose",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 955.4,
+          "vlm_wall_ms": 6104.8,
+          "ttfa_ms": 5903.7,
+          "exec_wall_ms": 4344.5,
+          "visible_pause_ms": 6859.1,
+          "sim_steps": 29,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 6,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Retract right arm ready",
+          "num_phases_planned": 1,
+          "completed_phases": [
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 965.7,
+          "vlm_wall_ms": 1408.5,
+          "ttfa_ms": 1253.1,
+          "exec_wall_ms": 305.1,
+          "visible_pause_ms": 2218.8,
+          "sim_steps": 2,
+          "phases": [
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.243,
+                -0.3,
+                0.156,
+                0.0,
+                1.571,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

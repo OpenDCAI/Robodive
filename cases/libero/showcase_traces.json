@@ -1,0 +1,923 @@
+{
+  "benchmark": "Base LIBERO (Official Step Caps: spatial=220, object=280, goal=300, libero_10=520)",
+  "allow_sim_oracle": false,
+  "verified_runs": {
+    "astra_streaming_peak": {
+      "episodes": 40,
+      "solved": 33,
+      "cr_pct": 82.5,
+      "avg_wall_s": 19.62,
+      "p50_wall_s": 10.77,
+      "succ_wall_s": 14.06,
+      "suites": {
+        "libero_spatial": "10/10 (7.81s)",
+        "libero_object": "10/10 (10.43s)",
+        "libero_goal": "7/10 (20.63s)",
+        "libero_10": "6/10 (39.60s)"
+      }
+    },
+    "astra_async_3clock_fastest": {
+      "episodes": 40,
+      "solved": 29,
+      "cr_pct": 72.5,
+      "avg_wall_s": 19.44,
+      "p50_wall_s": 14.25,
+      "succ_wall_s": 12.95,
+      "fast_hz": 85.4,
+      "highlight": "libero_spatial 10/10 @ 6.52s (1.00 turns, 0ms visible pause)"
+    },
+    "astra_scaled_80ep": {
+      "episodes": 80,
+      "solved": 59,
+      "cr_pct": 73.75,
+      "avg_wall_s": 24.18,
+      "p50_wall_s": 14.2,
+      "succ_wall_s": 14.25,
+      "suites": {
+        "libero_spatial": "20/20 (100.0%) @ 7.51s",
+        "libero_object": "18/20 (90.0%) @ 14.06s",
+        "libero_goal": "13/20 (65.0%) @ 24.14s",
+        "libero_10": "8/20 (40.0%)"
+      }
+    },
+    "deepseek_async_peak": {
+      "episodes": 40,
+      "solved": 24,
+      "cr_pct": 60.0,
+      "avg_wall_s": 60.07,
+      "p50_wall_s": 36.66,
+      "succ_wall_s": 30.29,
+      "highlight": "libero_object 10/10 (100%) @ 21.38s"
+    },
+    "controlled_3way_ablations_spatial": [
+      {
+        "id": "ablation_a",
+        "A0_legacy": "5/10 @ 52.42s",
+        "A1_multimove": "5/10 @ 28.88s",
+        "A2_skydive_full": "10/10 (100%) @ 5.80s (p50 5.4s, 9.04x speedup)"
+      },
+      {
+        "id": "ablation_b",
+        "A0_legacy": "6/10 @ 45.79s",
+        "A1_multimove": "8/10 @ 20.79s",
+        "A2_skydive_full": "10/10 (100%) @ 6.57s (p50 5.7s, 6.97x speedup)"
+      },
+      {
+        "id": "ablation_c",
+        "A0_legacy": "5/10 @ 50.13s",
+        "A1_multimove": "2/10 @ 32.18s",
+        "A2_skydive_full": "10/10 (100%) @ 6.43s (p50 5.7s, 7.80x speedup)"
+      }
+    ]
+  },
+  "traces": [
+    {
+      "benchmark": "Base LIBERO",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "libero_goal__task04__init00",
+      "suite": "libero_goal",
+      "instruction": "put the bowl on top of the cabinet",
+      "success": true,
+      "official_score": null,
+      "wall_s": 3.58,
+      "total_turns": 1,
+      "sim_steps": 117,
+      "note": "3.58s 1-turn pure-visual goal pick-and-place",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place bowl atop cabinet",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 460.0,
+          "vlm_wall_ms": 2852.3,
+          "ttfa_ms": 1652.0,
+          "exec_wall_ms": 1217.6,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 117,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.531,
+                -0.019,
+                0.15,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.531,
+                -0.019,
+                0.028,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.531,
+                -0.019,
+                0.028,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.531,
+                -0.019,
+                0.302,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.686,
+                -0.29,
+                0.302,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.686,
+                -0.29,
+                0.251,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.686,
+                -0.29,
+                0.251,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.686,
+                -0.29,
+                0.302,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "Base LIBERO",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "libero_spatial__task00__init00",
+      "suite": "libero_spatial",
+      "instruction": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+      "success": true,
+      "official_score": null,
+      "wall_s": 5.58,
+      "total_turns": 1,
+      "sim_steps": 101,
+      "note": "5.58s 1-turn spatial pick-and-place (0ms pause)",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Center bowl on plate",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 998.4,
+          "vlm_wall_ms": 4159.0,
+          "ttfa_ms": 2717.0,
+          "exec_wall_ms": 1553.8,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 101,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.568,
+                0.173,
+                0.149,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.568,
+                0.173,
+                0.028,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.568,
+                0.173,
+                0.028,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.568,
+                0.173,
+                0.149,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.681,
+                0.174,
+                0.149,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.681,
+                0.174,
+                0.04,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.681,
+                0.174,
+                0.04,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.681,
+                0.174,
+                0.149,
+                3.1416,
+                0.0,
+                -0.785
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "Base LIBERO",
+      "model": "GPT-6.2 Astra",
+      "execution_mode": "streaming_v4",
+      "allow_sim_oracle": false,
+      "task": "libero_goal__task01__init00",
+      "suite": "libero_goal",
+      "instruction": "put the bowl on the stove",
+      "success": true,
+      "official_score": null,
+      "wall_s": 4.12,
+      "total_turns": 1,
+      "sim_steps": 109,
+      "note": "4.12s 1-turn SSE streaming liftoff",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Place bowl on burner",
+          "num_phases_planned": 8,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 367.6,
+          "vlm_wall_ms": 3665.1,
+          "ttfa_ms": 2302.6,
+          "exec_wall_ms": 1367.1,
+          "visible_pause_ms": 2839.3,
+          "sim_steps": 109,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.525,
+                -0.003,
+                0.15,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.525,
+                -0.003,
+                0.028,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.525,
+                -0.003,
+                0.028,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.525,
+                -0.003,
+                0.16,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.357,
+                0.212,
+                0.16,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.357,
+                0.212,
+                0.054,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.357,
+                0.212,
+                0.054,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.357,
+                0.212,
+                0.15,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "Base LIBERO",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "libero_object__task09__init00",
+      "suite": "libero_object",
+      "instruction": "pick up the orange juice and place it in the basket",
+      "success": true,
+      "official_score": null,
+      "wall_s": 7.35,
+      "total_turns": 2,
+      "sim_steps": 200,
+      "note": "7.35s 2-turn pass from 10/10 (100%) libero_object sweep",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Pick #5, place in basket #4",
+          "num_phases_planned": 10,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift",
+            "move",
+            "descend",
+            "release",
+            "lift",
+            "move",
+            "descend"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 617.0,
+          "vlm_wall_ms": 3422.9,
+          "ttfa_ms": 3234.7,
+          "exec_wall_ms": 1787.2,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 153,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.659,
+                -0.099,
+                0.25,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.659,
+                -0.099,
+                0.112,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.659,
+                -0.099,
+                0.112,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.659,
+                -0.099,
+                0.29,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.602,
+                0.246,
+                0.29,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.602,
+                0.246,
+                0.155,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.602,
+                0.246,
+                0.155,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.602,
+                0.246,
+                0.3,
+                3.1416,
+                0.0,
+                0.117
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.447,
+                -0.016,
+                0.3,
+                3.1416,
+                0.058,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.447,
+                -0.016,
+                0.26,
+                3.1416,
+                0.058,
+                0.0
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Clear basket to ready pose",
+          "num_phases_planned": 2,
+          "completed_phases": [
+            "lift",
+            "move"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 510.5,
+          "vlm_wall_ms": 1205.6,
+          "ttfa_ms": 1032.5,
+          "exec_wall_ms": 472.8,
+          "visible_pause_ms": 1067.1,
+          "sim_steps": 47,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.601,
+                0.246,
+                0.154,
+                3.142,
+                0.0,
+                0.116
+              ],
+              "gripper": 1.0,
+              "speed": "fast"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.35,
+                0.0,
+                0.154,
+                3.142,
+                0.0,
+                0.116
+              ],
+              "gripper": 1.0,
+              "speed": "fast"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "benchmark": "Base LIBERO",
+      "model": "DeepSeek-V4.1-Flash",
+      "execution_mode": "async_3clock",
+      "allow_sim_oracle": false,
+      "task": "libero_spatial__task09__init00",
+      "suite": "libero_spatial",
+      "instruction": "pick up the black bowl on the wooden cabinet and place it on the plate",
+      "success": true,
+      "official_score": null,
+      "wall_s": 9.56,
+      "total_turns": 2,
+      "sim_steps": 164,
+      "note": "9.56s 2-turn spatial pass",
+      "turns": [
+        {
+          "turn": 1,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Pick black bowl from cabinet",
+          "num_phases_planned": 4,
+          "completed_phases": [
+            "approach",
+            "descend",
+            "grasp",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 675.1,
+          "vlm_wall_ms": 4250.3,
+          "ttfa_ms": 4025.6,
+          "exec_wall_ms": 1432.0,
+          "visible_pause_ms": 0.0,
+          "sim_steps": 66,
+          "phases": [
+            {
+              "name": "approach",
+              "tcp_pose": [
+                0.659,
+                -0.268,
+                0.357,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.659,
+                -0.268,
+                0.257,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "grasp",
+              "tcp_pose": [
+                0.659,
+                -0.268,
+                0.257,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.659,
+                -0.268,
+                0.36,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "tool": "execute_trajectory",
+          "subgoal_summary": "Transport bowl to red plate",
+          "num_phases_planned": 6,
+          "completed_phases": [
+            "lift",
+            "move",
+            "descend",
+            "descend",
+            "release",
+            "lift"
+          ],
+          "receipt_status": "OK",
+          "perception_ms": 494.7,
+          "vlm_wall_ms": 1342.5,
+          "ttfa_ms": 1154.5,
+          "exec_wall_ms": 1638.8,
+          "visible_pause_ms": 1492.2,
+          "sim_steps": 98,
+          "phases": [
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.659,
+                -0.268,
+                0.34,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "move",
+              "tcp_pose": [
+                0.71,
+                0.215,
+                0.34,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "fast"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.71,
+                0.215,
+                0.145,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "normal"
+            },
+            {
+              "name": "descend",
+              "tcp_pose": [
+                0.69,
+                0.215,
+                0.105,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 0.0,
+              "speed": "precise"
+            },
+            {
+              "name": "release",
+              "tcp_pose": [
+                0.69,
+                0.215,
+                0.105,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "precise"
+            },
+            {
+              "name": "lift",
+              "tcp_pose": [
+                0.69,
+                0.215,
+                0.3,
+                3.1416,
+                0.0,
+                1.571
+              ],
+              "gripper": 1.0,
+              "speed": "normal"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

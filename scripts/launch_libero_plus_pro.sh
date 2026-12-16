@@ -14,32 +14,58 @@ if [ -f "${REPO_ROOT}/.env.local" ]; then
   source "${REPO_ROOT}/.env.local"
 fi
 
-# Detect --benchmark libero_pro so custom LIBERO-Pro object assets auto-bind cleanly
+# Parse --benchmark strictly (reject repeated --benchmark flags to prevent shell/argparse divergence)
 BENCHMARK_MODE="libero_plus"
+BENCHMARK_SEEN=0
 PREV_ARG=""
 for arg in "$@"; do
   if [ "${PREV_ARG}" = "--benchmark" ]; then
     BENCHMARK_MODE="${arg}"
-    break
+    BENCHMARK_SEEN=$((BENCHMARK_SEEN + 1))
+    PREV_ARG=""
+    continue
   fi
   case "${arg}" in
+    --benchmark)
+      PREV_ARG="--benchmark"
+      continue
+      ;;
     --benchmark=*)
       BENCHMARK_MODE="${arg#--benchmark=}"
-      break
+      BENCHMARK_SEEN=$((BENCHMARK_SEEN + 1))
+      PREV_ARG=""
+      continue
       ;;
   esac
-  PREV_ARG="${arg}"
+  PREV_ARG=""
 done
+if [ "${PREV_ARG}" = "--benchmark" ]; then
+  echo "ERROR: --benchmark requires a value (libero_plus or libero_pro)" >&2
+  exit 1
+fi
+if [ "${BENCHMARK_SEEN}" -gt 1 ]; then
+  echo "ERROR: Repeated --benchmark flags are forbidden (found ${BENCHMARK_SEEN})" >&2
+  exit 1
+fi
 
 # Resolve LIBERO-Plus & LIBERO-Pro paths purely via environment variables
 : "${LIBERO_PLUS_ROOT:?Set LIBERO_PLUS_ROOT (e.g. in .env.local or env) to the pre-installed libero-plus root}"
 LIBERO_PLUS_PYTHON="${LIBERO_PLUS_PYTHON:-${LIBERO_PLUS_ROOT}/conda-libero-plus/bin/python}"
-if [ "${BENCHMARK_MODE}" = "libero_pro" ] && [ -n "${LIBERO_PRO_REPO:-}" ] && [ -d "${LIBERO_PRO_REPO}" ]; then
+if [ -n "${LIBERO_PRO_REPO:-}" ] && [ ! -d "${LIBERO_PRO_REPO}" ]; then
+  echo "ERROR: LIBERO_PRO_REPO is set but is not a directory: ${LIBERO_PRO_REPO}" >&2
+  exit 1
+fi
+if [ "${BENCHMARK_MODE}" = "libero_pro" ]; then
+  : "${LIBERO_PRO_REPO:?Set LIBERO_PRO_REPO (e.g. in .env.local or env) for --benchmark libero_pro; refusing fallback to LIBERO-Plus repo}"
+  : "${LIBERO_PRO_CONFIG:?Set LIBERO_PRO_CONFIG (e.g. in .env.local or env) for --benchmark libero_pro; refusing fallback to LIBERO-Plus config}"
   ACTIVE_LIBERO_REPO="${LIBERO_PRO_REPO}"
-  ACTIVE_LIBERO_CONFIG="${LIBERO_PRO_CONFIG:-${LIBERO_PLUS_ROOT}/config}"
-else
+  ACTIVE_LIBERO_CONFIG="${LIBERO_PRO_CONFIG}"
+elif [ "${BENCHMARK_MODE}" = "libero_plus" ]; then
   ACTIVE_LIBERO_REPO="${LIBERO_PLUS_REPO:-${LIBERO_PLUS_ROOT}/repo}"
   ACTIVE_LIBERO_CONFIG="${LIBERO_PLUS_CONFIG:-${LIBERO_PLUS_ROOT}/config}"
+else
+  echo "ERROR: Unsupported --benchmark mode '${BENCHMARK_MODE}' (expected libero_plus or libero_pro)" >&2
+  exit 1
 fi
 LIBERO_PLUS_EXTRA_SITE="${LIBERO_PLUS_EXTRA_SITE:-${REPO_ROOT}/.libero_plus_site}"
 MAGICK_HOME="${MAGICK_HOME:-${LIBERO_PLUS_ROOT}/conda-imagemagick}"
@@ -50,6 +76,10 @@ if [ ! -x "${LIBERO_PLUS_PYTHON}" ]; then
 fi
 if [ ! -d "${ACTIVE_LIBERO_REPO}" ]; then
   echo "ERROR: ACTIVE_LIBERO_REPO directory not found: ${ACTIVE_LIBERO_REPO}" >&2
+  exit 1
+fi
+if [ ! -d "${ACTIVE_LIBERO_CONFIG}" ]; then
+  echo "ERROR: ACTIVE_LIBERO_CONFIG directory not found: ${ACTIVE_LIBERO_CONFIG}" >&2
   exit 1
 fi
 
@@ -83,9 +113,10 @@ if [ -n "${EXTRA_LD}" ]; then
   export LD_LIBRARY_PATH="${EXTRA_LD}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 fi
 
+# Place ACTIVE_LIBERO_REPO strictly FIRST on PYTHONPATH ahead of any extra site-packages!
 EXTRA_PY="${ACTIVE_LIBERO_REPO}:${REPO_ROOT}/src"
 if [ -d "${LIBERO_PLUS_EXTRA_SITE}" ]; then
-  EXTRA_PY="${LIBERO_PLUS_EXTRA_SITE}:${EXTRA_PY}"
+  EXTRA_PY="${EXTRA_PY}:${LIBERO_PLUS_EXTRA_SITE}"
 fi
 export PYTHONPATH="${EXTRA_PY}${PYTHONPATH:+:${PYTHONPATH}}"
 

@@ -1,0 +1,164 @@
+{
+  "verdict": "PASS",
+  "blocking_issue_count": 0,
+  "summary": "The four supplied RoboDojo files pass the oracle and benchmark-rule checks. The policy-facing adapter uses RGB-D and robot encoders for geometry; the per-action reward-tracker update returns no predicate to the policy. The runner grades after policy return, rejects detected late actuation, parks only after grading, and retains missing or failed trials in the completion-rate denominator. This is not a hardware-safety certification: with the default joint-step limit, a completely stalled arm can remain below the force-stop threshold on every tick. The shared policy, streaming, and upstream simulator implementations were not supplied, so this verdict does not certify their internals or the performance claims in the commit history.",
+  "model": "openai/gpt-6.2-astra",
+  "reasoning_effort": "high",
+  "usage": {
+    "input_tokens": 114691,
+    "cached_tokens": 0,
+    "output_tokens": 8741,
+    "reasoning_tokens": 5516,
+    "total_tokens": 123432,
+    "latency_ms": 139815.64,
+    "ttft_ms": 6247.06,
+    "response_status": "completed"
+  },
+  "sim_oracle_issues": [],
+  "overfitting_rule_hacks": [],
+  "real_robot_transferability": {
+    "score_1_to_10": 5,
+    "skydive_streaming_status": "partial",
+    "strengths": [
+      "src/robodojo_env.py:L1416-L1428 rejects oracle mode, L2229-L2252 computes TCP pose from encoder FK and calibrated mounts, and L4121-L4126 denies scene-entity access. The observation returned at L2498-L2549 contains neither scene identifiers nor task outcomes.",
+      "A failed depth fit leaves table_z_world unmeasured and actuation unauthorized (src/robodojo_env.py:L1914-L1944, L2122-L2138). The provisional frame origin is not passed off as a measured tabletop.",
+      "Task and asset names are used for setup, scheduling, and provenance. The policy receives the declared instruction through an allowlisted proxy, not the task ID, layout contents, detailed instruction, or grading hooks (src/eval_robodojo.py:L2125-L2182, L2383-L2395, L2421-L2438).",
+      "The adapter and backend both guard the action horizon before advancing physics. The runner checks the terminal step count and obtains the official outcome before optional cleanup (src/robodojo_env.py:L1114-L1141, L3669-L3693; src/eval_robodojo.py:L2440-L2474, L2498-L2504).",
+      "Completion rates use scheduled trials overall, per task, and per dimension. Official score means carry a scored count rather than an imputed score for missing trials, and incomplete runs are marked ineligible (src/eval_robodojo.py:L1781-L1798, L1823-L1829, L1837-L1852, L2008-L2026).",
+      "Neither launch script contains a literal credential, private hostname, or private cluster path. Their default banners print model, loop mode, and GPU selection, not the repository root or endpoint."
+    ],
+    "gaps": [
+      {
+        "severity": "high",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L1413, L3600-L3628, L3876-L3882 (step_controller force watchdog)",
+        "issue": "For a stationary obstructed arm, the default command differs from the measured pose by at most 0.35 rad per joint. Even with all six joints at that limit, the proxy is at most 400 Ã â6 Ã 0.35 â 343, below the first trip threshold of 350; reseeding from the stationary encoders can repeat this indefinitely.",
+        "recommendation": "Monitor calibrated effort or wrist F/T on each moving arm and latch a stop on sustained commanded motion without measured progress. Test a stationary obstruction explicitly, and do not report a position-error proxy as measured newtons."
+      },
+      {
+        "severity": "high",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L1745-L1776, L1946-L1967, L3618-L3629, L3793-L3817 (support and motion clearance)",
+        "issue": "The fitter records a normal and XY bounds, but the guard applies one median height everywhere. It checks candidate TCP endpoints, not the swept links, fingers, payload, or concurrently parking arm; even a valid depth fit does not establish that the path is clear.",
+        "recommendation": "Evaluate local support height within observed coverage and check both arms' swept geometry against each other and a calibrated multi-view depth map. Treat unobserved clearance as unknown, including during parking."
+      },
+      {
+        "severity": "high",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L59-L60, L2274-L2283, L2303-L2316, L3457-L3464, L3805-L3811 (grasp detection and parking)",
+        "issue": "The calibration comment identifies 2.1â3.0 mm rim grasps, but min_hold_w is at least 4 mm even at zero expected opening. Such a grasp is classified as empty, and switching arms can consequently park that arm and command its fingers open; missing finger data also becomes a width of zero.",
+        "recommendation": "Distinguish empty, loaded, and unknown using calibrated width uncertainty plus effort or tactile evidence. Never authorize automatic opening from a negative width hint alone; test a thin retained load across an arm switch."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L429-L430, L458-L477, L3034-L3036, L3544-L3585 (IK acceptance and orientation permissions)",
+        "issue": "The nominally sub-2 mm solver can return success at nearly 12 mm flange error and 0.25 rad rotation error, which can produce still larger fingertip error. In preview, omitting a radial-tilt flag also inherits the jaw-symmetry permission, although tilting the approach by up to 65 degrees is not a parallel-jaw symmetry.",
+        "recommendation": "Validate all solver outputs at the actual TCP against explicit position and orientation tolerances. Default approach-axis relaxation off independently of jaw symmetry and require the planner to approve any changed grasp direction."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L2897-L2939, L3081-L3118 (dual-arm ownership)",
+        "issue": "An open-gripper waypoint can mean either releasing the current payload or positioning a free arm. When the holding arm cannot reach, the selector can choose an empty arm, and the phase interface shown here does not distinguish those intents.",
+        "recommendation": "Represent payload ownership and release intent explicitly. Reject an unreachable release by its owner or plan a verified handover, while allowing an independently requested free-arm move."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L1038-L1052, L2140-L2160, L2358-L2392, L2455-L2475 (camera identity and hand-eye calibration)",
+        "issue": "The wrist path can silently use a nominal hand-eye transform or select the opposite wrist when the active wrist is missing. If no wrist exists, the observation publishes head-camera calibration under eye-in-hand keys, albeit with no wrist pixels.",
+        "recommendation": "Bind each camera serial to a specific mount and calibration record. Mark a missing view and its calibration unavailable together; expose a usable opposite-arm view under its own identity."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L1186-L1236, L1491-L1493, L1892-L1895, L2358-L2373 (measurement timing)",
+        "issue": "Freshness is stamped after plane fitting, not at depth exposure, and the allowed age is about eight seconds of action ticks or sixty seconds of wall time. Wrist FK reads current encoders separately from image capture, so a numerically valid transform need not describe the camera at exposure.",
+        "recommendation": "Carry sensor timestamps and frame sequence numbers, interpolate encoders to exposure time, and bound acceptable age and skew by robot speed and clearance uncertainty."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robodojo.py",
+        "line_or_symbol": "L200-L218, L2197-L2220, L2303-L2332, L2423-L2438 (streaming configuration and dispatch)",
+        "issue": "The full condition requests streaming liftoff and OTG, but hot-swap is opt-in and simulator method calls serialize through a synchronous queue. These files do not demonstrate first motion before stream completion, bounded servo jitter, or CÂ² continuity of the commands actually sent after per-tick IK and clipping.",
+        "recommendation": "Record synchronized first-phase, stream-end, preview, first-actuation, and tracking-update timestamps. Measure joint velocity and acceleration across a hot-swap under load, and verify executed phase IDs against the streamed prefix."
+      },
+      {
+        "severity": "medium",
+        "file": "src/robodojo_env.py",
+        "line_or_symbol": "L1088-L1097, L1175-L1184, L3568-L3585 (delegated backend operations)",
+        "issue": "The fallback delegates world-frame IK to the external robot manager. The wrapper shows no privileged pose read, but the manager implementation is absent, so its world-to-base conversion cannot be verified here; likewise the official transition tracker is visible only at its call boundary.",
+        "recommendation": "Supply the pinned upstream implementations or run an instrumented integration test that denies scene-transform access to IK and checks that tracker outputs cannot affect control. Prefer passing a calibrated base-frame target to a robot-only solver."
+      },
+      {
+        "severity": "high",
+        "file": "src/eval_robodojo.py",
+        "line_or_symbol": "L3187-L3204, L3230-L3237 (worker endpoint transport)",
+        "issue": "Multi-worker runs persist the configured vision URL verbatim in _worker_jobs JSON and repeat it on the worker command line. Loopback defaults are harmless, but a normally configured private endpoint is disclosed with the output directory, including any credentials embedded in that URL.",
+        "recommendation": "Persist an opaque endpoint ID only, resolve it through private worker configuration, and pass authentication separately. Reject credential-bearing URLs before writing artifacts or spawning workers."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robodojo.py",
+        "line_or_symbol": "L2397-L2407, L2545-L2549, L2810-L2813, L2836-L2838 (artifact and error hygiene)",
+        "issue": "Video-enabled records store an absolute output path, and the ordinary episode-error path prints a full traceback and stores raw exception text. Shared artifacts or logs can therefore disclose checkout paths, usernames, or service details despite clean launcher banners.",
+        "recommendation": "Store run-relative media paths and stable error codes in shareable records. Keep detailed, redacted diagnostics in a separate access-controlled log."
+      },
+      {
+        "severity": "medium",
+        "file": "src/eval_robodojo.py",
+        "line_or_symbol": "L1545-L1551, L1752-L1756, L1853-L1863 (timing aggregation)",
+        "issue": "Empty measurement sets become 0.0: for example, a run without a measured TTFT reports zero mean TTFT, and a run without a success reports zero average successful wall time. This does not inflate completion rate, but it makes latency comparisons ambiguous.",
+        "recommendation": "Report null and a sample count for every unobserved timing metric; distinguish a disabled stage from a measured zero-duration stage."
+      },
+      {
+        "severity": "low",
+        "file": "scripts/launch_robodojo_3090.sh",
+        "line_or_symbol": "L4-L8, L28-L39 (disk and GPU placement)",
+        "issue": "The stated no-root-disk and no-occupied-GPU guarantees are not enforced. Temporary storage and outputs can fall back onto the repository filesystem, and selecting GPU 1 is not a reservation.",
+        "recommendation": "Require a verified data mount for both caches and outputs when that guarantee is needed, and consume scheduler-assigned GPUs rather than assuming a numbered device is available."
+      },
+      {
+        "severity": "low",
+        "file": "scripts/launch_robodojo_rtx5000.sh",
+        "line_or_symbol": "L4-L10, L17-L18, L55-L64 (local configuration handoff)",
+        "issue": "The documented .env.local example uses a plain API-key assignment. Sourcing it does not export a previously unexported variable to the Python process; the 3090 launcher has the same issue at L10-L16 and L23-L24.",
+        "recommendation": "Document explicit export syntax or use an allowlisted secret loader, and check that the selected provider credential is present without printing its value."
+      },
+      {
+        "severity": "low",
+        "file": "src/eval_robodojo.py",
+        "line_or_symbol": "L1191-L1209, L1262-L1285 (finalization trust boundary)",
+        "issue": "The finalization digest detects inconsistent local records, but is stored alongside the records it authenticates. It is a reproducibility check, not independently anchored evidence against replacement of the whole output directory.",
+        "recommendation": "For published results, archive or sign the finalization digest outside the writable run directory. This is not evidence of tampering on the supplied evaluation path."
+      }
+    ],
+    "module_assessments": {
+      "src/visual_perception.py": "Not supplied. Its constructor is given the restricted proxy, declared instruction, and configured vision endpoint; internal segmentation and empty-detection behavior remain unverified.",
+      "src/prompts.py": "Not supplied. The runner passes instruction text to concept extraction and a phase count to prompt construction, but the templates and extraction rules themselves were not inspected.",
+      "src/harness_loop.py": "Not supplied. The runner constrains environment access and checks termination at its boundary; internal phase execution, cancellation, and async dispatch cannot be certified.",
+      "src/libero_env.py": "Not supplied and not the adapter used by this runner. No LIBERO verdict follows from this RoboDojo audit.",
+      "src/fast_controller.py": "Not supplied. The RoboDojo control findings concern the provided adapter's own IK, jaw logic, and tracking-error watchdog.",
+      "src/vlm_client.py": "Not supplied. Model selection is wired at the call site, but SSE parsing, first-phase delivery, and client-side credential handling were not verified.",
+      "src/streaming_otg.py": "Not supplied. The adapter constructs a calibrated safety envelope and the runner enables OTG for full conditions; continuity and tracking performance require implementation review and execution traces."
+    }
+  },
+  "audit_metadata": {
+    "timestamp_utc": "2026-12-15T23:42:18Z",
+    "benchmark_name": "Skydive-RUA RoboDojo Adapter (Round 36 Delta)",
+    "git_head": "b3e3a49",
+    "base_ref": "none",
+    "audited_files": [
+      "src/robodojo_env.py",
+      "src/eval_robodojo.py",
+      "scripts/launch_robodojo_rtx5000.sh",
+      "scripts/launch_robodojo_3090.sh"
+    ],
+    "missing_files": [],
+    "diff_chars": 0,
+    "diff_truncated": false,
+    "source_chars": 357589,
+    "prompt_chars": 405855
+  }
+}

@@ -70,6 +70,14 @@ except ImportError:
 # Calibrated Constants (Franka Panda URDF & Tabletop Workspace)
 # ---------------------------------------------------------------------------
 COORDINATE_FRAME_NAME = "robot_base"
+OFFICIAL_LIBERO_SUITE_HORIZONS: Dict[str, int] = {
+    "libero_spatial": 220,
+    "libero_object": 280,
+    "libero_goal": 300,
+    "libero_10": 520,
+    "libero_90": 400,
+}
+DEFAULT_LIBERO_HORIZON: int = 600
 DEFAULT_TOP_DOWN_RPY = (math.pi, 0.0, 0.0)
 Z_TABLE_SAFE = 0.015
 EMPTY_GRASP_WIDTH = 0.0030
@@ -179,7 +187,15 @@ class LiberoHarnessEnv:
             / self._task.bddl_file
         )
         self._bddl_path = str(bddl_path)
+        self._init_states_path = str(
+            pathlib.Path(get_libero_path("init_states"))
+            / self._task.problem_folder
+            / self._task.init_states_file
+        )
 
+        self.horizon: int = int(
+            OFFICIAL_LIBERO_SUITE_HORIZONS.get(self.suite_name, DEFAULT_LIBERO_HORIZON)
+        )
         # OffScreenRenderEnv with high-res agentview (640x480) & wrist (512x512) RGB-D
         self._env = OffScreenRenderEnv(
             bddl_file_name=self._bddl_path,
@@ -187,7 +203,7 @@ class LiberoHarnessEnv:
             camera_heights=[self.agentview_h, self.wrist_h],
             camera_widths=[self.agentview_w, self.wrist_w],
             camera_depths=True,
-            horizon=2000,
+            horizon=self.horizon,
             ignore_done=True,
         )
         self._disable_per_step_camera_observables()
@@ -379,18 +395,72 @@ class LiberoHarnessEnv:
             plane_valid,
         )
 
+    @staticmethod
+    def _cam_intrinsic_from_model(mj_model: Any, cam_id: int, height: int, width: int) -> np.ndarray:
+        """Compute pinhole intrinsic matrix strictly from static camera fovy/resolution (zero live sim reads)."""
+        fovy_deg = float(mj_model.cam_fovy[int(cam_id)])
+        f = 0.5 * float(height) / math.tan(0.5 * math.radians(fovy_deg))
+        return np.array(
+            [[f, 0.0, 0.5 * float(width)], [0.0, f, 0.5 * float(height)], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def _cam_extrinsic_from_mjdata(d: Any, cam_id: int) -> np.ndarray:
+        """Compute OpenCV-convention T_world_cam strictly from scratch MjData (zero live sim reads)."""
+        T = np.eye(4, dtype=np.float64)
+        R_gl = np.asarray(d.cam_xmat[int(cam_id)], dtype=np.float64).reshape(3, 3)
+        # MuJoCo OpenGL camera (+X right, +Y up, -Z forward) -> OpenCV (+X right, +Y down, +Z forward)
+        T[:3, :3] = R_gl @ np.diag([1.0, -1.0, -1.0])
+        T[:3, 3] = np.asarray(d.cam_xpos[int(cam_id)], dtype=np.float64).reshape(3)
+        return T
+
+    def _run_encoder_fk_locked(
+        self,
+        arm_qpos: Optional[np.ndarray] = None,
+        gw: Optional[float] = None,
+    ) -> Any:
+        """Populate isolated scratch MjData strictly from robot arm & gripper joint encoders (all scene qpos=0)."""
+        mj_model = self.sim.model._model
+        d = self._ik_data
+        d.qpos[:] = 0.0
+        d.qvel[:] = 0.0
+        if arm_qpos is None:
+            arm_qpos = np.asarray(self.get_robot_qpos(), dtype=np.float64)
+        d.qpos[self._arm_joint_qpos_idx] = arm_qpos
+        if self._finger_qpos_idx.size == 2:
+            if gw is None:
+                gw = self.get_gripper_width()
+            d.qpos[self._finger_qpos_idx[0]] = 0.5 * float(gw)
+            d.qpos[self._finger_qpos_idx[1]] = -0.5 * float(gw)
+        mujoco.mj_fwdPosition(mj_model, d)
+        return d
+
+    @property
+    def horizon_reached(self) -> bool:
+        return int(getattr(self, "_sim_steps_total", 0)) >= int(getattr(self, "horizon", DEFAULT_LIBERO_HORIZON))
+
     def _calibrate_frame_and_kinematics(self) -> None:
         """Calibrate robot URDF kinematics, cameras, and RGB-D support plane (zero object/fixture reads)."""
         sim = self.sim
         model = sim.model
         data = sim.data
 
-        # 1. Calibrated robot base mounting & camera extrinsics
-        base_bid = model.body_name2id("robot0_base")
-        base_pos = data.body_xpos[base_bid].copy()
-        self.frame_rot = data.body_xmat[base_bid].reshape(3, 3).copy()
-        self._K_av = get_camera_intrinsic_matrix(sim, "agentview", self.agentview_h, self.agentview_w).astype(np.float64)
-        self._T_w_c_av = get_camera_extrinsic_matrix(sim, "agentview").astype(np.float64)
+        # 1. Calibrated robot base mounting & static camera extrinsics strictly from zeroed scratch MjData (0 live scene reads)
+        mj_model = model._model
+        self._ik_data = mujoco.MjData(mj_model)
+        self._av_cam_id = int(model.camera_name2id("agentview"))
+        self._wrist_cam_id = int(model.camera_name2id("robot0_eye_in_hand"))
+        base_bid = int(model.body_name2id("robot0_base"))
+        with self._ik_lock:
+            self._ik_data.qpos[:] = 0.0
+            self._ik_data.qvel[:] = 0.0
+            mujoco.mj_fwdPosition(mj_model, self._ik_data)
+            base_pos = np.asarray(self._ik_data.xpos[base_bid], dtype=np.float64).copy()
+            self.frame_rot = np.asarray(self._ik_data.xmat[base_bid], dtype=np.float64).reshape(3, 3).copy()
+            self._T_w_c_av = self._cam_extrinsic_from_mjdata(self._ik_data, self._av_cam_id)
+        self._K_av = self._cam_intrinsic_from_model(mj_model, self._av_cam_id, self.agentview_h, self.agentview_w)
+        self._K_wr = self._cam_intrinsic_from_model(mj_model, self._wrist_cam_id, self.wrist_h, self.wrist_w)
 
         # 2. Calibrate horizontal support plane Z (explicit calibration OR live RGB-D plane validation)
         if self._calibrated_table_z_world is not None:
@@ -463,14 +533,18 @@ class LiberoHarnessEnv:
             except Exception:
                 pass
 
-        # Scratch MjData for zero-side-effect arm-only Jacobian IK & inverse dynamics observer
-        self._ik_data = mujoco.MjData(model._model)
         self._prev_arm_qvel = np.asarray(
             [float(data.qvel[i]) for i in self._arm_joint_dof_idx], dtype=np.float64
         )
         self._prev_arm_time = float(getattr(self.raw_env, "cur_time", 0.0))
-        self._geom_aabb_cache.clear()
-        self._body_subtree_cache.clear()
+        if hasattr(self, "_geom_aabb_cache") and isinstance(self._geom_aabb_cache, dict):
+            self._geom_aabb_cache.clear()
+        else:
+            self._geom_aabb_cache = {}
+        if hasattr(self, "_body_subtree_cache") and isinstance(self._body_subtree_cache, dict):
+            self._body_subtree_cache.clear()
+        else:
+            self._body_subtree_cache = {}
 
     def _world_cam_to_frame_cam(self, T_w_c: np.ndarray) -> np.ndarray:
         T_f_c = np.eye(4, dtype=np.float64)
@@ -491,9 +565,12 @@ class LiberoHarnessEnv:
             idx = int(init_state_idx)
         elif init_state_id is not None:
             idx = int(init_state_id)
-        idx = idx % len(self._init_states)
+        if not (0 <= idx < len(self._init_states)):
+            raise IndexError(f"init_state_idx={idx} out of range [0, {len(self._init_states)})")
         self.init_state_idx = idx
 
+        self.support_plane_valid = False
+        self._support_plane_valid = False
         self._env.seed(self.seed_val)
         self._env.reset()
         self._disable_per_step_camera_observables()
@@ -527,9 +604,15 @@ class LiberoHarnessEnv:
         return [float(self.sim.data.qpos[i]) for i in self._arm_joint_qpos_idx]
 
     def _get_tcp_pos_and_mat(self) -> Tuple[np.ndarray, np.ndarray]:
-        pos_w = self.sim.data.site_xpos[self._eef_site_id]
+        """Compute TCP pose strictly via isolated encoder-only URDF FK (zero live sim body/site reads)."""
+        arm_qpos = np.asarray(self.get_robot_qpos(), dtype=np.float64)
+        gw = self.get_gripper_width()
+        with self._ik_lock:
+            d = self._run_encoder_fk_locked(arm_qpos=arm_qpos, gw=gw)
+            pos_w = np.asarray(d.site_xpos[self._eef_site_id], dtype=np.float64).copy()
+            R_site_w = np.asarray(d.site_xmat[self._eef_site_id], dtype=np.float64).reshape(3, 3).copy()
         pos_f = self.world_to_frame(pos_w)
-        R_eef_w = self.raw_env.robots[0].controller.ee_ori_mat @ _RZ_P90
+        R_eef_w = R_site_w @ _RZ_P90
         R_eef_f = self.frame_rot.T @ R_eef_w
         return pos_f, R_eef_f
 
@@ -575,10 +658,7 @@ class LiberoHarnessEnv:
 
     def check_success(self) -> bool:
         """Evaluator-only benchmark success predicate (NEVER called by policy/controller/perception)."""
-        try:
-            return bool(self._env.check_success())
-        except Exception:
-            return False
+        return bool(self._env.check_success())
 
     # ------------------------------------------------------------------
     # Calibrated RGB-D Camera Rendering & Projection
@@ -616,10 +696,14 @@ class LiberoHarnessEnv:
                 "T_cam_frame": self._T_c_f_av.copy(),
             }
         if camera_id in ("wrist", "robot0_eye_in_hand", "eye_in_hand"):
-            K_wr = get_camera_intrinsic_matrix(
-                self.sim, "robot0_eye_in_hand", self.wrist_h, self.wrist_w
-            ).astype(np.float64)
-            T_w_c = get_camera_extrinsic_matrix(self.sim, "robot0_eye_in_hand").astype(np.float64)
+            arm_qpos = np.asarray(self.get_robot_qpos(), dtype=np.float64)
+            gw = self.get_gripper_width()
+            with self._ik_lock:
+                d = self._run_encoder_fk_locked(arm_qpos=arm_qpos, gw=gw)
+                T_w_c = self._cam_extrinsic_from_mjdata(d, self._wrist_cam_id)
+            K_wr = self._K_wr.copy() if getattr(self, "_K_wr", None) is not None else self._cam_intrinsic_from_model(
+                self.sim.model._model, self._wrist_cam_id, self.wrist_h, self.wrist_w
+            )
             T_f_c = self._world_cam_to_frame_cam(T_w_c)
             return {
                 "camera_name": "robot0_eye_in_hand",
@@ -673,8 +757,8 @@ class LiberoHarnessEnv:
             "coordinate_frame": self.coordinate_frame,
             "frame_origin": self.frame_origin.tolist(),
             "shoulder_pos_frame": self.shoulder_pos_frame.tolist(),
-            "z_table_safe": self.z_table_safe,
-            "support_plane_z": 0.0,
+            "z_table_safe": (self.z_table_safe if self.support_plane_valid else None),
+            "support_plane_z": (0.0 if self.support_plane_valid else None),
             "support_plane_confidence": self.support_plane_confidence,
             "support_plane_residual_std": self.support_plane_residual_std,
             "support_plane_uncertainty_m": self.support_plane_uncertainty_m,
@@ -683,7 +767,7 @@ class LiberoHarnessEnv:
             "workspace_bounds": {
                 "x": list(self.workspace_x_bounds),
                 "y": list(self.workspace_y_bounds),
-                "z_min": self.z_table_safe,
+                "z_min": (self.z_table_safe if self.support_plane_valid else None),
                 "z_max": self.workspace_z_max,
                 "max_arm_reach_m": MAX_ARM_REACH_M,
                 "min_base_radius_m": MIN_BASE_RADIUS_M,
@@ -1093,6 +1177,26 @@ class LiberoHarnessEnv:
         self, target_pose: Sequence[float], gripper: float
     ) -> ControllerStepState:
         """Run one closed-loop OSC_POSE servo step toward `target_pose` with normalized `gripper`."""
+        if not self._support_plane_valid:
+            raise RuntimeError("support_plane_uncalibrated: refusing actuator step.")
+        if self.horizon_reached:
+            cur_pos, R_cur = self._get_tcp_pos_and_mat()
+            euler_cur = R.from_matrix(R_cur).as_euler("xyz")
+            if euler_cur[0] < -2.8:
+                euler_cur[0] += 2.0 * math.pi
+            gw = self.get_gripper_width()
+            tgt = np.asarray(target_pose, dtype=np.float64)
+            R_des = R.from_euler("xyz", tgt[3:6]).as_matrix()
+            return ControllerStepState(
+                tcp_pose=[round(float(cur_pos[0]), 5), round(float(cur_pos[1]), 5), round(float(cur_pos[2]), 5),
+                          round(float(euler_cur[0]), 5), round(float(euler_cur[1]), 5), round(float(euler_cur[2]), 5)],
+                gripper_width_m=round(float(gw), 5),
+                pos_error=round(float(np.linalg.norm(tgt[:3] - cur_pos)), 5),
+                rot_error=round(float(np.linalg.norm(R.from_matrix(R_des @ R_cur.T).as_rotvec())), 5),
+                max_contact_force_n=0.0,
+                force_exceeded=False,
+                holding_object_hint=bool(gw >= self.empty_grasp_width and gw < 0.078),
+            )
         if self._fast_ctrl is not None:
             return self._fast_ctrl.step_controller(target_pose, gripper)
 

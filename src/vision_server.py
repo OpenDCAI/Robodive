@@ -28,9 +28,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import inspect
 import io
+import json
 import os
+from pathlib import Path
 import threading
 import time
 import zlib
@@ -60,6 +63,98 @@ _WARMUP_CONCEPTS: Tuple[str, ...] = (
     "handle",
     "knob",
 )
+
+
+def _compute_server_code_sha256(file_path: Optional[Path] = None) -> str:
+    """Compute immutable SHA-256 of the running vision_server.py source file."""
+    target = Path(file_path) if file_path is not None else Path(__file__).resolve()
+    return hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def _compute_weights_sha256(model_dir: str, model: Any) -> str:
+    """Compute immutable SHA-256 over loaded checkpoint weight files (or state_dict fallback)."""
+    h = hashlib.sha256()
+    candidate_dirs = []
+    for raw in (
+        model_dir,
+        getattr(model, "name_or_path", None),
+        getattr(getattr(model, "config", None), "_name_or_path", None),
+    ):
+        if raw and os.path.isdir(str(raw)):
+            p = Path(str(raw)).resolve()
+            if p not in candidate_dirs:
+                candidate_dirs.append(p)
+
+    weight_exts = {".safetensors", ".bin", ".pt", ".pth"}
+    for cdir in candidate_dirs:
+        files = sorted(
+            f for f in cdir.rglob("*")
+            if f.is_file() and f.suffix.lower() in weight_exts
+        )
+        if files:
+            h.update(b"checkpoint_files_v1\x00")
+            for fp in files:
+                rel = fp.relative_to(cdir).as_posix()
+                h.update(rel.encode("utf-8"))
+                h.update(b"\x00")
+                with fp.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(8 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                h.update(b"\x00")
+            return h.hexdigest()
+
+    # Fallback: hash loaded parameter state_dict tensors directly
+    h.update(b"state_dict_v1\x00")
+    sd = model.state_dict()
+    for name in sorted(sd.keys()):
+        tensor = sd[name].detach().cpu().contiguous()
+        h.update(f"{name}|{tuple(tensor.shape)}|{tensor.dtype}\x00".encode("utf-8"))
+        h.update(tensor.view(torch.uint8).numpy().tobytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _compute_config_sha256(
+    model: Any,
+    processor: Any,
+    *,
+    dtype_name: str,
+    input_size: int,
+    roi_input_size: int,
+    enable_roi_cuda_graph: bool,
+    max_concept_batch: int,
+    default_mask_format: str,
+) -> str:
+    """Compute immutable SHA-256 over model/processor config and serving preprocessing settings."""
+    model_cfg_json = ""
+    cfg_obj = getattr(model, "config", None)
+    if cfg_obj is not None and hasattr(cfg_obj, "to_json_string"):
+        try:
+            model_cfg_json = str(cfg_obj.to_json_string())
+        except Exception:
+            model_cfg_json = str(getattr(cfg_obj, "to_dict", lambda: {})())
+    proc_cfg_json = ""
+    img_proc = getattr(processor, "image_processor", None)
+    if img_proc is not None and hasattr(img_proc, "to_json_string"):
+        try:
+            proc_cfg_json = str(img_proc.to_json_string())
+        except Exception:
+            proc_cfg_json = str(getattr(img_proc, "to_dict", lambda: {})())
+    payload = {
+        "model_config_json": model_cfg_json,
+        "image_processor_json": proc_cfg_json,
+        "dtype_name": str(dtype_name),
+        "input_size": int(input_size),
+        "roi_input_size": int(roi_input_size),
+        "roi_cuda_graph": bool(enable_roi_cuda_graph),
+        "max_concept_batch": int(max_concept_batch),
+        "default_mask_format": str(default_mask_format),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _parse_dtype(name: str) -> torch.dtype:
@@ -232,6 +327,20 @@ class Sam3GPUWorker:
                 self.input_size = int(sz["height"])
         except Exception:
             pass
+
+        # Immutable startup cryptographic attestation digests (computed once at boot)
+        self.weights_sha256 = _compute_weights_sha256(self.model_dir, self.model)
+        self.config_sha256 = _compute_config_sha256(
+            self.model,
+            self.processor,
+            dtype_name=self.dtype_name,
+            input_size=self.input_size,
+            roi_input_size=self.roi_input_size,
+            enable_roi_cuda_graph=self.enable_roi_cuda_graph,
+            max_concept_batch=self.max_concept_batch,
+            default_mask_format=self.default_mask_format,
+        )
+        self.server_code_sha256 = _compute_server_code_sha256()
 
         self.requests_served = 0
         self.roi_requests_served = 0
@@ -853,6 +962,9 @@ class Sam3GPUWorker:
             "roi_cuda_graph": self._roi_graph is not None,
             "roi_cuda_graph_error": self._roi_graph_error,
             "text_cache_size": len(self._text_cache),
+            "weights_sha256": self.weights_sha256,
+            "config_sha256": self.config_sha256,
+            "server_code_sha256": self.server_code_sha256,
         }
 
 

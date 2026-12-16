@@ -34,28 +34,32 @@ DEFAULT_MAX_PHASES = 16
 # ---------------------------------------------------------------------------
 _ACTION_AND_RELATION_SPLIT = re.compile(
     r"\b(?:"
-    r"pick\s+up|put\s+both|put|place|move|push|pull|open|close|turn\s+on|turn\s+off|turn|"
-    r"grab|take\s+out|take|drop|set|stack|slide|insert|lift|pour|press|flip|"
-    r"and\s+then|then|and|into|inside\s+of|inside|onto|on\s+top\s+of|on\s+the\s+top\s+of|"
+    r"use\s+(?:the\s+)?(?:robot(?:ic)?\s+arm|one\s+arm|either\s+arm|both\s+arms|left\s+arm|right\s+arm)\s+to|"
+    r"pick\s+up|pick|put\s+both|put|place|move|push|pull|open|close|turn\s+on|turn\s+off|turn|"
+    r"grab|grasp|take\s+out|take|drop|set|stack|slide|insert|lift|pour|press|click|tap|flip|"
+    r"align|cover|swap|hang|build|fill|pack|sort|organize|fold|store|arrange|bring|use|"
+    r"and\s+then|then|and|into|inside\s+of|inside|onto|upon|on\s+top\s+of|on\s+the\s+top\s+of|"
     r"on\s+the\s+left\s+of|on\s+the\s+right\s+of|in\s+front\s+of|at\s+the\s+back\s+of|"
-    r"next\s+to|between|behind|beside|near|under|above|over|from|to|in|on|at|with|by"
+    r"next\s+to|between|behind|beside|near|under|above|over|around|through|across|from|to|in|on|at|with|by|using"
     r")\b",
     flags=re.IGNORECASE,
 )
 
 _LEADING_FILLER = re.compile(
-    r"^(?:the|a|an|this|that|both|all|it|them|its|one|two|of|for)\b\s*",
+    r"^(?:the|a|an|this|that|these|those|both|all|each|every|some|several|multiple|"
+    r"it|them|its|one|two|three|four|five|six|of|for)\b\s*",
     flags=re.IGNORECASE,
 )
 
 _POSITION_QUALIFIERS = re.compile(
     r"^(?:top|middle|bottom|upper|lower|left|right|front|back|rear|center|central|"
-    r"side|open|closed|first|second|nearest|farthest)\s+(?:side\s+of\s+)?",
+    r"side|open|closed|first|second|third|nearest|farthest)\s+(?:side\s+of\s+)?",
     flags=re.IGNORECASE,
 )
 
 _TRAILING_FILLER = re.compile(
-    r"\s+\b(?:of|the|a|an|it|them|there|here|compartment|region|area|side|surface)\b$",
+    r"\s+\b(?:of|the|a|an|it|them|there|here|together|apart|upright|neatly|cleanly|"
+    r"properly|back|out|away|down|up|compartment|region|area|side|surface)\b$",
     flags=re.IGNORECASE,
 )
 
@@ -142,34 +146,26 @@ def extract_scene_concepts(task_instruction: str, *, max_concepts: int = 8) -> L
                 chosen = chosen[:-1]
             _add(chosen)
 
-    # Derive a contact feature from the verb and the head of its complement.
-    for match in re.finditer(r"\b(open|close|turn(?:\s+on|\s+off)?)\s+", raw, re.I):
-        complement = _ACTION_AND_RELATION_SPLIT.split(raw[match.end():], maxsplit=1)[0]
-        phrase = _clean_noun_phrase(re.split(r"\bof\b", complement, flags=re.I)[0])
-        if phrase:
-            feature = "knob" if match[1].lower().startswith("turn") else "handle"
-            _add(f"{phrase.split()[-1]} {feature}")
-
     return concepts[: max(1, int(max_concepts))]
 
 
 STATIC_SYSTEM_PROMPT: str = """Control a calibrated parallel-jaw robot. Emit one tool call per observation and no prose.
 
 Grounding
-Use robot_base meters (+X forward, +Y left, +Z up) and right-handed roll, pitch, yaw in radians. Top-down roll is pi, pitch zero. At zero yaw the jaws open along Y. Choose the nearest reachable symmetric orientation consistent with grasp_yaw or handle_rpy. Normalize gripper commands from 0 closed to 1 open. Width is measured in meters.
+Use robot_base meters (+X forward, +Y left, +Z up) and right-handed roll, pitch, yaw in radians. Top-down roll is pi, pitch zero. At zero yaw the jaws open along Y. Choose the nearest reachable symmetric orientation consistent with grasp_yaw or handle_rpy; on unloaded top-down motion select the symmetric yaw branch (yaw vs yaw +/- pi) closest to current robot_tcp yaw to avoid unnecessary 180-degree wrist windup. Normalize gripper commands from 0 closed to 1 open. Width is measured in meters.
 Match visible IDs in third_person and candidate_crops to scene_objects_3d by shape, color and position. Resolve viewer directions from image landmarks and their measured coordinates. Labels can be ambiguous. Use query_3d_point only for missing locations. After QUERY_OK use point_3d directly.
 
 Contact and clearance
-Check reach, joint limits and swept volume including fingers and payload. Respect safe_z_min and z_table_safe. Clear nearby geometry before lateral travel. Slow down near contact.
-If the main body fits the gripper aperture, grasp solid opposing faces near its center of mass. Avoid tiny top protrusions that slip under acceleration. For a low-profile or flat body, align grasp z with the observed 3D body centroid while preserving support-surface clearance. After EARLY_STOP_EMPTY_GRASP reopen, inspect the new 3D altitude and correct downward toward solid material within safe limits. Never repeat the failed height blindly.
-For an overwide body choose a stable pinchable edge. Add rim_offset_xy to the destination center when keeping orientation, rotating the offset with any yaw change. Account for the distance from TCP to the payload bottom. On flat support lower gently until just clear before releasing. Clear the container rim during lateral transport; estimate the free interior opening and destination support height, lowering the payload inside toward the support surface when the swept held object and open gripper fingers have clean clearance, and using an above-rim release only when opening walls or contents block deeper finger entry and the short drop is safe for the payload and task. Keep holding if requested.
-Infer translation or rotation from observed constraints. Approach along the measured normal, follow the axis or arc in guarded increments and verify travel visually. On collision unload contact and reassess clearance. After PREVIEW_REJECTED correct the reported constraint.
+Check reach, joint limits and swept volume including fingers and payload. Respect safe_z_min and z_table_safe. Clear nearby geometry before lateral travel. Preserve requested target heights; when meeting a minimum lift/clearance requirement (at least ...) or clearing an obstacle, compute clearance from the held object's lowest point (accounting for TCP-to-object-bottom offset) and include a small vertical safety margin above the nominal target to compensate for actuator compliance sag while respecting any observed overhead clearance. Slow down near contact.
+If the main body fits the gripper aperture, grasp solid opposing faces near its center of mass while keeping top-down gripper palm clearance above z_top (on a tall upright body, never descend deeper than z_top minus finger-cavity clearance; grasp the upper graspable section below z_top or approach laterally). Avoid tiny top protrusions that slip under acceleration. For a low-profile or flat body, align grasp z with the observed 3D body centroid while preserving support-surface clearance. After EARLY_STOP_EMPTY_GRASP reopen, inspect the new 3D altitude and correct downward toward solid material within safe limits. Never repeat the failed height blindly.
+For an overwide body choose a stable pinchable edge. Add rim_offset_xy to the destination center when keeping orientation, rotating the offset with any yaw change. Account for the distance from TCP to the payload bottom. On flat support lower gently until just clear before releasing. When the instruction or measured target footprint constrains placement orientation (e.g. fitting an elongated payload cleanly within a bounded support footprint or requested pose), match the object's observed obb_yaw to the feasible target orientation via place_yaw = grasp_yaw + (target_obb_yaw - obj_obb_yaw); otherwise preserve current feasible orientation. Clear the container rim during lateral transport; compare the container's free interior opening against the held payload and open-finger swept clearance, descending below z_top only when interior walls leave clean finger clearance and otherwise releasing at an observed collision-free height centered over the interior opening derived from rim and payload geometry. When placing onto a multi-part or open-frame support structure, target observed load-bearing contact surfaces supporting the payload footprint and center of mass. When a target or placement region lies inside an enclosure, verify its observed 3D depth and vertical extent against the surrounding structure before contact. Keep holding if requested.
+Infer translation or rotation from observed constraints. Approach along the measured normal, follow the axis or arc in guarded increments and verify travel visually. Actuate hinged, sliding, or rotary mechanisms along the observed constraint axis to the task-requested state (e.g., clear interior access or the requested setting), confirming visually before finishing. On a bimanual robot, if the holding arm cannot reach a destination that the other arm can reach, place and release the object on a reachable support surface in the shared workspace overlap first, then pick and place it with the other arm. On collision unload contact and reassess clearance. After PREVIEW_REJECTED correct the reported constraint.
 
 Continuous motion
-During in_flight_cruise or user_intent_override in free space, splice a smooth direct continuation from the current robot_tcp pose and velocity toward the latest requested target. Avoid unnecessary stops or home retractions. Preserve grip and clearance. For IN_FLIGHT_PREFETCH account for target_tcp.
+During in_flight_cruise or user_intent_override in free space, splice a smooth direct continuation from the current robot_tcp pose and velocity toward the latest requested target. Avoid unnecessary stops or mid-task retractions; when the task instruction or declared workcell safety protocol (provided identically across conditions via ready_pose_tcp telemetry) requires clearing the workspace and retracting or opening is compatible with the requested terminal state (never releasing a held object or breaking contact if asked to hold or maintain contact), finish with a collision-free retract to ready_pose_tcp (position and orientation) before calling finish_task. Preserve grip and clearance. For IN_FLIGHT_PREFETCH account for target_tcp.
 If the receipt indicates holding_object=true, keep g=0 (closed) throughout all transit/move/descend phases and only command g=1 (open) at the final release phase over the new destination.
-Emit execute_trajectory phases first within the schema limit. Motion may begin immediately. Prefer compact CSV c,x,y,z,yaw,g,s or c,x,y,z,roll,pitch,yaw,g,s. Use a approach, d descend, g grasp, l lift, m move, r release, p push, x align. Use f fast, n normal or p precise. Append ,h while expecting a hold. For local ROI visual servoing optionally use a phase mapping with name, tcp_pose, gripper, speed, expect_holding and anchor_id matching a visible scene ID.
-Keep subgoal_summary and updated_belief brief. For a single direct pick-and-place or actuation macro whose final phase cleanly achieves every requested condition, you may set end_after_macro=true so execution concludes automatically if all phases complete with clean proprioceptive verification and no short stops; for multi-stage goals, articulated travel, or uncertain seating, leave end_after_macro=false and verify visually on the next observation. Only call finish_task when fresh visual evidence confirms completion.
+Emit execute_trajectory phases first within the schema limit. Motion may begin immediately. Prefer compact CSV c,x,y,z,yaw,g,s or c,x,y,z,roll,pitch,yaw,g,s. Use a approach, d descend, g grasp, l lift, m move, r release, p push, x align. Use f fast, n normal or p precise. Append ,h while expecting a hold (phases must be a JSON array; omit trailing commas and never insert extra numeric hold flags). For local ROI visual servoing optionally use a phase mapping with name, tcp_pose, gripper, speed, expect_holding and anchor_id matching a visible scene ID.
+Keep subgoal_summary and updated_belief brief. For a single direct pick-and-place or actuation macro whose final phase cleanly achieves every requested condition with unobstructed clearance, you may set end_after_macro=true; leave end_after_macro false whenever tight clearance, occlusion, or multi-step alignment requires post-action visual verification; for multi-stage goals, articulated travel, or uncertain seating, leave end_after_macro=false and verify visually on the next observation. Only call finish_task when fresh visual evidence confirms completion.
 """
 
 
@@ -360,7 +356,7 @@ def build_user_content(
     jpeg_quality: int = 75,
     third_person_max_side: Optional[int] = 512,
     wrist_max_side: Optional[int] = 320,
-    crops_max_side: Optional[int] = 384,
+    crops_max_side: Optional[int] = 512,
     include_wrist: bool = True,
     include_crops: bool = True,
     image_size: Optional[tuple[int, int]] = None,
@@ -420,7 +416,8 @@ def build_user_content(
         if is_tp:
             cap = image_max_dim or cap
             bounds = image_size or ((512, 384) if image_max_dim is None and cap == 512 else None)
-        b64 = encode_image_to_jpeg_b64(images[cam_key], quality=jpeg_quality, max_side=cap, image_size=bounds)
+        eff_q = max(int(jpeg_quality), 88) if is_crops else int(jpeg_quality)
+        b64 = encode_image_to_jpeg_b64(images[cam_key], quality=eff_q, max_side=cap, image_size=bounds)
         parts.append(_text_part(f"[{label}]"))
         parts.append(_image_part(b64))
 

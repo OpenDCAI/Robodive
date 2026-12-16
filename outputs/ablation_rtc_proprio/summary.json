@@ -1,0 +1,514 @@
+{
+  "arms": {
+    "arm0_baseline": {
+      "label": "Baseline (neither flag)",
+      "n": 20,
+      "succ": 11,
+      "cr_pct": 55.0,
+      "goal_succ": 6,
+      "goal_n": 10,
+      "l10_succ": 5,
+      "l10_n": 10,
+      "avg_wall_s": 29.18,
+      "p50_wall_s": 31.15,
+      "succ_avg_wall_s": 20.19,
+      "avg_turns": 6.75,
+      "avg_ttfa_ms": 2951.2,
+      "avg_vis_pause_ms": 2632.4,
+      "cache_hit_pct": 55.9,
+      "prompt_tok_per_ep": 15411.9,
+      "cached_tok_per_ep": 8618.2,
+      "comp_tok_per_ep": 604.9,
+      "rtc_used": 0,
+      "rtc_pruned": 0,
+      "rtc_blend": 0,
+      "avg_rtc_delay_ms": 0.0,
+      "proprio_samples_sent": 0,
+      "fast_hz": null,
+      "avg_v_min": null,
+      "preview_rej": 0,
+      "wd_empty": 2,
+      "wd_coll": 10,
+      "exc": 0,
+      "parse_err": 0,
+      "cond_summary_keys": {},
+      "fast_hz_avg": 74.8,
+      "avg_v_min_mps": 0.0,
+      "nonzero_v_min_eps": 0,
+      "avg_v_min_nonzero_mps": 0.0
+    },
+    "arm1_rtc": {
+      "label": "+RTC Handover (`--enable-rtc-handover`)",
+      "n": 20,
+      "succ": 11,
+      "cr_pct": 55.0,
+      "goal_succ": 7,
+      "goal_n": 10,
+      "l10_succ": 4,
+      "l10_n": 10,
+      "avg_wall_s": 30.91,
+      "p50_wall_s": 34.16,
+      "succ_avg_wall_s": 23.99,
+      "avg_turns": 6.9,
+      "avg_ttfa_ms": 3037.9,
+      "avg_vis_pause_ms": 2741.9,
+      "cache_hit_pct": 55.4,
+      "prompt_tok_per_ep": 15615.9,
+      "cached_tok_per_ep": 8657.5,
+      "comp_tok_per_ep": 626.3,
+      "rtc_used": 25,
+      "rtc_pruned": 7,
+      "rtc_blend": 0,
+      "avg_rtc_delay_ms": 2463.2,
+      "proprio_samples_sent": 0,
+      "fast_hz": null,
+      "avg_v_min": null,
+      "preview_rej": 0,
+      "wd_empty": 4,
+      "wd_coll": 7,
+      "exc": 0,
+      "parse_err": 0,
+      "cond_summary_keys": {},
+      "fast_hz_avg": 74.8,
+      "avg_v_min_mps": 0.0,
+      "nonzero_v_min_eps": 0,
+      "avg_v_min_nonzero_mps": 0.0
+    },
+    "arm2_proprio": {
+      "label": "+Proprio Stream Feed (`--enable-proprio-stream-feed`)",
+      "n": 20,
+      "succ": 8,
+      "cr_pct": 40.0,
+      "goal_succ": 5,
+      "goal_n": 10,
+      "l10_succ": 3,
+      "l10_n": 10,
+      "avg_wall_s": 32.18,
+      "p50_wall_s": 36.6,
+      "succ_avg_wall_s": 19.49,
+      "avg_turns": 6.7,
+      "avg_ttfa_ms": 3368.4,
+      "avg_vis_pause_ms": 3177.3,
+      "cache_hit_pct": 48.5,
+      "prompt_tok_per_ep": 16283.0,
+      "cached_tok_per_ep": 7893.8,
+      "comp_tok_per_ep": 565.5,
+      "rtc_used": 0,
+      "rtc_pruned": 0,
+      "rtc_blend": 0,
+      "avg_rtc_delay_ms": 0.0,
+      "proprio_samples_sent": 740,
+      "fast_hz": null,
+      "avg_v_min": null,
+      "preview_rej": 0,
+      "wd_empty": 4,
+      "wd_coll": 7,
+      "exc": 0,
+      "parse_err": 0,
+      "cond_summary_keys": {},
+      "fast_hz_avg": 75.6,
+      "avg_v_min_mps": 0.0,
+      "nonzero_v_min_eps": 0,
+      "avg_v_min_nonzero_mps": 0.0
+    },
+    "arm3_both": {
+      "label": "+Both (`--enable-rtc-handover --enable-proprio-stream-feed`)",
+      "n": 20,
+      "succ": 11,
+      "cr_pct": 55.0,
+      "goal_succ": 7,
+      "goal_n": 10,
+      "l10_succ": 4,
+      "l10_n": 10,
+      "avg_wall_s": 28.62,
+      "p50_wall_s": 30.97,
+      "succ_avg_wall_s": 19.49,
+      "avg_turns": 6.15,
+      "avg_ttfa_ms": 3274.1,
+      "avg_vis_pause_ms": 2899.2,
+      "cache_hit_pct": 52.2,
+      "prompt_tok_per_ep": 15673.9,
+      "cached_tok_per_ep": 8181.6,
+      "comp_tok_per_ep": 582.6,
+      "rtc_used": 14,
+      "rtc_pruned": 8,
+      "rtc_blend": 0,
+      "avg_rtc_delay_ms": 2729.3,
+      "proprio_samples_sent": 676,
+      "fast_hz": null,
+      "avg_v_min": null,
+      "preview_rej": 0,
+      "wd_empty": 2,
+      "wd_coll": 7,
+      "exc": 0,
+      "parse_err": 2,
+      "cond_summary_keys": {},
+      "fast_hz_avg": 76.6,
+      "avg_v_min_mps": 0.0,
+      "nonzero_v_min_eps": 0,
+      "avg_v_min_nonzero_mps": 0.0
+    }
+  },
+  "per_task": {
+    "libero_10:0": {
+      "arm0_baseline": [
+        true,
+        45.0
+      ],
+      "arm1_rtc": [
+        true,
+        43.84
+      ],
+      "arm2_proprio": [
+        false,
+        39.43
+      ],
+      "arm3_both": [
+        false,
+        45.0
+      ]
+    },
+    "libero_10:1": {
+      "arm0_baseline": [
+        true,
+        19.62
+      ],
+      "arm1_rtc": [
+        true,
+        44.55
+      ],
+      "arm2_proprio": [
+        true,
+        33.02
+      ],
+      "arm3_both": [
+        true,
+        29.17
+      ]
+    },
+    "libero_10:2": {
+      "arm0_baseline": [
+        false,
+        29.97
+      ],
+      "arm1_rtc": [
+        false,
+        43.02
+      ],
+      "arm2_proprio": [
+        false,
+        35.97
+      ],
+      "arm3_both": [
+        false,
+        36.92
+      ]
+    },
+    "libero_10:3": {
+      "arm0_baseline": [
+        false,
+        42.35
+      ],
+      "arm1_rtc": [
+        false,
+        45.0
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        false,
+        32.78
+      ]
+    },
+    "libero_10:4": {
+      "arm0_baseline": [
+        true,
+        17.09
+      ],
+      "arm1_rtc": [
+        true,
+        24.04
+      ],
+      "arm2_proprio": [
+        true,
+        21.0
+      ],
+      "arm3_both": [
+        true,
+        20.63
+      ]
+    },
+    "libero_10:5": {
+      "arm0_baseline": [
+        false,
+        45.0
+      ],
+      "arm1_rtc": [
+        false,
+        45.01
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        false,
+        33.47
+      ]
+    },
+    "libero_10:6": {
+      "arm0_baseline": [
+        true,
+        25.74
+      ],
+      "arm1_rtc": [
+        true,
+        34.19
+      ],
+      "arm2_proprio": [
+        true,
+        28.24
+      ],
+      "arm3_both": [
+        true,
+        14.36
+      ]
+    },
+    "libero_10:7": {
+      "arm0_baseline": [
+        true,
+        22.14
+      ],
+      "arm1_rtc": [
+        false,
+        41.57
+      ],
+      "arm2_proprio": [
+        false,
+        20.6
+      ],
+      "arm3_both": [
+        true,
+        28.68
+      ]
+    },
+    "libero_10:8": {
+      "arm0_baseline": [
+        false,
+        41.68
+      ],
+      "arm1_rtc": [
+        false,
+        39.79
+      ],
+      "arm2_proprio": [
+        false,
+        37.23
+      ],
+      "arm3_both": [
+        false,
+        42.97
+      ]
+    },
+    "libero_10:9": {
+      "arm0_baseline": [
+        false,
+        45.0
+      ],
+      "arm1_rtc": [
+        false,
+        21.92
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        false,
+        45.0
+      ]
+    },
+    "libero_goal:0": {
+      "arm0_baseline": [
+        false,
+        45.0
+      ],
+      "arm1_rtc": [
+        false,
+        44.19
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        false,
+        45.0
+      ]
+    },
+    "libero_goal:1": {
+      "arm0_baseline": [
+        true,
+        6.04
+      ],
+      "arm1_rtc": [
+        true,
+        6.31
+      ],
+      "arm2_proprio": [
+        true,
+        18.23
+      ],
+      "arm3_both": [
+        true,
+        18.32
+      ]
+    },
+    "libero_goal:2": {
+      "arm0_baseline": [
+        true,
+        22.13
+      ],
+      "arm1_rtc": [
+        true,
+        21.35
+      ],
+      "arm2_proprio": [
+        true,
+        27.99
+      ],
+      "arm3_both": [
+        true,
+        19.13
+      ]
+    },
+    "libero_goal:3": {
+      "arm0_baseline": [
+        false,
+        32.33
+      ],
+      "arm1_rtc": [
+        false,
+        33.9
+      ],
+      "arm2_proprio": [
+        false,
+        39.88
+      ],
+      "arm3_both": [
+        true,
+        26.66
+      ]
+    },
+    "libero_goal:4": {
+      "arm0_baseline": [
+        true,
+        6.69
+      ],
+      "arm1_rtc": [
+        true,
+        6.15
+      ],
+      "arm2_proprio": [
+        true,
+        7.63
+      ],
+      "arm3_both": [
+        true,
+        9.41
+      ]
+    },
+    "libero_goal:5": {
+      "arm0_baseline": [
+        false,
+        45.05
+      ],
+      "arm1_rtc": [
+        false,
+        39.95
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        false,
+        33.21
+      ]
+    },
+    "libero_goal:6": {
+      "arm0_baseline": [
+        true,
+        9.79
+      ],
+      "arm1_rtc": [
+        true,
+        9.09
+      ],
+      "arm2_proprio": [
+        true,
+        10.24
+      ],
+      "arm3_both": [
+        true,
+        9.72
+      ]
+    },
+    "libero_goal:7": {
+      "arm0_baseline": [
+        false,
+        35.15
+      ],
+      "arm1_rtc": [
+        true,
+        34.12
+      ],
+      "arm2_proprio": [
+        false,
+        45.0
+      ],
+      "arm3_both": [
+        true,
+        33.24
+      ]
+    },
+    "libero_goal:8": {
+      "arm0_baseline": [
+        true,
+        13.96
+      ],
+      "arm1_rtc": [
+        true,
+        7.81
+      ],
+      "arm2_proprio": [
+        true,
+        9.59
+      ],
+      "arm3_both": [
+        true,
+        5.07
+      ]
+    },
+    "libero_goal:9": {
+      "arm0_baseline": [
+        true,
+        33.88
+      ],
+      "arm1_rtc": [
+        true,
+        32.45
+      ],
+      "arm2_proprio": [
+        false,
+        44.5
+      ],
+      "arm3_both": [
+        false,
+        43.6
+      ]
+    }
+  }
+}

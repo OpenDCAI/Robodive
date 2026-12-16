@@ -59,7 +59,7 @@
         },
         "end_after_macro": {
           "type": "boolean",
-          "description": "True only after visual confirmation of all requested conditions."
+          "description": "Set true ONLY if this call completes the ENTIRE task (every requested object/subgoal AND returning to ready_pose_tcp when declared in telemetry). Keep false if any object, subgoal, or ready_pose_tcp retract remains."
         }
       },
       "required": [
@@ -98,7 +98,7 @@
   },
   {
     "name": "finish_task",
-    "description": "Call only when visual evidence confirms all task conditions are satisfied.",
+    "description": "Call ONLY when fresh visual evidence confirms ALL requested task subgoals are satisfied AND, whenever telemetry declares ready_pose_tcp and clearing the arm is compatible with the task, robot_tcp matches ready_pose_tcp (both XYZ and RPY); otherwise retract via execute_trajectory first.",
     "parameters": {
       "type": "object",
       "properties": {

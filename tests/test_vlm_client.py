@@ -100,12 +100,13 @@ def test_unit_all() -> None:
         "red stapler",
         "silver tray",
     ]
+    # #874 B3: Pure noun-phrase extraction with zero hardcoded verb->knob/handle injection!
     c_fridge = extract_scene_concepts("open the fridge door and take out the soda can")
-    assert "door handle" in c_fridge and "soda can" in c_fridge
+    assert "fridge door" in c_fridge and "soda can" in c_fridge and "door handle" not in c_fridge
     c_drawer = extract_scene_concepts("open the middle drawer of the cabinet and put the bowl inside")
-    assert "drawer handle" in c_drawer and "bowl" in c_drawer
+    assert "drawer" in c_drawer and "bowl" in c_drawer and "drawer handle" not in c_drawer
     c_stove = extract_scene_concepts("turn on the stove and put the kettle on it")
-    assert "stove knob" in c_stove and "kettle" in c_stove
+    assert "stove" in c_stove and "kettle" in c_stove and "stove knob" not in c_stove
 
     # 4. 1-char + full CSV + 6-DoF + legacy dict parser
     _, args, ok, err = _validate_and_normalize_tool_call(
@@ -277,7 +278,7 @@ class ModelProfileTests(unittest.TestCase):
         self.assertIs(get_model_profile("unknown"), astra)
         self.assertEqual((deepseek.thinking_effort_min_tokens, deepseek.high_effort_min_tokens), (4096, 4096))
         self.assertEqual((deepseek.thinking_cap, deepseek.default_normal_effort, deepseek.escalation_effort), (4096, "low", "high"))
-        self.assertIn("Keep internal thinking concise", deepseek.developer_prompt_suffix)
+        self.assertIn("<150 words", deepseek.developer_prompt_suffix)
         self.assertEqual(astra.developer_prompt_suffix, "")
         with self.assertRaises(FrozenInstanceError):
             deepseek.name = "changed"
@@ -325,7 +326,8 @@ class ModelProfileTests(unittest.TestCase):
                 self.assertEqual((plan.effort, plan.attempts, plan.cruise_mode), (effort, 1, cruise))
 
     def test_csv_shorthand(self):
-        raw = {"phases": ["m,1,2,3,1", "g,1,2,3,0,p,h", "a,1,2,3,0.7,0,1", "l,1,2,3,-0.5,0,0,f,h"]}
+        # Canonical unambiguous 4-, 5-, and 7-number schemas MUST parse identically across batch & streaming
+        raw = {"phases": ["m,1,2,3,1", "g,1,2,3,0,p,h", "a,1,2,3,0.7,1", "l,1,2,3,-0.5,0,f,h", "c,0.5,0.1,0.2,0,p", "x,0.687,-0.147,0.12,3.1416,0.0,0.229,1,p"]}
         _, args, ok, err = _validate_and_normalize_tool_call("execute_trajectory", raw)
         self.assertTrue(ok, err)
         phases = args["phases"]
@@ -333,12 +335,17 @@ class ModelProfileTests(unittest.TestCase):
         self.assertEqual(phases[0]["tcp_pose"], [1, 2, 3, *DEFAULT_TOP_DOWN_RPY])
         self.assertEqual(phases[2]["tcp_pose"], [1, 2, 3, DEFAULT_TOP_DOWN_RPY[0], 0, 0.7])
         self.assertEqual(phases[3]["tcp_pose"][-1], -0.5)
+        self.assertEqual(phases[5]["tcp_pose"], [0.687, -0.147, 0.12, 3.1416, 0.0, 0.229])
         for idx, speed in [(1, "precise"), (3, "fast")]:
             self.assertEqual(phases[idx]["speed"], speed)
             self.assertTrue(phases[idx]["expect_holding"])
-        parser = _IncrementalPhasesParser()
-        self.assertEqual(parser.feed('{"phases":["m,1,2,3,0.7,0.2,1"]}'), [])
-        self.assertTrue(parser.faulted)
+        # #721 B5: Ambiguous 6-number CSV (especially closed grip=0.0 + dur=0.8!) MUST be rejected, NEVER flipped to open!
+        for bad_csv in ("g,0.5,0.0,0.05,0.2,0.0,0.8,p,h", "a,1,2,3,0.7,0,1", "m,1,2,3,0.7,0.2,1", "m,0.45,0.10,0.20,1,,f", "m,0.45,0.10,0.20,0,1,"):
+            _, _, ok_bad, _ = _validate_and_normalize_tool_call("execute_trajectory", {"phases": [bad_csv]})
+            self.assertFalse(ok_bad, f"Ambiguous 6-num CSV must be rejected: {bad_csv}")
+            parser = _IncrementalPhasesParser()
+            self.assertEqual(parser.feed(json.dumps({"phases": [bad_csv]})), [])
+            self.assertTrue(parser.faulted)
 
     def test_incomplete_details_without_recovery(self):
         details = {"reason": "max_output_tokens", "extra": "preserved"}
@@ -365,12 +372,15 @@ class ModelProfileTests(unittest.TestCase):
 
         added = {"type": "response.output_item.added", "item": {"type": "function_call", "name": "execute_trajectory"}}
         reasoning = {"type": "response.reasoning_content.delta", "delta": "ignore this"}
+        # #825 B5: Streaming recovery is only valid when attempt 1 truncated BEFORE emitting any phase!
+        # (Post-emit parse failure is strictly rejected without retry in test_825_b5_deepseek_never_retries_after_emitting_streamed_phase.)
+        prefix_pre_emit = {"type": "response.function_call_arguments.delta", "delta": '{"phases":["m,1,2'}
         prefix = {"type": "response.function_call_arguments.delta", "delta": '{"phases":["m,1,2,3,1"'}
         suffix = {"type": "response.function_call_arguments.delta", "delta": ',"g,1,2,3,0,p,h"]}'}
         esc_receipt = {"status": "EARLY_STOP_EMPTY_GRASP"}
         for streaming in (False, True):
             streams = [
-                SSEStream(added, prefix, terminal("incomplete", 1)),
+                SSEStream(added, prefix_pre_emit if streaming else prefix, terminal("incomplete", 1)),
                 SSEStream(added, prefix, reasoning, suffix, terminal("completed", 2)),
             ]
             with self.subTest(streaming=streaming), AstraVLMClient(api_key="test", model=DEEPSEEK) as client:
@@ -411,7 +421,7 @@ class ModelProfileTests(unittest.TestCase):
             ("low", esc, 20, {"incomplete_details": {"reason": "max_output_tokens"}}, False, [4096, 1024]),
             ("high", {"status": "OK"}, 20, {"status": "incomplete"}, False, [4096, 1024]),
             ("low", esc, 20, {"status": "completed"}, False, [4096, 1024]),
-            ("low", esc, 20, {"status": "incomplete", **success}, False, [4096]),
+            ("low", esc, 20, {"status": "incomplete", **success}, False, [4096, 1024]),  # #837 B4: incomplete is parse_ok=False
             ("low", esc, 20, {"status": "incomplete"}, True, [4096]),
             ("low", {"status": "OK"}, 20, {"status": "completed", **success}, False, [4096]),
             ("none", {"status": "OK"}, 20, {"status": "completed", **success}, False, [650]),
@@ -732,6 +742,59 @@ async def test_live_streaming_liftoff() -> None:
     finally:
         client.close()
 
+
+
+def test_790_b5_stream_faulted_delta_blocks_prefix_and_marks_handle() -> None:
+    """#790 B5: Faulted SSE delta publishes 0 phases and immediately invokes on_fault/handle.faulted."""
+    from vlm_client import _IncrementalPhasesParser, StreamingPlanHandle
+
+    p = _IncrementalPhasesParser(max_phases=4)
+    out = p.feed('{"phases":["approach,0.4,0.0,0.2,1","corrupt_entry"]}')
+    assert out == [], f"expected empty prefix on faulted delta, got {out}"
+    assert p.faulted is True
+    assert p.emitted_count == 0
+
+    h = StreamingPlanHandle()
+    assert h.faulted is False
+    h._mark_fault(p.fault_reason)
+    assert h.faulted is True
+    assert h.fault_reason != ""
+    # Publishing after fault is strictly suppressed
+    from vlm_client import StreamedPhaseEvent
+    h._publish(StreamedPhaseEvent(index=0, phase={"name": "approach"}, arrival_ms=1.0, arrival_monotonic=1.0))
+    assert len(h._pending) == 0
+
+
+def test_825_b5_deepseek_never_retries_after_emitting_streamed_phase() -> None:
+    """#825 B5: DeepSeek must fault immediately (no _recover_deepseek retry) if parse fails after emit."""
+    import asyncio
+    from vlm_client import AstraVLMClient, VLMPlan
+
+    c = AstraVLMClient(api_key="test-key", model="deepseek/deepseek-v4.1-flash-1214", stream=True)
+    recover_calls = []
+
+    def fake_post_sync(payload, **kw):
+        kw["on_phase"](0, {"name": "approach", "tcp_pose": [0.4, 0.0, 0.2, 3.1416, 0.0, 0.0], "gripper": 1.0, "speed": "normal"}, 10.0, 1.0)
+        return ({"output": []}, 20.0, 10.0, 10.0, False, {"req_start": 0.9, "ttft": 1.0, "first_phase": 1.0, "decode_done": 1.02})
+
+    def fake_recover(*a, **kw):
+        recover_calls.append(1)
+        return VLMPlan(tool="execute_trajectory", args={"phases": []}, effort="low", latency_ms=5.0, parse_ok=True)
+
+    c._post_sync = fake_post_sync
+    c._recover_deepseek = fake_recover
+
+    async def _go():
+        h = c.stream_phases(system_prompt="sys", belief="b", receipt={"status": "INIT"}, scene_3d=[], robot_tcp=[0.4, 0.0, 0.2, 3.1416, 0.0, 0.0], gripper_width_m=0.08, images={}, step=0)
+        plan = await h.final_plan
+        assert plan.parse_ok is False
+        assert h.faulted is True
+        assert len(recover_calls) == 0, "DeepSeek must NOT retry after emitting a streamed phase!"
+
+    try:
+        asyncio.run(_go())
+    finally:
+        c.close()
 
 # Keep the live coroutine callable directly and run it under pytest only by opt-in.
 test_live_streaming_liftoff.__test__ = False
