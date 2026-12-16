@@ -4,7 +4,7 @@
 
 **Real-Time Zero-Oracle Robot-Use Agent Harness**
 
-[![Project Page](https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB?style=flat-square)](https://visionchengzhuo.github.io/skydive-embodied-harness/)
+[![Project Page](https://img.shields.io/badge/Project_Page-Interactive_Demo-2563EB?style=flat-square)](https://robodives.github.io/)
 [![Zero Sim Oracle](https://img.shields.io/badge/Zero_Sim_Oracle-Pure_RGB--D_%2B_FK-059669?style=flat-square)](#zero-oracle-equivalence--independent-adversarial-audits)
 [![Benchmarks](https://img.shields.io/badge/Benchmarks-5_Unified-4F46E5?style=flat-square)](#benchmark-results)
 [![Adversarial Audit](https://img.shields.io/badge/Anti--Hack_Audit-PASS-10B981?style=flat-square)](#independent-adversarial-anti-hack-audits-srcastra_hack_auditorpy)
@@ -25,7 +25,7 @@
 | :---: | :---: |
 | ![Mid-Flight Chase](outputs/demos/demo_midflight_chase.gif) | ![1x Real-Time Race](outputs/demos/demo_race_6.83x.gif) |
 
-> Full rollout archive (mid-air human intent redirect, dual-arm IsaacSim MP4s, disturbance recovery, and sanitized JSON traces): [**`cases/README.md`**](cases/README.md) · [**Interactive Project Page**](https://visionchengzhuo.github.io/skydive-embodied-harness/)
+> Full rollout archive (mid-air human intent redirect, dual-arm IsaacSim MP4s, disturbance recovery, and sanitized JSON traces): [**`cases/README.md`**](cases/README.md) · [**Interactive Project Page**](https://robodives.github.io/)
 
 ---
 
@@ -149,7 +149,7 @@ python3 src/astra_hack_auditor.py --files src/harness_loop.py src/streaming_otg.
 ## Repository Structure
 
 ```text
-skydive-embodied-harness/
+Robodive/
 ├── assets/system_architecture.svg  # Vector 3-clock full-duplex architecture diagram
 ├── docs/                           # Interactive GitHub Pages project showcase
 ├── src/
