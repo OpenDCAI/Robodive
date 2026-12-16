@@ -37,3 +37,7 @@ Each JSON bundle below includes verified run summaries together with complete pe
 | **LIBERO-Pro** | Franka Panda (4 Perturbation Axes) | [`libero_pro/showcase_traces.json`](libero_pro/showcase_traces.json) | GPT-6.2 Astra 32-task `68.8% (22/32)` (`Spatial 8/8 @ 7.21 s`, `Object 7/8`, `Long-Horizon 4/8`), 80-task `61.3% (49/80)`, and Full Official 160-task `62.5% (100/160)` (`Spatial 90%`, `Object 85%`, `Goal 52.5%`); DeepSeek-V4.1-Flash `56.3% (18/32)`; tall wine-bottle `4.94–7.17 s` 1-turn traces |
 | **RoboTwin 2.0** | Dual-Arm ALOHA-AgileX (SAPIEN) | [`robotwin/showcase_traces.json`](robotwin/showcase_traces.json) | GPT-6.2 Astra `53.1% (17/32)`, DeepSeek-V4.1-Flash `50.0% (16/32)`, `17` distinct official tasks solved; sub-5 s `place_object_scale` (`4.55 s`), `move_can_pot` (`5.28 s`), compliant `press_stapler` (`7.42 s`) |
 | **RoboDojo** | Dual-Arm ARX X5 (IsaacSim 5.1.0) | [`robodojo/showcase_traces.json`](robodojo/showcase_traces.json) | GPT-6.2 Astra `28.1% (9/32)` with mean official score `34.53` (`820 ms` perception), Core-6 `41.7% (5/12)` (score `48.75`); DeepSeek-V4.1-Flash `20.0% (4/20)`, `stack_blocks 2/2` sweep (`89.8 s / 101.8 s`), `general_pickup` (`20.2 s`, 2 turns) |
+
+---
+
+Repository: [OpenDCAI/Robodive](https://github.com/OpenDCAI/Robodive) · Project Page: [robodives.github.io](https://robodives.github.io/)
