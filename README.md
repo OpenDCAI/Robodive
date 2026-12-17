@@ -175,7 +175,8 @@ Robodive/
 
 ## Core Contributors
 
-- [**Yancheng Li**](https://github.com/yanchengli3372637603-art) (`@yanchengli3372637603-art`)
 - [**Chengzhuo Tong**](https://github.com/VisionChengzhuo) (`@VisionChengzhuo`)
+- [**Yancheng Li**](https://github.com/yanchengli3372637603-art) (`@yanchengli3372637603-art`)
 - [**Zhipeng Xu**](https://github.com/ZhipengXx) (`@ZhipengXx`)
 - [**Lingfeng He**](https://github.com/HHHLF) (`@HHHLF`)
+- [**De Cheng**](https://github.com/IDLNL) (`@IDLNL`)
